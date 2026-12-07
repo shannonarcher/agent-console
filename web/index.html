@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en" data-theme="system">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Console</title>
+<script>
+  // First paint is already themed: read the saved choice before CSS applies.
+  (function () {
+    try {
+      var t = localStorage.getItem("ac.theme");
+      if (t) document.documentElement.setAttribute("data-theme", t);
+      var a = localStorage.getItem("ac.accent");
+      if (a) document.documentElement.style.setProperty("--accent", a);
+    } catch (e) {}
+  })();
+</script>
+<script type="module" src="/src/main.tsx"></script>
+</head>
+<body>
+</body>
+</html>

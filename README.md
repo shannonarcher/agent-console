@@ -1,0 +1,87 @@
+# Agent Console
+
+A desktop console for running a hierarchy of Claude Code agents, Grok-Bot style.
+
+You talk to a **Main** agent. Main delegates work to child agents (each a real Claude Code
+session, optionally in its own git worktree), tracks their tasks, and reports back into its
+chat. Children report up the tree, you can step into any of them, and a **routines** system
+(cron, one-off and webhook triggers) lets agents run prompts on a schedule and report back.
+
+> **Status: early and experimental.** Expect rough edges, breaking changes and missing
+> features. It runs locally and is built for one person driving their own agents. Feedback is
+> very welcome, see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## What it does
+
+- A tree of agent tabs with token-by-token streaming, approval cards, auto and ask modes,
+  persistence and resume.
+- A default **Main** bot that delegates, inspects and redirects children, keeps a task
+  panel, and raises "needs you" when it is blocked.
+- **Routines**: saved prompts with cron (with a timezone), one-off and webhook (HMAC or
+  bearer secret) triggers, owned by an agent, whose reports land in that agent's chat.
+- Durable history and compaction, so agents keep their context across long sessions.
+- Engines: Claude Code (default), Grok, and a mock engine for tests (no keys needed).
+- Backend in Rust (tokio + axum); UI in Solid + TypeScript.
+
+No API keys are used or stored by the console. The Claude and Grok CLIs run as child
+processes with their own logins.
+
+## Requirements
+
+- [Rust](https://rustup.rs) (stable, edition 2024)
+- [Bun](https://bun.sh)
+- The [Claude Code](https://docs.claude.com/en/docs/claude-code) CLI, logged in, for real
+  agents (the mock engine works without it)
+- Docker, only for the browser end-to-end suite
+
+## Quick start
+
+```sh
+bun install                 # installs the web toolchain and the pre-commit hook
+bun run build               # builds the Solid UI into static/
+cargo build --release
+./target/release/agent-console      # or: bun start
+```
+
+Open <http://127.0.0.1:4810>. Try it without any engine login using the mock engine:
+
+```sh
+ENGINES=mock ./target/release/agent-console
+```
+
+State (agent history, routines, config) is written to `state/` by default. Set `STATE_DIR`
+to put it elsewhere. It is git-ignored and never needs to be committed.
+
+### Development
+
+```sh
+bun run dev        # rebuilds and hot-reloads the server; engine sessions survive
+bun run check      # typecheck (tsc) and lint (oxlint)
+cargo test         # Rust unit and integration tests
+bun test           # websocket end-to-end tests against the release binary
+bun run e2e        # Playwright suite, only ever inside a locked-down Docker container
+```
+
+### Configuration
+
+Environment variables: `PORT` (4810), `HOST` (127.0.0.1), `STATE_DIR` (`state/`),
+`STATIC_DIR`, `AGENT_CWD` (default working directory for new agents), `ENGINES`
+(`claude,grok,mock`), `CLAUDE_BIN`, `GROK_BIN`, `IDLE_MINUTES`, `RUST_LOG`. See
+[PROGRESS.md](PROGRESS.md) for the full list and for design notes on the engine host,
+reconnect protocol, routines and context compaction.
+
+## Security notes
+
+The server listens on `127.0.0.1` only. It is not hardened for exposure to a network or the
+internet; if you put a tunnel in front of the webhook endpoint, use a strong secret. Agents
+can run commands and edit files on your machine, so review approval cards and keep ask mode
+on for anything you do not trust.
+
+## Contributing and feedback
+
+Issues are welcome. They are public, so **only include public information**: no proprietary
+code, internal URLs, customer data or secrets. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[MIT](LICENSE) © 2026 Shannon Archer

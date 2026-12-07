@@ -1,0 +1,32 @@
+{
+  "name": "agent-console",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "cargo run --release --bin agent-console",
+    "dev": "bun run tools/dev.ts",
+    "dev:release": "bun run tools/dev.ts --release",
+    "stop": "bun run tools/stop.ts",
+    "start:bun": "bun run server/index.ts",
+    "dev:bun": "bun --watch run server/index.ts",
+    "bench": "bun run tools/bench.ts",
+    "test": "bun test --timeout 20000 tests",
+    "e2e": "bash e2e/run.sh",
+    "build": "bun --bun vite build web",
+    "dev:web": "bun --bun vite build web --watch",
+    "typecheck": "tsc -p web",
+    "lint": "oxlint web/src tools tests e2e server",
+    "check": "bun run typecheck && bun run lint",
+    "prepare": "git config core.hooksPath .githooks || true"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.49.1",
+    "@types/bun": "^1.4.5",
+    "oxlint": "^1.96.0",
+    "solid-js": "^1.9",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0",
+    "vite-plugin-solid": "^2.11.17"
+  }
+}

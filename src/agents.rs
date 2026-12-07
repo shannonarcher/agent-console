@@ -1,0 +1,1390 @@
+//! The agent manager: one actor task that owns the tree, the live engine handles,
+//! the transcript store and the broadcast channel. Engine events and client ops
+//! are processed in order on this task; nothing else touches the state, so there
+//! are no locks on the hot path.
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Map, Value};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::approvals::{decide, describe_tool, infer_kind, Decision, ToolRequest};
+use crate::config::Config;
+use crate::engines::{Emitter, EngineEvent, Envelope, Handle, Registry, StartOpts, ToolStatus};
+use crate::metrics::Metrics;
+use crate::protocol::{now_ms, now_ms_f64, ClientOp, ThemeSettings, TreeNode, Usage};
+use crate::store::Store;
+
+mod compact;
+mod delegate;
+mod profile;
+mod runs;
+mod spawn;
+mod taskflow;
+mod tools;
+
+pub use crate::bus::Client;
+use crate::bus::Bus;
+use crate::ipc::OutFrame;
+
+pub enum ManagerMsg {
+    /// A web server attached; it gets every broadcast frame from now on.
+    Connect { tx: mpsc::UnboundedSender<OutFrame>, reply: oneshot::Sender<u32> },
+    Disconnect(u32),
+    Hello(Client),
+    /// A browser reconnected: replay the broadcast frames after `since` to it.
+    Attach { client: Client, since: u64 },
+    Op { client: Client, op: ClientOp },
+    Metrics(oneshot::Sender<Value>),
+    Shutdown(oneshot::Sender<()>),
+    /// The HTTP front learned its address; agents started from now on get the console MCP server.
+    McpEndpoint { url: String, token: String },
+    /// A tool call from the MCP endpoint. `caller` is the node whose agent made it, if any.
+    Mcp { caller: Option<String>, tool: String, args: Value, reply: oneshot::Sender<Result<Value, String>> },
+}
+
+struct PendingApproval {
+    seq: u64,
+    name: String,
+    title: String,
+    tool_kind: String,
+    input: Value,
+    /// On the hard-deny list: only the user may allow it, never a bot.
+    hard: bool,
+    /// A question for the user (answered with `answer`, never by approval rules).
+    question: bool,
+}
+
+#[derive(Default)]
+struct Runtime {
+    handle: Option<Handle>,
+    generation: u64,
+    turn: bool,
+    turn_started: Option<Instant>,
+    first_token_seen: bool,
+    first_frame_seen: bool,
+    subagents: HashMap<String, String>,
+    tools: HashMap<String, (String, u64)>,
+    approvals: HashMap<String, PendingApproval>,
+    idle_deadline: Option<Instant>,
+    live_index: u64,
+    /// The working context (profile for engines without a system-prompt flag, latest
+    /// summary, recent turns) sent ahead of the first message of a new engine session.
+    /// With the compaction number it was built from.
+    preamble: Option<(String, u64)>,
+    /// The compaction number of the working context sent to this process, until the
+    /// engine names its session (then it becomes the node's context_mark).
+    ctx_pending: Option<u64>,
+    /// A compaction asked for during a turn: runs when the turn ends.
+    compact_requested: bool,
+    /// A compaction whose summary a model is writing.
+    compacting: Option<compact::CompactJob>,
+    /// A compaction whose summary is ready, applied when the turn in flight ends.
+    compact_ready: Option<compact::ReadyCompaction>,
+    /// The process was started with --resume and has not confirmed the session yet.
+    resumed: bool,
+    got_init: bool,
+    /// The text of the current turn, to resend if the engine could not resume its session.
+    last_send: Option<String>,
+    /// The current turn was interrupted (by the user or a parent): it does not report up.
+    interrupted: bool,
+    /// Hash of the memory text this engine session was given (system prompt or an update).
+    memory_seen: Option<u64>,
+}
+
+pub struct Manager {
+    store: Store,
+    rt: HashMap<String, Runtime>,
+    bus: Bus,
+    engine_tx: mpsc::UnboundedSender<Envelope>,
+    engine_rx: mpsc::UnboundedReceiver<Envelope>,
+    /// New agents whose folder is being prepared off the actor (see spawn.rs).
+    spawn_tx: mpsc::UnboundedSender<spawn::SpawnDone>,
+    spawn_rx: mpsc::UnboundedReceiver<spawn::SpawnDone>,
+    /// Folders chosen for in-flight spawns (workdir::key), so two cannot claim one.
+    reserved: HashSet<String>,
+    /// Tasks: one per delegation, plus the ones agents make for their own work (tasks.rs).
+    tasks: crate::tasks::Tasks,
+    /// Routines (routines.rs, agents/runs.rs), when due ones were last checked, whether the
+    /// startup catch-up has run, and when the manager started.
+    routines: crate::routines::Routines,
+    routine_check: Instant,
+    routines_ready: bool,
+    started: Instant,
+    registry: Registry,
+    theme: ThemeSettings,
+    default_cwd: String,
+    projects_dir: std::path::PathBuf,
+    idle_minutes: u64,
+    history_page: usize,
+    metrics: Metrics,
+    agent_count: Arc<AtomicUsize>,
+    state_dir: PathBuf,
+    mcp: Option<(String, String)>,
+    mcp_max_agents: usize,
+    mcp_max_depth: usize,
+    /// The FTS5 history index (history.rs).
+    history: crate::history::History,
+    /// Latest compaction per agent, read from `<id>.compactions.jsonl` once.
+    compactions: HashMap<String, Option<crate::context::Compaction>>,
+    compact_pct: u64,
+    hard_pct: u64,
+    compact_model: Option<String>,
+    compact_timeout_secs: u64,
+    /// Finished summary calls (compact.rs), and a counter that tells them apart.
+    compact_tx: mpsc::UnboundedSender<compact::CompactDone>,
+    compact_rx: mpsc::UnboundedReceiver<compact::CompactDone>,
+    compact_token: u64,
+}
+
+impl Manager {
+    pub fn new(cfg: &Config, agent_count: Arc<AtomicUsize>) -> Manager {
+        let store = Store::open(&cfg.state_dir);
+        let theme = store.load_theme();
+        let (engine_tx, engine_rx) = mpsc::unbounded_channel();
+        let (spawn_tx, spawn_rx) = mpsc::unbounded_channel();
+        let (compact_tx, compact_rx) = mpsc::unbounded_channel();
+        agent_count.store(store.tree.nodes.len(), Ordering::Relaxed);
+        Manager {
+            store,
+            rt: HashMap::new(),
+            bus: Bus::default(),
+            engine_tx,
+            engine_rx,
+            spawn_tx,
+            spawn_rx,
+            reserved: HashSet::new(),
+            tasks: {
+                let mut t = crate::tasks::Tasks::open(&cfg.state_dir);
+                if t.prune(now_ms()) {
+                    t.save();
+                }
+                t
+            },
+            routines: crate::routines::Routines::open(&cfg.state_dir),
+            routine_check: Instant::now(),
+            routines_ready: false,
+            started: Instant::now(),
+            registry: Registry {
+                enabled: cfg.engines.clone(),
+                claude_bin: cfg.claude_bin.clone(),
+                grok_bin: cfg.grok_bin.clone(),
+                mock_step_ms: cfg.mock_step_ms,
+            },
+            theme,
+            default_cwd: cfg.default_cwd.clone(),
+            projects_dir: cfg.projects_dir.clone(),
+            idle_minutes: cfg.idle_minutes,
+            history_page: cfg.history_page,
+            metrics: Metrics::default(),
+            agent_count,
+            state_dir: cfg.state_dir.clone(),
+            mcp: None,
+            mcp_max_agents: cfg.mcp_max_agents,
+            mcp_max_depth: cfg.mcp_max_depth,
+            history: crate::history::History::open(&cfg.state_dir),
+            compactions: HashMap::new(),
+            compact_pct: cfg.compact_pct,
+            hard_pct: cfg.hard_pct.max(cfg.compact_pct),
+            compact_model: cfg.compact_model.clone(),
+            compact_timeout_secs: cfg.compact_timeout_secs,
+            compact_tx,
+            compact_rx,
+            compact_token: 0,
+        }
+    }
+
+    /// Test hook: wait until the history index has processed everything sent so far.
+    pub fn history(&self) -> crate::history::History {
+        self.history.clone()
+    }
+
+    pub async fn run(mut self, mut rx: mpsc::UnboundedReceiver<ManagerMsg>) {
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            tokio::select! {
+                biased;
+                Some(env) = self.engine_rx.recv() => {
+                    let t = Instant::now();
+                    self.on_engine_event(env);
+                    self.metrics.event.add(t.elapsed().as_secs_f64() * 1000.0);
+                }
+                Some(done) = self.spawn_rx.recv() => self.finish_spawn(done),
+                Some(done) = self.compact_rx.recv() => self.finish_compact(done),
+                msg = rx.recv() => match msg {
+                    Some(ManagerMsg::Connect { tx, reply }) => { let _ = reply.send(self.bus.connect(tx)); }
+                    Some(ManagerMsg::Disconnect(id)) => self.bus.disconnect(id),
+                    Some(ManagerMsg::Hello(c)) => c.send(&self.hello()),
+                    Some(ManagerMsg::Attach { client, since }) => {
+                        if !self.bus.replay(&client, since) {
+                            client.resync();
+                        }
+                        // Everything up to this sequence was replayed (or refreshed); the web
+                        // server releases buffered live frames after it.
+                        client.send_bytes(bytes::Bytes::from(format!("{{\"type\":\"attached\",\"s\":{}}}", self.bus.seq())));
+                    }
+                    Some(ManagerMsg::Op { client, op }) => {
+                        if let Err(e) = self.on_op(&client, op) {
+                            client.send(&json!({"type": "toast", "level": "error", "text": e}));
+                        }
+                    }
+                    Some(ManagerMsg::Metrics(reply)) => { let _ = reply.send(self.metrics.to_json()); }
+                    Some(ManagerMsg::McpEndpoint { url, token }) => {
+                        let first = self.mcp.is_none();
+                        self.mcp = Some((url, token));
+                        if first {
+                            self.deliver_waiting_reports();
+                        }
+                    }
+                    Some(ManagerMsg::Mcp { caller, tool, args, reply }) => {
+                        if tool == "spawn_agent" {
+                            // answered when the new agent's folder is ready
+                            self.mcp_spawn(caller.as_deref(), &args, reply);
+                        } else if tool == "delegate" {
+                            self.mcp_delegate(caller.as_deref(), &args, reply);
+                        } else if tool == "history_search" {
+                            // answered by the index thread
+                            self.mcp_history_search(caller.as_deref(), &args, reply);
+                        } else {
+                            let _ = reply.send(self.mcp_call(caller.as_deref(), &tool, &args));
+                        }
+                    }
+                    Some(ManagerMsg::Shutdown(reply)) => {
+                        self.shutdown();
+                        let _ = reply.send(());
+                        return;
+                    }
+                    None => { self.shutdown(); return; }
+                },
+                _ = tick.tick() => {
+                    self.store.flush_tree();
+                    self.idle_sweep();
+                    self.tick_routines();
+                }
+            }
+        }
+    }
+
+    // ---- broadcast helpers ----
+    fn emit(&mut self, v: Value) {
+        self.bus.emit(v);
+    }
+
+    fn hello(&self) -> Value {
+        json!({
+            "type": "hello",
+            "tree": self.store.tree.nodes,
+            "theme": self.theme,
+            "engines": self.registry.infos(),
+            "cwd": self.default_cwd,
+            "routines": self.routines_json(),
+            "tasks": self.tasks_json(),
+        })
+    }
+
+    fn emit_tree(&mut self) {
+        self.emit(json!({"type": "tree", "tree": self.store.tree.nodes}));
+    }
+
+    fn emit_node(&mut self, id: &str) {
+        if let Some(n) = self.store.get(id) {
+            self.emit(json!({"type": "node", "node": n}));
+        }
+    }
+
+    fn set_status(&mut self, id: &str, status: &str) {
+        let changed = match self.store.get_mut(id) {
+            Some(n) if n.status != status => {
+                n.status = status.into();
+                n.updated = now_ms();
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.emit_node(id);
+        }
+    }
+
+    fn touch(&mut self, id: &str) {
+        if let Some(n) = self.store.get_mut(id) {
+            n.updated = now_ms();
+        }
+        self.emit_node(id);
+    }
+
+    fn record(&mut self, node: &str, ev: Value) -> Value {
+        // Broadcast first, persist second: the browser should never wait for the disk.
+        let stored = self.store.append_prepare(node, ev);
+        self.emit(json!({"type": "event", "node": node, "event": stored}));
+        self.store.append_commit(node, &stored);
+        // the index thread picks it up after the line is on disk
+        self.history.put(node, &stored);
+        stored
+    }
+
+    fn update(&mut self, node: &str, seq: u64, changes: Map<String, Value>) {
+        if let Some(ev) = self.store.patch(node, seq, changes) {
+            self.emit(json!({"type": "update", "node": node, "event": ev}));
+            self.history.put(node, &ev);
+        }
+    }
+
+    // ---- client ops ----
+    fn on_op(&mut self, client: &Client, op: ClientOp) -> Result<(), String> {
+        match op {
+            ClientOp::Spawn { parent, engine, model, effort, title, cwd, mode, prompt, profile, main } => {
+                if let Some(p) = &profile {
+                    Self::valid_profile(p)?;
+                }
+                if main && parent.is_some() {
+                    return Err("only a top-level agent can be the main bot".into());
+                }
+                let reply = spawn::SpawnReply::Ui { client: client.clone(), prompt, main };
+                self.begin_spawn(parent, &engine, model, effort, title, cwd, mode, None, profile, reply);
+            }
+            ClientOp::HistorySearch { node, query } => {
+                self.store.known(&node).then_some(()).ok_or("no such agent")?;
+                let c = client.clone();
+                let q = query.clone();
+                let n = node.clone();
+                let req = crate::history::SearchReq { nodes: vec![node], query, limit: 50, after: None, before: None };
+                self.history.search(
+                    req,
+                    Box::new(move |r| match r {
+                        Ok(v) => c.send(&json!({"type": "history_hits", "node": n, "query": q, "hits": v["hits"]})),
+                        Err(e) => c.send(&json!({"type": "toast", "level": "error", "text": e})),
+                    }),
+                );
+            }
+            ClientOp::Compact { node } => {
+                let r = self.request_compact(&node)?;
+                if r.get("scheduled").is_some() {
+                    client.send(&json!({"type": "toast", "level": "info", "text": "compacts when the current turn ends"}));
+                }
+            }
+            op @ (ClientOp::ProfileSave { .. }
+            | ClientOp::MemoryGet { .. }
+            | ClientOp::MemorySave { .. }) => self.profile_op(client, op)?,
+            op @ (ClientOp::RoutineSave { .. } | ClientOp::RoutineToggle { .. } | ClientOp::RoutineDelete { .. } | ClientOp::RoutineRun { .. }) => self.routine_op(client, op)?,
+            ClientOp::Send { node, text } => {
+                self.send(&node, text.clone())?;
+                self.note_step_in(&node, &format!("wrote: \"{}\"", excerpt(&text)));
+            }
+            ClientOp::SendNow { node } => self.send_now(&node)?,
+            ClientOp::SetMain { node, main } => self.set_main(&node, main)?,
+            ClientOp::Unqueue { node, index } => {
+                let n = self.store.get_mut(&node).ok_or("no such agent")?;
+                if index < n.queue.len() {
+                    n.queue.remove(index);
+                }
+                self.touch(&node);
+            }
+            ClientOp::Open { node, before, after, from } => {
+                let t = Instant::now();
+                let (events, has_more) = self.store.page_from(&node, self.history_page, before, after, from);
+                let mut msg = json!({"type": "history", "node": node, "events": events, "hasMore": has_more});
+                if let Some(b) = before {
+                    msg["before"] = json!(b);
+                }
+                if let Some(a) = after {
+                    msg["after"] = json!(a);
+                }
+                client.send(&msg);
+                self.metrics.open.add(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            ClientOp::Approve { node, id, decision, message } => self.approve(&node, &id, &decision, message),
+            ClientOp::Answer { node, id, answers } => self.answer(&node, &id, answers, "user")?,
+            ClientOp::Interrupt { node } => {
+                if self.rt.get(&node).map(|r| r.turn).unwrap_or(false) {
+                    self.note_step_in(&node, "interrupted its turn");
+                }
+                self.interrupt(&node);
+            }
+            ClientOp::End { node } => {
+                if self.alive(&node) {
+                    self.note_step_in(&node, "ended it");
+                }
+                self.end(&node, "ended");
+                self.task_ended(&node, "ended by the user");
+            }
+            ClientOp::TaskClose { id } => {
+                let t = self.tasks.get(&id).cloned().ok_or("no such task")?;
+                if crate::tasks::is_open(&t.status) {
+                    self.move_task(&id, "stopped", "closed by the user");
+                }
+            }
+            ClientOp::Resume { node } => {
+                self.resume(&node)?;
+                self.note_step_in(&node, "resumed it");
+            }
+            ClientOp::Archive { node } => self.archive(&node, true),
+            ClientOp::Restore { node } => self.archive(&node, false),
+            ClientOp::Delete { node } => self.delete(&node),
+            ClientOp::Rename { node, title } => {
+                let n = self.store.get_mut(&node).ok_or("no such agent")?;
+                let t = title.trim();
+                if !t.is_empty() {
+                    n.title = t.to_string();
+                }
+                self.touch(&node);
+            }
+            ClientOp::Mode { node, mode } => self.set_mode(&node, &mode),
+            ClientOp::Model { node, model, effort } => self.set_model(&node, model, effort)?,
+            ClientOp::Cwd { node, cwd } => self.set_cwd(&node, &cwd)?,
+            ClientOp::Theme { settings } => {
+                if let Some(t) = settings.get("theme").and_then(|v| v.as_str()) {
+                    self.theme.theme = t.to_string();
+                }
+                if let Some(a) = settings.get("accent") {
+                    self.theme.accent = a.as_str().map(String::from);
+                }
+                if let Some(s) = settings.get("stripe").and_then(|v| v.as_bool()) {
+                    self.theme.stripe = s;
+                }
+                if let Some(e) = settings.get("default_engine").and_then(|v| v.as_str()) {
+                    if !self.registry.has(e) {
+                        return Err(format!("unknown engine {e}"));
+                    }
+                    self.theme.default_engine = e.to_string();
+                }
+                if let Some(m) = settings.get("default_model").and_then(|v| v.as_str()).map(str::trim).filter(|m| !m.is_empty()) {
+                    self.theme.default_model = m.to_string();
+                }
+                if let Some(e) = settings.get("default_effort").and_then(|v| v.as_str()) {
+                    if !["low", "medium", "high"].contains(&e) {
+                        return Err(format!("effort must be low, medium or high, not {e}"));
+                    }
+                    self.theme.default_effort = e.to_string();
+                }
+                self.store.save_theme(&self.theme);
+                let hello = self.hello();
+                self.emit(hello);
+            }
+            ClientOp::EndIdle => {
+                let ids: Vec<String> = self
+                    .rt
+                    .iter()
+                    .filter(|(_, r)| r.handle.as_ref().map(|h| h.is_alive()).unwrap_or(false) && !r.turn)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in &ids {
+                    self.end(id, "ended (idle sweep)");
+                }
+                client.send(&json!({"type": "toast", "level": "info", "text": format!("ended {} idle agent{}", ids.len(), if ids.len() == 1 { "" } else { "s" })}));
+            }
+            ClientOp::Perf { name, ms } => self.metrics.client(&name, ms),
+        }
+        Ok(())
+    }
+
+    fn start(&mut self, id: &str, resume: bool) {
+        let Some(n) = self.store.get(id).cloned() else { return };
+        let r = self.rt.entry(id.to_string()).or_default();
+        if r.handle.as_ref().map(|h| h.is_alive()).unwrap_or(false) {
+            return;
+        }
+        r.generation += 1;
+        let generation = r.generation;
+        let emitter = Emitter { node: id.to_string(), generation, sink: self.engine_tx.clone() };
+        let (mcp_config, mut system_prompt_append) = match (&self.mcp, n.engine.as_str()) {
+            (Some((url, token)), "claude") => match self.write_mcp_config(id, url, token) {
+                Some(p) => (Some(p), Some(tools::CONSOLE_PROMPT.to_string())),
+                None => (None, None),
+            },
+            _ => (None, None),
+        };
+        // The profile: Claude takes it as a system prompt; other engines get it in the
+        // working context. Every session also gets the latest summary and the recent
+        // turns: the console's history, never the engine's own session store. A resumed
+        // session gets them unless it was already given this compaction's working context.
+        let (memory, memory_hash) = self.memory_block(&n);
+        let mut profile = self.profile_prompt(&n);
+        if n.main {
+            profile = format!("{}\n\n{profile}", delegate::MAIN_PROMPT);
+        }
+        if let Some(c) = self.child_prompt(&n) {
+            profile.push_str(&format!("\n\n{c}"));
+        }
+        if let Some(c) = self.routine_prompt(&n) {
+            profile.push_str(&format!("\n\n{c}"));
+        }
+        profile.push_str(&format!("\n\n{memory}"));
+        let resume = resume && n.session_id.is_some();
+        let mut profile_in_context = Some(profile.clone());
+        if n.engine == "claude" {
+            system_prompt_append = Some(match system_prompt_append {
+                Some(s) => format!("{s}\n\n{profile}"),
+                None => profile,
+            });
+            profile_in_context = None;
+        }
+        let preamble = if !resume || self.needs_context_on_resume(id) { self.working_context_for(id, profile_in_context.as_deref(), resume) } else { None };
+        let k = self.context_n(id);
+        if let Some(r) = self.rt.get_mut(id) {
+            r.ctx_pending = None;
+            r.preamble = preamble.map(|p| (p, k));
+            r.resumed = resume;
+            r.got_init = false;
+            r.memory_seen = Some(memory_hash);
+        }
+        let handle = self.registry.start(
+            &n.engine,
+            emitter,
+            StartOpts {
+                model: n.model.clone(),
+                effort: n.effort.clone(),
+                cwd: n.cwd.clone(),
+                resume_session_id: if resume { n.session_id.clone() } else { None },
+                system_prompt_append,
+                mcp_config,
+            },
+        );
+        let alive = handle.is_alive();
+        self.rt.get_mut(id).unwrap().handle = Some(handle);
+        self.set_status(id, if alive { "idle" } else { "ended" });
+        self.arm_idle(id);
+    }
+
+    fn send(&mut self, id: &str, text: String) -> Result<(), String> {
+        let n = self.store.get(id).ok_or("no such agent")?.clone();
+        if n.readonly {
+            return Err("subagent nodes are read-only".into());
+        }
+        if self.rt.get(id).map(|r| r.turn).unwrap_or(false) || self.held_for_compaction(id) {
+            // Queue, never cancel: goes out as one prompt when the turn ends (or, near the
+            // end of the window, when the compaction under way is applied).
+            if let Some(m) = self.store.get_mut(id) {
+                m.queue.push(text);
+            }
+            self.touch(id);
+            return Ok(());
+        }
+        if !self.alive(id) {
+            self.claim_folder(id)?;
+            self.start(id, n.session_id.is_some());
+        }
+        // through the queue, so notes waiting in the inbox go out with it
+        if let Some(m) = self.store.get_mut(id) {
+            m.queue.push(text);
+        }
+        self.flush_queue(id);
+        Ok(())
+    }
+
+    fn alive(&self, id: &str) -> bool {
+        self.rt.get(id).and_then(|r| r.handle.as_ref()).map(|h| h.is_alive()).unwrap_or(false)
+    }
+
+    /// Starts a turn: `shown` is recorded as the user's message (None for a turn that only
+    /// carries child reports, which are in the log already); `text` goes to the engine.
+    fn begin_turn(&mut self, id: &str, shown: Option<String>, text: String) {
+        {
+            let r = self.rt.entry(id.to_string()).or_default();
+            r.turn = true;
+            r.interrupted = false;
+            r.live_index += 1;
+            r.turn_started = Some(Instant::now());
+            r.first_token_seen = false;
+            r.first_frame_seen = false;
+        }
+        if let Some(t) = shown {
+            self.record(id, json!({"kind": "user", "text": t}));
+        }
+        self.set_status(id, "working");
+        self.emit(json!({"type": "turn", "node": id, "state": "start"}));
+        self.task_turn_started(id);
+        if let Some(n) = self.store.get_mut(id) {
+            n.usage.turns += 1;
+        }
+        self.dispatch(id, text);
+        self.arm_idle(id);
+    }
+
+    /// Hands the text to the engine, behind the working context on a new session's first message.
+    fn dispatch(&mut self, id: &str, text: String) {
+        // Memory is live: a session whose memory changed since it was given it hears the new text.
+        let fresh = self.store.get(id).cloned().map(|n| self.memory_block(&n));
+        let Some(r) = self.rt.get_mut(id) else { return };
+        let text = match fresh {
+            Some((block, h)) if r.memory_seen.is_some_and(|seen| seen != h) => {
+                r.memory_seen = Some(h);
+                format!("[memory updated] Your memory changed since you last saw it. It now reads:\n\n{block}\n\n[end of memory]\n\n{text}")
+            }
+            _ => text,
+        };
+        r.last_send = Some(text.clone());
+        let preamble = r.preamble.take();
+        if let Some(h) = r.handle.as_ref() {
+            match &preamble {
+                Some((p, _)) => h.send(format!("{p}\n\n{text}")),
+                None => h.send(text),
+            }
+        }
+        // The session now holds this working context: mark it once the engine has named it.
+        if let Some((_, k)) = preamble {
+            if r.got_init {
+                if let Some(n) = self.store.get_mut(id) {
+                    n.context_mark = n.session_id.as_ref().map(|s| format!("{s}#{k}"));
+                }
+            } else {
+                r.ctx_pending = Some(k);
+            }
+        }
+    }
+
+    fn send_now(&mut self, id: &str) -> Result<(), String> {
+        let n = self.store.get(id).ok_or("no such agent")?;
+        if n.queue.is_empty() {
+            return Ok(());
+        }
+        if self.rt.get(id).map(|r| r.turn).unwrap_or(false) {
+            self.interrupt(id); // the queued text goes out when the interrupted turn stops
+            return Ok(());
+        }
+        self.flush_queue(id);
+        Ok(())
+    }
+
+    /// Sends what is waiting as one turn: child reports and notes first, then the user's
+    /// queued messages. Notes alone wait for the next message; a report starts a turn.
+    fn flush_queue(&mut self, id: &str) {
+        let (shown, inbox) = match self.store.get_mut(id) {
+            Some(n) if !n.queue.is_empty() || n.inbox.iter().any(|i| i["wake"] == true) => {
+                let q = std::mem::take(&mut n.queue);
+                (if q.is_empty() { None } else { Some(q.join("\n\n")) }, std::mem::take(&mut n.inbox))
+            }
+            _ => return,
+        };
+        if !self.alive(id) {
+            if let Err(e) = self.claim_folder(id) {
+                if let Some(n) = self.store.get_mut(id) {
+                    n.inbox = inbox;
+                    if let Some(s) = shown {
+                        n.queue.insert(0, s);
+                    }
+                }
+                self.record(id, json!({"kind": "error", "text": format!("could not start to deliver messages: {e}")}));
+                self.touch(id);
+                return;
+            }
+            let has_session = self.store.get(id).and_then(|n| n.session_id.clone()).is_some();
+            self.start(id, has_session);
+        }
+        let pre = Self::inbox_text(&inbox);
+        let text = match &shown {
+            Some(s) if !pre.is_empty() => format!("{pre}\n\nThe user's message:\n{s}"),
+            Some(s) => s.clone(),
+            None => pre,
+        };
+        self.begin_turn(id, shown, text);
+    }
+
+    fn end(&mut self, id: &str, reason: &str) {
+        if self.store.get(id).is_none() {
+            return;
+        }
+        let (was_turn, pending): (bool, Vec<String>) = {
+            let r = self.rt.entry(id.to_string()).or_default();
+            r.idle_deadline = None;
+            if let Some(h) = r.handle.take() {
+                h.end();
+            }
+            let was_turn = std::mem::replace(&mut r.turn, false);
+            (was_turn, r.approvals.keys().cloned().collect())
+        };
+        if was_turn {
+            self.emit(json!({"type": "turn", "node": id, "state": "end"}));
+        }
+        for p in pending {
+            self.cancel_approval(id, &p);
+        }
+        if self.store.get(id).map(|n| n.status != "ended").unwrap_or(false) {
+            self.record(id, json!({"kind": "stop", "reason": reason}));
+        }
+        self.set_status(id, "ended");
+    }
+
+    fn resume(&mut self, id: &str) -> Result<(), String> {
+        let n = self.store.get(id).ok_or("no such agent")?.clone();
+        if n.readonly {
+            return Ok(());
+        }
+        if !self.alive(id) {
+            self.claim_folder(id)?;
+        }
+        self.start(id, n.session_id.is_some());
+        self.record(id, json!({"kind": "status", "text": if n.session_id.is_some() { "resumed" } else { "started" }}));
+        self.flush_queue(id);
+        Ok(())
+    }
+
+    fn archive(&mut self, id: &str, archived: bool) {
+        if self.store.get(id).is_none() {
+            return;
+        }
+        let mut ids = vec![id.to_string()];
+        ids.extend(self.store.descendants(id));
+        for m in &ids {
+            let readonly = self.store.get(m).map(|n| n.readonly).unwrap_or(true);
+            if archived && !readonly && self.alive(m) {
+                self.end(m, "archived");
+            }
+            if archived {
+                self.task_ended(m, "archived");
+            }
+            if let Some(n) = self.store.get_mut(m) {
+                n.archived = archived;
+                n.updated = now_ms();
+            }
+        }
+        self.emit_tree();
+    }
+
+    /// Removes the agent from the tree. Engine session files are never touched, and the
+    /// history moves to `archived/`, still searchable and readable by ancestors.
+    fn delete(&mut self, id: &str) {
+        if self.store.get(id).is_none() {
+            return;
+        }
+        let mut ids = self.store.descendants(id);
+        ids.push(id.to_string());
+        for m in &ids {
+            self.task_ended(m, "deleted");
+            if let Some(r) = self.rt.remove(m) {
+                if let Some(h) = r.handle {
+                    h.end();
+                }
+            }
+            self.store.remove(m);
+            self.history.archive(m);
+            self.compactions.remove(m);
+            self.emit(json!({"type": "removed", "node": m}));
+            if self.routines.forget_owner(m) {
+                self.emit_routines();
+            }
+        }
+        self.agent_count.store(self.store.tree.nodes.len(), Ordering::Relaxed);
+        self.emit_tree();
+    }
+
+    fn set_mode(&mut self, id: &str, mode: &str) {
+        if self.store.get(id).is_none() || !(mode == "auto" || mode == "ask") {
+            return;
+        }
+        let mut ids = vec![id.to_string()];
+        ids.extend(self.store.descendants(id));
+        for m in &ids {
+            if let Some(n) = self.store.get_mut(m) {
+                n.perm_mode = mode.into();
+                n.updated = now_ms();
+            }
+            if mode == "auto" {
+                self.reconsider_approvals(m);
+            }
+        }
+        self.emit_tree();
+    }
+
+    fn set_model(&mut self, id: &str, model: Option<String>, effort: Option<String>) -> Result<(), String> {
+        let n = self.store.get_mut(id).ok_or("no such agent")?;
+        if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
+            n.model = m.trim().to_string();
+        }
+        if let Some(e) = effort.filter(|e| ["low", "medium", "high"].contains(&e.as_str())) {
+            n.effort = e;
+        }
+        let label = format!("{}@{}", n.model, n.effort);
+        self.touch(id);
+        // Takes effect on the next start: end an idle process so the next message restarts with the new settings.
+        let in_turn = self.rt.get(id).map(|r| r.turn).unwrap_or(false);
+        if self.alive(id) && !in_turn {
+            if let Some(h) = self.rt.get_mut(id).and_then(|r| r.handle.take()) {
+                h.end();
+            }
+            self.record(id, json!({"kind": "status", "text": format!("model set to {label}; restarts on the next message")}));
+            self.set_status(id, "ended");
+        }
+        Ok(())
+    }
+
+    /// The live agent (not ended, archived or a read-only subagent) working in `cwd`, if any.
+    fn folder_owner(&self, cwd: &str, except: &str) -> Option<&TreeNode> {
+        let k = crate::workdir::key(cwd);
+        self.store.tree.nodes.iter().find(|n| {
+            n.id != except && !n.readonly && !n.archived && n.status != "ended" && crate::workdir::key(&n.cwd) == k
+        })
+    }
+
+    /// Before an agent's process starts: its folder must not be held by another live agent.
+    /// An agent from before worktrees moves into a worktree of its folder instead of failing
+    /// (claude --resume keeps the conversation across folders).
+    fn claim_folder(&mut self, id: &str) -> Result<(), String> {
+        let n = self.store.get(id).ok_or("no such agent")?.clone();
+        let Some(owner) = self.folder_owner(&n.cwd, id).map(|o| (o.id.clone(), o.title.clone())) else {
+            return Ok(());
+        };
+        if n.own_folder {
+            return Err(format!("{} is in use by {} ({}); end or archive that agent first", n.cwd, owner.1, owner.0));
+        }
+        let wd = crate::workdir::worktree(&n.cwd, id, &n.title)
+            .map_err(|e| format!("{} is in use by {} ({}) and a worktree could not be made: {e}", n.cwd, owner.1, owner.0))?;
+        let text = format!("moved to its own worktree {} (branch {}): {} was in use by {}", wd.cwd, wd.branch.clone().unwrap_or_default(), n.cwd, owner.1);
+        if let Some(m) = self.store.get_mut(id) {
+            m.cwd = wd.cwd;
+            m.project = wd.project;
+            m.branch = wd.branch;
+            m.own_folder = true;
+        }
+        self.touch(id);
+        self.record(id, json!({"kind": "status", "text": text}));
+        Ok(())
+    }
+
+    /// Moves an agent to another working directory. Like a model change it takes effect on the next start (the
+    /// session id is kept, so the conversation resumes there). Relative paths resolve against the current one.
+    fn set_cwd(&mut self, id: &str, cwd: &str) -> Result<(), String> {
+        let n = self.store.get_mut(id).ok_or("no such agent")?;
+        if n.readonly {
+            return Err("subagent nodes are read-only".into());
+        }
+        let cwd = cwd.trim();
+        if cwd.is_empty() {
+            return Err("cwd must not be empty".into());
+        }
+        let path = std::path::Path::new(&n.cwd).join(cwd);
+        if !path.is_dir() {
+            return Err(format!("not a directory: {}", path.display()));
+        }
+        let path = path.to_string_lossy().to_string();
+        if path == n.cwd {
+            return Ok(());
+        }
+        if let Some(o) = self.folder_owner(&path, id) {
+            return Err(format!("{path} is in use by {} ({}); end or archive that agent first", o.title, o.id));
+        }
+        let n = self.store.get_mut(id).ok_or("no such agent")?;
+        n.cwd = path.clone();
+        n.branch = crate::workdir::branch_of(&path);
+        n.project = None;
+        self.touch(id);
+        let in_turn = self.rt.get(id).map(|r| r.turn).unwrap_or(false);
+        if self.alive(id) && !in_turn {
+            if let Some(h) = self.rt.get_mut(id).and_then(|r| r.handle.take()) {
+                h.end();
+            }
+            self.record(id, json!({"kind": "status", "text": format!("working directory set to {path}; restarts on the next message")}));
+            self.set_status(id, "ended");
+        } else {
+            self.record(id, json!({"kind": "status", "text": format!("working directory set to {path}; applies on the next restart")}));
+        }
+        Ok(())
+    }
+
+    fn approve(&mut self, id: &str, req_id: &str, decision: &str, message: Option<String>) {
+        if self.rt.get(id).and_then(|r| r.approvals.get(req_id)).map(|p| p.question).unwrap_or(false) {
+            return; // questions are answered, not approved
+        }
+        let Some(p) = self.rt.get_mut(id).and_then(|r| r.approvals.remove(req_id)) else { return };
+        let Some(h) = self.rt.get(id).and_then(|r| r.handle.clone()) else { return };
+        if decision == "always" {
+            let mut ids = vec![id.to_string()];
+            ids.extend(self.store.descendants(id));
+            for m in ids {
+                if let Some(n) = self.store.get_mut(&m) {
+                    if !n.allow_always.contains(&p.tool_kind) {
+                        n.allow_always.push(p.tool_kind.clone());
+                    }
+                }
+            }
+            self.emit_tree();
+        }
+        let allow = decision != "deny";
+        h.permission(req_id, allow, message, decision == "always");
+        let mut changes = Map::new();
+        changes.insert("status".into(), json!(if allow { "allowed" } else { "denied" }));
+        changes.insert("by".into(), json!(if decision == "always" { "always" } else { "user" }));
+        self.update(id, p.seq, changes);
+        if decision == "always" {
+            self.reconsider_approvals(id);
+        }
+        self.after_approval_change(id);
+    }
+
+    /// Answer a pending question. `answers` maps question text to a label, a list of
+    /// labels (multi-select, sent joined with ", ") or free text.
+    fn answer(&mut self, id: &str, req_id: &str, answers: Value, by: &str) -> Result<(), String> {
+        match self.rt.get(id).and_then(|r| r.approvals.get(req_id)).map(|p| p.question) {
+            None => return Err("no such pending question".into()),
+            Some(false) => return Err("that is an approval request, not a question".into()),
+            Some(true) => {}
+        }
+        let obj = answers.as_object().ok_or("answers must map each question to its answer")?;
+        let mut norm = Map::new();
+        for (q, a) in obj {
+            let text = match a {
+                Value::String(s) => s.trim().to_string(),
+                Value::Array(xs) => xs.iter().filter_map(|x| x.as_str()).map(str::trim).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", "),
+                _ => return Err(format!("answer to {q:?} must be text or a list of labels")),
+            };
+            if text.is_empty() {
+                return Err(format!("no answer given for {q:?}"));
+            }
+            norm.insert(q.clone(), json!(text));
+        }
+        let Some(h) = self.rt.get(id).and_then(|r| r.handle.clone()) else {
+            return Err("the agent is not running".into());
+        };
+        let p = self.rt.get_mut(id).and_then(|r| r.approvals.remove(req_id)).unwrap();
+        h.answer(req_id, Value::Object(norm.clone()));
+        let mut changes = Map::new();
+        changes.insert("status".into(), json!("answered"));
+        changes.insert("answers".into(), Value::Object(norm));
+        changes.insert("by".into(), json!(by));
+        self.update(id, p.seq, changes);
+        self.after_approval_change(id);
+        Ok(())
+    }
+
+    fn after_approval_change(&mut self, id: &str) {
+        let (empty, turn) = self.rt.get(id).map(|r| (r.approvals.is_empty(), r.turn)).unwrap_or((true, false));
+        if empty && turn {
+            self.set_status(id, "working");
+            self.task_unblocked(id);
+        }
+    }
+
+    /// Answer any open cards that the current rules now allow (after "always" or a mode switch).
+    fn reconsider_approvals(&mut self, id: &str) {
+        let Some(n) = self.store.get(id).cloned() else { return };
+        let Some(h) = self.rt.get(id).and_then(|r| r.handle.clone()) else { return };
+        let pending: Vec<(String, u64, String, Value)> = self
+            .rt
+            .get(id)
+            .map(|r| r.approvals.iter().filter(|(_, p)| !p.question).map(|(k, p)| (k.clone(), p.seq, p.tool_kind.clone(), p.input.clone())).collect())
+            .unwrap_or_default();
+        for (req_id, seq, kind, input) in pending {
+            if let Decision::Allow(by) = decide(&n.perm_mode, &n.allow_always, &ToolRequest { name: "", kind: &kind, input: &input }) {
+                self.rt.get_mut(id).unwrap().approvals.remove(&req_id);
+                h.permission(&req_id, true, None, false);
+                let mut changes = Map::new();
+                changes.insert("status".into(), json!("allowed"));
+                changes.insert("by".into(), json!(by));
+                self.update(id, seq, changes);
+            }
+        }
+        self.after_approval_change(id);
+    }
+
+    fn cancel_approval(&mut self, id: &str, req_id: &str) {
+        let Some(p) = self.rt.get_mut(id).and_then(|r| r.approvals.remove(req_id)) else { return };
+        let mut changes = Map::new();
+        if p.question {
+            changes.insert("status".into(), json!("cancelled"));
+            self.update(id, p.seq, changes);
+            return;
+        }
+        changes.insert("status".into(), json!("denied"));
+        changes.insert("by".into(), json!("auto"));
+        changes.insert("reason".into(), json!("cancelled"));
+        self.update(id, p.seq, changes);
+    }
+
+    // ---- engine events ----
+    fn on_engine_event(&mut self, env: Envelope) {
+        let id = env.node;
+        if self.store.get(&id).is_none() {
+            return;
+        }
+        let r = self.rt.entry(id.clone()).or_default();
+        if env.generation != r.generation {
+            return; // a process that was already ended or replaced
+        }
+        // Events that belong to a subagent go to its own node.
+        let target = |r: &Runtime, parent: &Option<String>| parent.as_ref().and_then(|p| r.subagents.get(p).cloned()).unwrap_or_else(|| id.clone());
+        match env.ev {
+            EngineEvent::Init { session_id, .. } => {
+                let pending = self.rt.get_mut(&id).and_then(|r| {
+                    r.got_init = true;
+                    r.ctx_pending.take()
+                });
+                let changed = match self.store.get_mut(&id) {
+                    Some(n) => {
+                        let old = n.session_id.replace(session_id.clone());
+                        match (pending, &old) {
+                            (Some(k), _) => n.context_mark = Some(format!("{session_id}#{k}")),
+                            // a resumed session under a new id still holds what the old one was given
+                            (None, Some(o)) if *o != session_id => {
+                                if let Some(k) = n.context_mark.as_deref().and_then(|m| m.strip_prefix(&format!("{o}#"))).map(String::from) {
+                                    n.context_mark = Some(format!("{session_id}#{k}"));
+                                }
+                            }
+                            _ => {}
+                        }
+                        old.as_deref() != Some(&session_id) || pending.is_some()
+                    }
+                    _ => false,
+                };
+                if changed {
+                    self.touch(&id);
+                }
+            }
+            EngineEvent::Delta { block, text, parent } => {
+                let r = self.rt.get_mut(&id).unwrap();
+                if !r.first_token_seen {
+                    r.first_token_seen = true;
+                    if let Some(t) = r.turn_started {
+                        self.metrics.ttft.add(t.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                let index = r.live_index;
+                let node = target(r, &parent);
+                self.emit(json!({"type": "delta", "node": node, "block": block.as_str(), "text": text, "index": index, "t": now_ms_f64()}));
+                self.note_first_frame(&id);
+            }
+            EngineEvent::Text { text, parent } => {
+                let node = target(self.rt.get(&id).unwrap(), &parent);
+                self.record(&node, json!({"kind": "text", "text": text}));
+                self.rt.get_mut(&id).unwrap().live_index += 1;
+                self.note_first_frame(&id);
+            }
+            EngineEvent::Thinking { text, parent } => {
+                let node = target(self.rt.get(&id).unwrap(), &parent);
+                self.record(&node, json!({"kind": "thinking", "text": text}));
+                self.rt.get_mut(&id).unwrap().live_index += 1;
+                self.note_first_frame(&id);
+            }
+            EngineEvent::ToolCall { id: tid, name, input, title, tool_kind: hint, parent } => {
+                let kind = infer_kind(&name, hint.as_deref(), &input);
+                let title = title.unwrap_or_else(|| describe_tool(&name, &input));
+                let node = target(self.rt.get(&id).unwrap(), &parent);
+                let ev = self.record(
+                    &node,
+                    json!({"kind": "tool_call", "id": tid, "name": name, "toolKind": kind, "input": input, "title": title, "status": "running"}),
+                );
+                let seq = ev["seq"].as_u64().unwrap_or(0);
+                self.rt.get_mut(&id).unwrap().tools.insert(tid.clone(), (node.clone(), seq));
+                if kind == "delegate" && node == id {
+                    self.create_subagent(&id, &tid, &input);
+                }
+                self.note_first_frame(&id);
+            }
+            EngineEvent::ToolUpdate { id: tid, status, output, title } => {
+                if let Some((node, seq)) = self.rt.get(&id).and_then(|r| r.tools.get(&tid).cloned()) {
+                    let mut changes = Map::new();
+                    if let Some(s) = status {
+                        changes.insert("status".into(), json!(s.as_str()));
+                    }
+                    if let Some(o) = output {
+                        changes.insert("output".into(), json!(clip(&o)));
+                    }
+                    if let Some(t) = title {
+                        changes.insert("title".into(), json!(t));
+                    }
+                    self.update(&node, seq, changes);
+                    if matches!(status, Some(ToolStatus::Done) | Some(ToolStatus::Failed)) {
+                        self.rt.get_mut(&id).unwrap().tools.remove(&tid);
+                    }
+                }
+            }
+            EngineEvent::ToolResult { id: tid, output, is_error, .. } => {
+                if let Some((node, seq)) = self.rt.get_mut(&id).and_then(|r| r.tools.remove(&tid)) {
+                    let mut changes = Map::new();
+                    changes.insert("status".into(), json!(if is_error { "failed" } else { "done" }));
+                    changes.insert("output".into(), json!(clip(&output)));
+                    self.update(&node, seq, changes);
+                }
+                if let Some(sub) = self.rt.get(&id).and_then(|r| r.subagents.get(&tid).cloned()) {
+                    self.record(&sub, json!({"kind": "stop", "reason": if is_error { "failed" } else { "done" }}));
+                    self.set_status(&sub, "ended");
+                }
+            }
+            EngineEvent::Permission { id: req_id, name, input, title, tool_kind: hint, .. } => {
+                let kind = infer_kind(&name, hint.as_deref(), &input);
+                let title = title.unwrap_or_else(|| describe_tool(&name, &input));
+                let n = self.store.get(&id).unwrap().clone();
+                // An agent's own notes file is always writable; nothing else changes.
+                let d = if self.is_own_memory_write(&id, kind, &input) {
+                    Decision::Allow("memory")
+                } else {
+                    decide(&n.perm_mode, &n.allow_always, &ToolRequest { name: &name, kind, input: &input })
+                };
+                let (status, by, reason) = match &d {
+                    Decision::Allow(by) => ("allowed", Some(*by), None),
+                    Decision::Ask(reason) => ("pending", None, *reason),
+                };
+                let ev = self.record(
+                    &id,
+                    json!({"kind": "approval", "id": req_id, "name": name, "toolKind": kind, "input": input, "title": title, "reason": reason, "status": status, "by": by}),
+                );
+                match d {
+                    Decision::Allow(_) => {
+                        if let Some(h) = self.rt.get(&id).and_then(|r| r.handle.as_ref()) {
+                            h.permission(&req_id, true, None, false);
+                        }
+                    }
+                    Decision::Ask(_) => {
+                        let seq = ev["seq"].as_u64().unwrap_or(0);
+                        self.rt.get_mut(&id).unwrap().approvals.insert(req_id, PendingApproval { seq, name: name.clone(), title: title.clone(), tool_kind: kind.into(), input, hard: reason.is_some(), question: false });
+                        self.set_status(&id, "waiting");
+                        self.task_needs_you(&id, &format!("approval to run {name}: {title}"));
+                    }
+                }
+                self.note_first_frame(&id);
+            }
+            EngineEvent::Question { id: req_id, questions, .. } => {
+                // Never answered by rules or auto mode: the card waits for the user (or a bot).
+                let title = questions.get(0).and_then(|q| q.get("question")).and_then(|q| q.as_str()).unwrap_or("question").to_string();
+                let ev = self.record(&id, json!({"kind": "question", "id": req_id, "questions": questions, "status": "pending"}));
+                let seq = ev["seq"].as_u64().unwrap_or(0);
+                self.rt.get_mut(&id).unwrap().approvals.insert(
+                    req_id,
+                    PendingApproval { seq, name: "AskUserQuestion".into(), title: title.clone(), tool_kind: "question".into(), input: json!({"questions": questions}), hard: false, question: true },
+                );
+                self.set_status(&id, "waiting");
+                self.task_needs_you(&id, &format!("an answer to its question: {title}"));
+                self.note_first_frame(&id);
+            }
+            EngineEvent::PermissionCancel { id: req_id } => {
+                self.cancel_approval(&id, &req_id);
+                self.after_approval_change(&id);
+            }
+            EngineEvent::Usage { context, window, input, output, cost } => {
+                if let Some(n) = self.store.get_mut(&id) {
+                    if let Some(c) = context {
+                        n.usage.context = c;
+                    }
+                    if let Some(w) = window {
+                        n.usage.window = w;
+                    }
+                    if let Some(i) = input {
+                        n.usage.input = i;
+                    }
+                    if let Some(o) = output {
+                        n.usage.output = o;
+                    }
+                    if let Some(c) = cost {
+                        n.usage.cost = c;
+                    }
+                }
+                self.touch(&id);
+            }
+            EngineEvent::Stop { reason, cost, duration_ms } => {
+                let (tools, started) = {
+                    let r = self.rt.get_mut(&id).unwrap();
+                    r.turn = false;
+                    r.live_index += 1;
+                    (std::mem::take(&mut r.tools), r.turn_started.take())
+                };
+                if let Some(t) = started {
+                    self.metrics.turn.add(t.elapsed().as_secs_f64() * 1000.0);
+                }
+                // Any tool still marked running is finished as far as the turn goes.
+                for (_, (node, seq)) in tools {
+                    let mut changes = Map::new();
+                    changes.insert("status".into(), json!("failed"));
+                    self.update(&node, seq, changes);
+                }
+                let mut ev = json!({"kind": "stop", "reason": reason});
+                if let Some(c) = cost {
+                    ev["cost"] = json!(c);
+                }
+                if let Some(d) = duration_ms {
+                    ev["duration_ms"] = json!(d);
+                }
+                self.record(&id, ev);
+                self.emit(json!({"type": "turn", "node": id, "state": "end"}));
+                // At the turn boundary, before anything queued goes out: apply a compaction
+                // that is ready, or start one if the context is over the threshold or one was
+                // asked for. Near the end of the window the queue waits for it.
+                self.compact_at_turn_end(&id);
+                let alive = self.alive(&id);
+                self.set_status(&id, if alive { "idle" } else { "ended" });
+                self.arm_idle(&id);
+                // every finished turn reports, even when a queued message starts the next one
+                let ok = !reason.starts_with("error");
+                self.report_up(&id, &reason, ok, cost, duration_ms);
+                self.routine_turn_ended(&id, &reason, ok);
+                let waiting = self.store.get(&id).map(|n| !n.queue.is_empty() || n.inbox.iter().any(|i| i["wake"] == true)).unwrap_or(false);
+                if waiting && alive && !self.held_for_compaction(&id) {
+                    self.flush_queue(&id);
+                }
+            }
+            EngineEvent::Status { text } => {
+                if text == "context compacted" {
+                    // the engine squashed its own session: the next resume brings the working context back
+                    if let Some(n) = self.store.get_mut(&id) {
+                        n.context_mark = None;
+                    }
+                }
+                self.record(&id, json!({"kind": "status", "text": text}));
+            }
+            EngineEvent::Error { message } => {
+                self.record(&id, json!({"kind": "error", "text": message}));
+            }
+            EngineEvent::Exit { code } => {
+                let (was_turn, pending, retry) = {
+                    let r = self.rt.get_mut(&id).unwrap();
+                    r.handle = None;
+                    let was_turn = std::mem::replace(&mut r.turn, false);
+                    // --resume failed (unknown or expired session): the session id was only a hint
+                    let retry = if was_turn && r.resumed && !r.got_init { r.last_send.take() } else { None };
+                    (was_turn, r.approvals.keys().cloned().collect::<Vec<_>>(), retry)
+                };
+                if let Some(text) = retry.filter(|_| pending.is_empty()) {
+                    if let Some(n) = self.store.get_mut(&id) {
+                        n.session_id = None;
+                    }
+                    self.record(&id, json!({"kind": "status", "text": "the engine could not resume its session; started a new one from the working context"}));
+                    self.start(&id, false);
+                    if self.alive(&id) {
+                        self.rt.get_mut(&id).unwrap().turn = true;
+                        self.set_status(&id, "working");
+                        self.dispatch(&id, text);
+                        return;
+                    }
+                }
+                if was_turn {
+                    let reason = match code {
+                        Some(c) => format!("process exited (code {c})"),
+                        None => "process exited".into(),
+                    };
+                    self.record(&id, json!({"kind": "stop", "reason": reason}));
+                    self.emit(json!({"type": "turn", "node": id, "state": "end"}));
+                }
+                for p in pending {
+                    self.cancel_approval(&id, &p);
+                }
+                if was_turn {
+                    let reason = match code {
+                        Some(c) => format!("process exited (code {c})"),
+                        None => "process exited".into(),
+                    };
+                    self.report_up(&id, &reason, false, None, None);
+                    self.routine_turn_ended(&id, &reason, false);
+                }
+                // the turn ended without a Stop: a compaction waiting for it is applied now
+                self.apply_ready_compaction(&id);
+                self.set_status(&id, "ended");
+            }
+        }
+    }
+
+    fn note_first_frame(&mut self, id: &str) {
+        let r = self.rt.get_mut(id).unwrap();
+        if r.turn && !r.first_frame_seen {
+            r.first_frame_seen = true;
+            if let Some(t) = r.turn_started {
+                self.metrics.first_frame.add(t.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+    }
+
+    fn create_subagent(&mut self, parent_id: &str, tool_id: &str, input: &Value) {
+        let Some(parent) = self.store.get(parent_id).cloned() else { return };
+        let id = self.store.new_id(true);
+        let title = input
+            .get("description")
+            .and_then(|d| d.as_str())
+            .map(String::from)
+            .or_else(|| input.get("prompt").and_then(|p| p.as_str()).map(|p| p.chars().take(60).collect()))
+            .unwrap_or_else(|| "subagent".into());
+        let t = now_ms();
+        let s = TreeNode {
+            id: id.clone(),
+            parent: Some(parent.id.clone()),
+            title: title.clone(),
+            engine: parent.engine.clone(),
+            model: parent.model.clone(),
+            effort: parent.effort.clone(),
+            perm_mode: parent.perm_mode.clone(),
+            allow_always: vec![],
+            session_id: None,
+            status: "working".into(),
+            archived: false,
+            readonly: true,
+            cwd: parent.cwd.clone(),
+            created: t,
+            updated: t,
+            usage: Usage { window: parent.usage.window, ..Usage::default() },
+            queue: vec![],
+            origin: None,
+            project: parent.project.clone(),
+            branch: parent.branch.clone(),
+            own_folder: false,
+            profile: None,
+            context_mark: None,
+            main: false,
+            delegated: false,
+            inbox: vec![],
+            routine: None,
+        };
+        self.store.add(s);
+        self.agent_count.store(self.store.tree.nodes.len(), Ordering::Relaxed);
+        self.rt.get_mut(parent_id).unwrap().subagents.insert(tool_id.to_string(), id.clone());
+        self.record(&id, json!({"kind": "subagent", "id": tool_id, "title": title, "status": "running"}));
+        if let Some(p) = input.get("prompt").and_then(|p| p.as_str()) {
+            self.record(&id, json!({"kind": "user", "text": p}));
+        }
+        self.emit_tree();
+    }
+
+    fn arm_idle(&mut self, id: &str) {
+        let r = self.rt.entry(id.to_string()).or_default();
+        r.idle_deadline = if self.idle_minutes == 0 { None } else { Some(Instant::now() + Duration::from_secs(self.idle_minutes * 60)) };
+    }
+
+    fn idle_sweep(&mut self) {
+        let now = Instant::now();
+        let due: Vec<String> = self
+            .rt
+            .iter()
+            .filter(|(_, r)| r.idle_deadline.map(|d| d <= now).unwrap_or(false) && !r.turn && r.approvals.is_empty() && r.handle.as_ref().map(|h| h.is_alive()).unwrap_or(false))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            let reason = format!("ended after {} idle minutes", self.idle_minutes);
+            self.end(&id, &reason);
+        }
+        for r in self.rt.values_mut() {
+            if r.idle_deadline.map(|d| d <= now).unwrap_or(false) && r.handle.is_none() {
+                r.idle_deadline = None;
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        for (id, r) in self.rt.iter_mut() {
+            if let Some(h) = r.handle.take() {
+                h.end();
+                if let Some(n) = self.store.get_mut(id) {
+                    n.status = "ended".into();
+                }
+            }
+        }
+        self.store.flush_tree();
+    }
+}
+
+/// A one-line excerpt of a message, for a note.
+fn excerpt(s: &str) -> String {
+    let one = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() > 200 {
+        format!("{}…", one.chars().take(200).collect::<String>())
+    } else {
+        one
+    }
+}
+
+fn clip(s: &str) -> String {
+    const MAX: usize = 4000;
+    if s.len() > MAX {
+        let cut = s.char_indices().map(|(i, _)| i).take_while(|&i| i <= MAX).last().unwrap_or(0);
+        format!("{}\n... ({} more chars)", &s[..cut], s.len() - cut)
+    } else {
+        s.to_string()
+    }
+}

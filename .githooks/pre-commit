@@ -1,0 +1,4 @@
+#!/bin/sh
+# Required before every commit: typecheck (tsc) and lint (oxlint). Enabled by
+# `git config core.hooksPath .githooks` (bun install does this via the prepare script).
+exec bun run check

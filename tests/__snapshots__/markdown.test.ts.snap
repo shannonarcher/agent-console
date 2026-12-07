@@ -1,0 +1,26 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`md output snapshot 1`] = `
+[
+  "<p>plain answer</p>",
+  
+"<p>Here is what I found for &quot;x&quot;.</p><ul><li>one</li><li>two with <code>code</code></li></ul><pre><code class="lang-ts">const a = 1;
+
+const b = 2;</code></pre><p>Done.</p>"
+,
+  "<h1>Title</h1><h2>Sub</h2><p>Text <b>bold</b> and <i>it</i> and <a href="https://example.com" target="_blank" rel="noopener">link</a>.</p><ol><li>a</li><li>b</li></ol><p>trailing</p>",
+  
+"<pre><code class="lang-">unclosed fence
+
+still code
+
+more</code></pre>"
+,
+  
+"<p>a</p><pre><code class="lang-js">x</code></pre><pre><code class="lang-">y
+
+z</code></pre><p>end &lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;q&quot;</p>"
+,
+  "<p>lines<br>with<br>breaks</p><ul><li>star list</li><li>again</li></ul><p>&gt; quote-ish</p><p>   indented</p>",
+]
+`;

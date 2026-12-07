@@ -1,0 +1,32 @@
+# dependencies and build output
+node_modules/
+/target/
+web/dist/
+
+# runtime state, history, transcripts and logs (can hold private content)
+state/
+/state*/
+*.log
+*.jsonl
+
+# secrets and local config
+.env
+.env.*
+*.env
+*.pem
+*.key
+
+# test output and screenshots
+e2e/out/
+e2e/out-*/
+e2e/test-results/
+e2e/playwright-report/
+test-results/
+playwright-report/
+
+# editor and OS noise
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/

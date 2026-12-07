@@ -1,0 +1,148 @@
+// The task panel next to the main chat: open tasks of the tree with their status and
+// one-line update (needs-you first, highlighted), click to open the agent doing it;
+// recently closed ones collapse below. The status line in the chat head toggles it.
+import { createSignal, For, Show } from "solid-js";
+import { current, node, openNode, send, tasks, tree } from "../store";
+import { rootOf, since, STATUS_LABEL, statusLine, tasksOf } from "../tasks";
+import type { Task } from "../types";
+import { Icon, type IconName } from "./icons";
+import { railOpen, setRailOpen } from "./Profile";
+
+const KEY = "ac.tasks";
+const [panelOpen, setPanelOpenState] = createSignal(
+  (() => {
+    try {
+      const v = localStorage.getItem(KEY);
+      return v === null ? window.innerWidth >= 1100 : v === "1";
+    } catch {
+      return true;
+    }
+  })(),
+);
+export { panelOpen };
+export function setPanelOpen(v: boolean) {
+  setPanelOpenState(v);
+  try {
+    localStorage.setItem(KEY, v ? "1" : "0");
+  } catch {}
+}
+
+// a clock for the "for 3m" labels
+const [now, setNow] = createSignal(Date.now());
+let timer = 0;
+function useClock() {
+  if (!timer) timer = window.setInterval(() => setNow(Date.now()), 15_000);
+}
+
+/** The tasks of the open chat's tree. */
+const mine = () => tasksOf(tasks(), tree.nodes, rootOf(tree.nodes, current()), now());
+/** The panel belongs to the main bot's chat, and to any top-level chat whose tree has tasks. */
+export const hasPanel = () => {
+  const n = node(current());
+  if (!n || n.parent) return false;
+  const m = mine();
+  return !!n.main || m.open.length + m.closed.length > 0;
+};
+
+/** The panel is on screen: open, and not stepped aside for the rail. */
+const shown = () => hasPanel() && panelOpen() && !railOpen();
+
+/** The status line in the chat head: "3 open · 1 needs you", a button that shows the panel. */
+export function TaskStatus() {
+  useClock();
+  const text = () => statusLine(mine().open) || "no open tasks";
+  const needs = () => mine().open.some((t) => t.status === "needs_you");
+  return (
+    <Show when={hasPanel()}>
+      <button
+        type="button"
+        id="task-status"
+        class={"chip-btn task-status" + (needs() ? " needs" : "") + (shown() ? " on" : "")}
+        title="Tasks of this tree: show or hide the task panel"
+        aria-pressed={shown()}
+        onClick={() => {
+          // the rail and the panel share the right side: the panel steps in for the rail
+          if (railOpen()) {
+            setRailOpen(false);
+            setPanelOpen(true);
+          } else setPanelOpen(!panelOpen());
+        }}
+      >
+        <span class={"tico " + (needs() ? "needs_you" : mine().open.length ? "working" : "done")}>
+          <Icon name={needs() ? "st-needs_you" : mine().open.length ? "st-working" : "st-done"} />
+        </span>
+        {text()}
+      </button>
+    </Show>
+  );
+}
+
+function TaskRow(p: { t: Task; closed?: boolean }) {
+  const owner = () => (p.t.owner ? tree.nodes[p.t.owner] : undefined);
+  const go = (e: MouseEvent) => {
+    e.preventDefault();
+    if (owner()) openNode(owner()!.id);
+  };
+  const line = () => (p.t.status === "needs_you" && p.t.needs ? p.t.needs : p.t.update);
+  const meta = () => {
+    const who = owner()?.title ?? p.t.owner ?? "";
+    const when = p.closed ? `${since(p.t.closed ?? p.t.updated, now())} ago` : `for ${since(p.t.created, now())}`;
+    return [who !== p.t.title ? who : "", when].filter(Boolean).join(" · ");
+  };
+  return (
+    <li class={"task " + p.t.status} data-task={p.t.id} data-owner={p.t.owner ?? ""}>
+      <div class="task-head">
+        <span class={"tico " + p.t.status} title={STATUS_LABEL[p.t.status] ?? p.t.status}>
+          <Icon name={`st-${p.t.status}` as IconName} />
+        </span>
+        <a class="task-title" href={owner() ? "?chat=" + owner()!.id : undefined} onClick={go} title={owner() ? `Open ${owner()!.title}` : p.t.title}>
+          {p.t.title}
+        </a>
+        <span class={"task-st " + p.t.status}>{STATUS_LABEL[p.t.status] ?? p.t.status}</span>
+        <Show when={!p.closed}>
+          <button type="button" class="icon-btn task-close" title="Close this task (marks it stopped; the agent keeps running)" aria-label={`Close task ${p.t.title}`} onClick={() => send({ op: "task_close", id: p.t.id })}>
+            <Icon name="x" />
+          </button>
+        </Show>
+      </div>
+      <Show when={line()}>
+        <div class="task-line" title={line()}>
+          {line()}
+        </div>
+      </Show>
+      <div class="task-meta">{meta()}</div>
+    </li>
+  );
+}
+
+export function TaskPanel() {
+  useClock();
+  const m = mine;
+  return (
+    <aside id="tasks" hidden={!shown()} aria-label="Tasks">
+      <div class="tasks-head">
+        <span class="tasks-title">Tasks</span>
+        <span class="tasks-count">{statusLine(m().open)}</span>
+        <span class="grow" />
+        <button type="button" class="icon-btn" id="tasks-collapse" title="Collapse the task panel" aria-label="Collapse the task panel" onClick={() => setPanelOpen(false)}>
+          <Icon name="chevron" />
+        </button>
+      </div>
+      <div class="tasks-body">
+        <ul class="task-list" id="tasks-open">
+          <For each={m().open} fallback={<li class="none">No open tasks. Work the main bot delegates shows up here.</li>}>
+            {(t) => <TaskRow t={t} />}
+          </For>
+        </ul>
+        <Show when={m().closed.length}>
+          <details class="tasks-closed" id="tasks-closed">
+            <summary>{`Recently closed (${m().closed.length})`}</summary>
+            <ul class="task-list">
+              <For each={m().closed}>{(t) => <TaskRow t={t} closed />}</For>
+            </ul>
+          </details>
+        </Show>
+      </div>
+    </aside>
+  );
+}

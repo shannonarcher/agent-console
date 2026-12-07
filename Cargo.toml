@@ -1,0 +1,45 @@
+[package]
+name = "agent-console"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bytes = "1"
+anyhow = "1.0.105"
+axum = { version = "0.8.9", features = ["ws"] }
+futures-util = "0.3.34"
+parking_lot = "0.13.0"
+regex = "1.13.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["full"] }
+tower-http = { version = "0.7.1", features = ["fs", "set-header"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+hmac = "0.12"
+sha2 = "0.10"
+getrandom = "0.2"
+rusqlite = { version = "0.37", features = ["bundled"] }
+chrono-tz = "0.10"
+
+[[bin]]
+name = "agent-console"
+path = "src/main.rs"
+
+[[bin]]
+name = "agent-console-host"
+path = "src/bin/host.rs"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio-tungstenite = "0.30.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = false
+
+[profile.dev]
+opt-level = 1

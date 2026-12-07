@@ -1,0 +1,369 @@
+//! Approval rules: tool kinds, the allow list, and the hard-deny list.
+//! `decide` returns Allow (the console answers yes) or Ask (card for the user,
+//! with the reason when it is a hard-deny).
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde_json::Value;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decision {
+    Allow(&'static str), // by: auto | rule | always
+    Ask(Option<&'static str>),
+}
+
+pub struct ToolRequest<'a> {
+    #[allow(dead_code)]
+    pub name: &'a str,
+    pub kind: &'a str,
+    pub input: &'a Value,
+}
+
+/// Map engine tool names onto the console's tool kinds.
+pub fn tool_kind(name: &str, hint: Option<&str>) -> &'static str {
+    if let Some(h) = hint {
+        if h != "other" {
+            return match h {
+                "read" => "read",
+                "search" => "search",
+                "edit" => "edit",
+                "delete" => "edit",
+                "move" => "edit",
+                "execute" => "execute",
+                "fetch" => "fetch",
+                "think" => "think",
+                "delegate" => "delegate",
+                _ => "other",
+            };
+        }
+    }
+    let n = name.to_ascii_lowercase();
+    match n.as_str() {
+        "read" | "notebookread" | "ls" => "read",
+        "glob" | "grep" | "search" | "websearch" => "search",
+        "edit" | "write" | "multiedit" | "notebookedit" | "create_file" | "str_replace" => "edit",
+        "bash" | "powershell" | "shell" | "execute" | "run_command" => "execute",
+        "webfetch" | "fetch" => "fetch",
+        "task" | "agent" => "delegate",
+        "todowrite" | "todoread" | "think" | "exitplanmode" | "enterplanmode" => "think",
+        _ if n.starts_with("mcp__") => "mcp",
+        _ => "other",
+    }
+}
+
+/// When neither the name nor the engine's hint identifies the tool (Grok's ACP
+/// tool calls carry titles like "run_terminal_command"), look at the input shape.
+pub fn infer_kind(name: &str, hint: Option<&str>, input: &Value) -> &'static str {
+    let k = tool_kind(name, hint);
+    if k != "other" {
+        return k;
+    }
+    let n = name.to_ascii_lowercase();
+    if input.get("command").and_then(|c| c.as_str()).is_some() || n.contains("terminal") || n.contains("shell") || n.contains("command") {
+        return "execute";
+    }
+    if n.contains("write") || n.contains("edit") || n.contains("patch") || n.contains("replace") || n.contains("create") {
+        return "edit";
+    }
+    if n.contains("read") || n.contains("view") || n.contains("open") || n.contains("list") {
+        return "read";
+    }
+    if n.contains("search") || n.contains("grep") || n.contains("glob") || n.contains("find") {
+        return "search";
+    }
+    if n.contains("fetch") || n.contains("http") || n.contains("web") {
+        return "fetch";
+    }
+    "other"
+}
+
+pub struct RequestText {
+    pub command: String,
+    pub paths: Vec<String>,
+    pub all: String,
+}
+
+pub fn request_text(input: &Value) -> RequestText {
+    let command = input.get("command").and_then(|c| c.as_str()).unwrap_or("").to_string();
+    let mut paths = vec![];
+    for k in ["file_path", "path", "notebook_path", "target", "destination", "source"] {
+        if let Some(p) = input.get(k).and_then(|v| v.as_str()) {
+            paths.push(p.to_string());
+        }
+    }
+    if let Some(arr) = input.get("paths").and_then(|v| v.as_array()) {
+        for p in arr {
+            if let Some(s) = p.as_str() {
+                paths.push(s.to_string());
+            }
+        }
+    }
+    let mut all = command.clone();
+    for p in &paths {
+        all.push('\n');
+        all.push_str(p);
+    }
+    RequestText { command, paths, all }
+}
+
+macro_rules! re {
+    ($name:ident, $pat:expr) => {
+        static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($pat).unwrap());
+    };
+}
+
+re!(ENV_ANY, r#"(?i)(^|[\\/\s"'=])\.env(\.[\w-]+)?(\s|$|["'])"#);
+re!(ENV_PATH, r"(?i)(^|[\\/])\.env(\.[\w-]+)?$");
+re!(SHELL_CFG, r"(?i)(\.bashrc|\.zshrc|\.zshenv|\.zprofile|\.bash_profile|\.profile|\.bash_login|Microsoft\.PowerShell_profile\.ps1)\b");
+re!(RM_RF, r"(?i)\brm\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r)\b|\brm\s+-r\b|\brimraf\b|Remove-Item\b.*-Recurse");
+re!(GIT_PUSH, r"\bgit\s+push\b");
+re!(PR_MERGE, r"\bgh\s+pr\s+merge\b");
+re!(KILL, r"(?i)\b(kill|pkill|killall|taskkill|Stop-Process)\b");
+re!(PRINTENV, r"(?i)\b(printenv|Get-ChildItem\s+env:|dir\s+env:)\b|(^|[;&|]\s*)env\s*($|[;&|])");
+re!(DOT_DIRS, r"(?i)(^|[\\/~])\.(grok|claude)([\\/]|$)");
+re!(READ_CMD, r"^\s*(cat|head|tail|ls|rg|grep)\b");
+re!(SUBST, r"\$\(|`|>");
+re!(SPLIT, r"\s*(?:&&|\|\||;|\|)\s*");
+
+static SAFE_COMMANDS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r"^git\s+(status|diff|log|show|branch|rev-parse|remote)(\s|$)",
+        r"^rg(\s|$)",
+        r"^ls(\s|$)",
+        r"^dir(\s|$)",
+        r"^cat(\s|$)",
+        r"^head(\s|$)",
+        r"^tail(\s|$)",
+        r"^wc(\s|$)",
+        r"^pwd(\s|$)",
+        r"^echo(\s|$)",
+        r"^agent-browser\b.*\b(snapshot|eval|screenshot)(\s|$)",
+    ]
+    .iter()
+    .map(|p| Regex::new(p).unwrap())
+    .collect()
+});
+
+/// Hard deny: always asks, in both modes, and the card says why.
+pub fn hard_deny_reason(r: &ToolRequest) -> Option<&'static str> {
+    let t = request_text(r.input);
+    if ENV_ANY.is_match(&t.all) || t.paths.iter().any(|p| ENV_PATH.is_match(p)) {
+        return Some("touches an env file");
+    }
+    if SHELL_CFG.is_match(&t.all) {
+        return Some("touches a shell config file");
+    }
+    if RM_RF.is_match(&t.command) {
+        return Some("recursive delete");
+    }
+    if GIT_PUSH.is_match(&t.command) {
+        return Some("git push");
+    }
+    if PR_MERGE.is_match(&t.command) {
+        return Some("merges a pull request");
+    }
+    if KILL.is_match(&t.command) {
+        return Some("kills processes");
+    }
+    if PRINTENV.is_match(&t.command) {
+        return Some("prints the environment");
+    }
+    if (r.kind == "edit" || r.kind == "execute")
+        && DOT_DIRS.is_match(&t.all)
+        && !(r.kind == "execute" && READ_CMD.is_match(&t.command))
+    {
+        return Some("writes under ~/.grok or ~/.claude");
+    }
+    None
+}
+
+pub const ALLOW_KINDS: [&str; 3] = ["read", "search", "think"];
+
+/// Console MCP tools that only observe; they never ask, even in ask mode.
+const CONSOLE_READ_TOOLS: [&str; 5] = ["list_agents", "get_agent", "read_transcript", "list_pending_approvals", "wait_for_agent"];
+
+/// Console MCP tools that only touch the caller's own subtree and notes: delegating and
+/// steering its own children never asks (each child asks for its own tools in ask mode).
+const CONSOLE_OWN_TOOLS: [&str; 20] = [
+    "delegate",
+    "message_child",
+    "stop_child",
+    "resume_child",
+    "list_projects",
+    "memory_read",
+    "history_search",
+    "history_read",
+    "inspect_child",
+    "redirect_child",
+    "task_list",
+    "task_create",
+    "task_update",
+    "routine_create",
+    "routine_update",
+    "routine_pause",
+    "routine_resume",
+    "routine_delete",
+    "routine_list",
+    "routine_run",
+];
+
+fn console_tool_allowed(r: &ToolRequest) -> bool {
+    let Some(t) = r.name.strip_prefix("mcp__console__") else { return false };
+    // memory_write on the caller's own notes (no node named)
+    CONSOLE_READ_TOOLS.contains(&t) || CONSOLE_OWN_TOOLS.contains(&t) || (t == "memory_write" && r.input.get("node").is_none_or(|n| n.is_null()))
+}
+
+/// Every simple command in a compound line must match. Substitution and redirects never match.
+pub fn command_allowed(command: &str) -> bool {
+    let c = command.trim();
+    if c.is_empty() || SUBST.is_match(c) {
+        return false;
+    }
+    let parts: Vec<&str> = SPLIT.split(c).map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    !parts.is_empty() && parts.iter().all(|p| SAFE_COMMANDS.iter().any(|re| re.is_match(p)))
+}
+
+pub fn decide(perm_mode: &str, allow_always: &[String], r: &ToolRequest) -> Decision {
+    if let Some(reason) = hard_deny_reason(r) {
+        return Decision::Ask(Some(reason));
+    }
+    if allow_always.iter().any(|k| k == r.kind) {
+        return Decision::Allow("always");
+    }
+    if console_tool_allowed(r) {
+        return Decision::Allow("rule");
+    }
+    if ALLOW_KINDS.contains(&r.kind) {
+        return Decision::Allow("rule");
+    }
+    if r.kind == "execute" && command_allowed(&request_text(r.input).command) {
+        return Decision::Allow("rule");
+    }
+    if perm_mode == "auto" {
+        return Decision::Allow("auto");
+    }
+    Decision::Ask(None)
+}
+
+/// Short human title for a tool request, used on tool rows and cards.
+pub fn describe_tool(name: &str, input: &Value) -> String {
+    let t = request_text(input);
+    if !t.command.is_empty() {
+        return if t.command.chars().count() > 120 {
+            format!("{}...", t.command.chars().take(117).collect::<String>())
+        } else {
+            t.command
+        };
+    }
+    if !t.paths.is_empty() {
+        return t.paths.iter().map(|p| short_path(p)).collect::<Vec<_>>().join(", ");
+    }
+    for k in ["pattern", "query", "url", "description"] {
+        if let Some(s) = input.get(k).and_then(|v| v.as_str()) {
+            return s.to_string();
+        }
+    }
+    if let Some(s) = input.get("prompt").and_then(|v| v.as_str()) {
+        return s.chars().take(80).collect();
+    }
+    name.to_string()
+}
+
+pub fn short_path(p: &str) -> String {
+    p.rsplit(['\\', '/']).find(|s| !s.is_empty()).unwrap_or(p).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn req<'a>(name: &'a str, kind: &'a str, input: &'a Value) -> ToolRequest<'a> {
+        ToolRequest { name, kind, input }
+    }
+
+    #[test]
+    fn kinds() {
+        assert_eq!(tool_kind("Read", None), "read");
+        assert_eq!(tool_kind("Grep", None), "search");
+        assert_eq!(tool_kind("Edit", None), "edit");
+        assert_eq!(tool_kind("Bash", None), "execute");
+        assert_eq!(tool_kind("Task", None), "delegate");
+        assert_eq!(tool_kind("mcp__foo__bar", None), "mcp");
+        assert_eq!(tool_kind("Run tests", Some("execute")), "execute");
+    }
+
+    #[test]
+    fn safe_commands() {
+        assert!(command_allowed("git status"));
+        assert!(command_allowed("git log --oneline -5"));
+        assert!(command_allowed("ls -la && git diff"));
+        assert!(command_allowed("cat SPEC.md | head -20"));
+        assert!(!command_allowed("git status && bun test"));
+        assert!(!command_allowed("ls; rm x"));
+        assert!(!command_allowed("cat $(ls)"));
+        assert!(!command_allowed("ls > out.txt"));
+        assert!(!command_allowed("echo `whoami`"));
+    }
+
+    #[test]
+    fn hard_deny() {
+        let env = json!({"file_path": "C:/proj/.env"});
+        assert_eq!(hard_deny_reason(&req("Read", "read", &env)), Some("touches an env file"));
+        let envl = json!({"file_path": "/home/x/.env.local"});
+        assert_eq!(hard_deny_reason(&req("Read", "read", &envl)), Some("touches an env file"));
+        let ok = json!({"file_path": "src/environment.ts"});
+        assert_eq!(hard_deny_reason(&req("Read", "read", &ok)), None);
+        for (cmd, why) in [
+            ("rm -rf node_modules", "recursive delete"),
+            ("git push origin main", "git push"),
+            ("gh pr merge 12", "merges a pull request"),
+            ("pkill -f bun", "kills processes"),
+            ("printenv", "prints the environment"),
+            ("env", "prints the environment"),
+            ("cat ~/.zshrc", "touches a shell config file"),
+        ] {
+            let v = json!({ "command": cmd });
+            assert_eq!(hard_deny_reason(&req("Bash", "execute", &v)), Some(why), "{cmd}");
+        }
+        let v = json!({"command": "bun run env-check"});
+        assert_eq!(hard_deny_reason(&req("Bash", "execute", &v)), None);
+        let w = json!({"file_path": "C:/Users/x/.claude/settings.json"});
+        assert_eq!(hard_deny_reason(&req("Write", "edit", &w)), Some("writes under ~/.grok or ~/.claude"));
+        let c = json!({"command": "cat ~/.claude/settings.json"});
+        assert_eq!(hard_deny_reason(&req("Bash", "execute", &c)), None);
+    }
+
+    #[test]
+    fn decisions() {
+        let push = json!({"command": "git push"});
+        assert_eq!(decide("auto", &[], &req("Bash", "execute", &push)), Decision::Ask(Some("git push")));
+        assert_eq!(decide("ask", &[], &req("Bash", "execute", &push)), Decision::Ask(Some("git push")));
+        let read = json!({"file_path": "a.ts"});
+        assert_eq!(decide("ask", &[], &req("Read", "read", &read)), Decision::Allow("rule"));
+        let status = json!({"command": "git status"});
+        assert_eq!(decide("ask", &[], &req("Bash", "execute", &status)), Decision::Allow("rule"));
+        let test = json!({"command": "bun test"});
+        assert_eq!(decide("auto", &[], &req("Bash", "execute", &test)), Decision::Allow("auto"));
+        assert_eq!(decide("ask", &[], &req("Bash", "execute", &test)), Decision::Ask(None));
+        let none = json!({});
+        assert_eq!(decide("ask", &[], &req("mcp__console__list_agents", "mcp", &none)), Decision::Allow("rule"));
+        assert_eq!(decide("ask", &[], &req("mcp__console__spawn_agent", "mcp", &none)), Decision::Ask(None));
+        assert_eq!(decide("ask", &[], &req("mcp__console__delegate", "mcp", &json!({"brief": "x"}))), Decision::Allow("rule"));
+        assert_eq!(decide("ask", &[], &req("mcp__console__message_child", "mcp", &none)), Decision::Allow("rule"));
+        assert_eq!(decide("ask", &[], &req("mcp__console__redirect_child", "mcp", &none)), Decision::Allow("rule"));
+        assert_eq!(decide("ask", &[], &req("mcp__console__task_update", "mcp", &none)), Decision::Allow("rule"));
+        assert_eq!(decide("ask", &[], &req("mcp__console__memory_write", "mcp", &json!({"text": "x"}))), Decision::Allow("rule"));
+        assert_eq!(decide("ask", &[], &req("mcp__console__memory_write", "mcp", &json!({"node": "a2", "text": "x"}))), Decision::Ask(None));
+        let edit = json!({"file_path": "a.ts"});
+        assert_eq!(decide("ask", &["edit".to_string()], &req("Edit", "edit", &edit)), Decision::Allow("always"));
+    }
+
+    #[test]
+    fn titles() {
+        assert_eq!(describe_tool("Read", &json!({"file_path": "C:\\a\\b\\c.ts"})), "c.ts");
+        assert_eq!(describe_tool("Bash", &json!({"command": "git status"})), "git status");
+        assert_eq!(describe_tool("Glob", &json!({"pattern": "**/*.rs"})), "**/*.rs");
+        assert_eq!(describe_tool("Other", &json!({})), "Other");
+    }
+}

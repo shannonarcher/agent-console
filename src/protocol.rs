@@ -1,0 +1,328 @@
+//! Wire protocol and state types. These mirror `server/types.ts` exactly so the
+//! existing static frontend works unchanged against the Rust server.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Usage {
+    pub context: u64,
+    pub window: u64,
+    pub input: u64,
+    pub output: u64,
+    pub cost: f64,
+    pub turns: u64,
+}
+
+impl Default for Usage {
+    fn default() -> Self {
+        Usage { context: 0, window: 200_000, input: 0, output: 0, cost: 0.0, turns: 0 }
+    }
+}
+
+fn default_status() -> String {
+    "ended".into()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct TreeNode {
+    pub id: String,
+    pub parent: Option<String>,
+    pub title: String,
+    pub engine: String,
+    pub model: String,
+    pub effort: String,
+    pub perm_mode: String,
+    #[serde(default)]
+    pub allow_always: Vec<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default = "default_status")]
+    pub status: String,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub readonly: bool,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub created: u64,
+    #[serde(default)]
+    pub updated: u64,
+    #[serde(default)]
+    pub usage: Usage,
+    #[serde(default)]
+    pub queue: Vec<String>,
+    /// Who created the node when it was not the UI ("mcp"); lets the console cap and label bot-spawned agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// The project folder this agent's git worktree was made from (None: it owns its folder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// The git branch checked out in the agent's folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The console gave this agent its folder (a worktree or a new project folder). False for
+    /// agents from before worktrees: they keep their folder unless another live agent holds it.
+    #[serde(default)]
+    pub own_folder: bool,
+    /// Who the agent is (persona, instructions, rules) and its avatar. Every agent has one
+    /// (filled with a default avatar on load and at creation); `bot` is the pre-1.0 name.
+    #[serde(default, alias = "bot", skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Profile>,
+    /// "<session id>#<compaction n>": that engine session was given the working context
+    /// of that compaction, so resuming it does not inject it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_mark: Option<String>,
+    /// The main bot: the user's default chat, which delegates long work to children.
+    /// At most one top-level agent has it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub main: bool,
+    /// Started by its parent's `delegate`: when a turn ends, its final message is posted
+    /// to the parent as a child report.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub delegated: bool,
+    /// Child reports and notes waiting to go to this agent with its next turn
+    /// (`{kind: "report"|"note", child, text, wake}`). A report starts a turn; a note waits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inbox: Vec<Value>,
+    /// A routine run's short-lived child: the run id ("rt-1a2b#3"). Its final message is
+    /// the routine's report in its parent's chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine: Option<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Profile {
+    #[serde(default)]
+    pub persona: String,
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(default)]
+    pub rules: Vec<String>,
+    /// Missing: the agent's default avatar (see `Avatar::for_id`), filled in by `ensure_profile`.
+    #[serde(default = "Avatar::unset")]
+    pub avatar: Avatar,
+}
+
+/// The animated avatar: a shape (round, square, antenna, visor) and a color.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Avatar {
+    #[serde(default = "default_shape")]
+    pub shape: String,
+    #[serde(default = "default_color")]
+    pub color: String,
+}
+
+fn default_shape() -> String {
+    "round".into()
+}
+fn default_color() -> String {
+    "#7c5cff".into()
+}
+
+impl Default for Avatar {
+    fn default() -> Self {
+        Avatar { shape: default_shape(), color: default_color() }
+    }
+}
+
+pub const AVATAR_SHAPES: &[&str] = &["round", "square", "antenna", "visor"];
+pub const AVATAR_COLORS: &[&str] = &["#7c5cff", "#ff8800", "#22aa66", "#e0457b", "#2f80ed", "#c9a227"];
+
+impl Avatar {
+    /// No avatar chosen yet (a profile sent without one).
+    pub fn unset() -> Avatar {
+        Avatar { shape: String::new(), color: String::new() }
+    }
+
+    pub fn is_unset(&self) -> bool {
+        self.shape.is_empty()
+    }
+
+    /// The default avatar of an agent: picked from its id, so it never changes on reload.
+    pub fn for_id(id: &str) -> Avatar {
+        let h = id.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+        Avatar {
+            shape: AVATAR_SHAPES[(h % AVATAR_SHAPES.len() as u64) as usize].into(),
+            color: AVATAR_COLORS[((h >> 16) % AVATAR_COLORS.len() as u64) as usize].into(),
+        }
+    }
+}
+
+impl Profile {
+    pub fn default_for(id: &str) -> Profile {
+        Profile { avatar: Avatar::for_id(id), ..Profile::default() }
+    }
+}
+
+impl TreeNode {
+    /// Gives an agent without a profile (older state, or a new node) its default one, and
+    /// a profile without an avatar the agent's default avatar.
+    pub fn ensure_profile(&mut self) -> bool {
+        match &mut self.profile {
+            Some(p) if p.avatar.is_unset() => p.avatar = Avatar::for_id(&self.id),
+            Some(_) => return false,
+            None => self.profile = Some(Profile::default_for(&self.id)),
+        }
+        true
+    }
+}
+
+fn one() -> u64 {
+    1
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct TreeFile {
+    #[serde(default)]
+    pub nodes: Vec<TreeNode>,
+    #[serde(rename = "nextAgent", default = "one")]
+    pub next_agent: u64,
+    #[serde(rename = "nextSub", default = "one")]
+    pub next_sub: u64,
+}
+
+impl Default for TreeFile {
+    fn default() -> Self {
+        TreeFile { nodes: vec![], next_agent: 1, next_sub: 1 }
+    }
+}
+
+/// Console settings, saved in `state/theme.json` and sent in `hello`. Fields added later
+/// have serde defaults, so an older file loads unchanged.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ThemeSettings {
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default)]
+    pub accent: Option<String>,
+    /// Agent colours in the agent list (the avatars stay neutral there when off).
+    #[serde(default)]
+    pub stripe: bool,
+    /// New agents: engine, model and effort used when the spawn does not name them.
+    #[serde(default = "default_engine")]
+    pub default_engine: String,
+    #[serde(default = "default_model")]
+    pub default_model: String,
+    #[serde(default = "default_effort")]
+    pub default_effort: String,
+}
+
+fn default_theme() -> String {
+    "system".into()
+}
+fn default_engine() -> String {
+    "claude".into()
+}
+fn default_model() -> String {
+    "opus".into()
+}
+fn default_effort() -> String {
+    "high".into()
+}
+
+impl Default for ThemeSettings {
+    fn default() -> Self {
+        ThemeSettings {
+            theme: "system".into(),
+            accent: None,
+            stripe: false,
+            default_engine: default_engine(),
+            default_model: default_model(),
+            default_effort: default_effort(),
+        }
+    }
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct EngineInfo {
+    pub name: String,
+    pub label: String,
+    pub models: Vec<String>,
+    #[serde(rename = "defaultModel")]
+    pub default_model: String,
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Client -> server operations.
+#[derive(Deserialize, Debug)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ClientOp {
+    Spawn {
+        parent: Option<String>,
+        engine: String,
+        model: Option<String>,
+        effort: Option<String>,
+        title: Option<String>,
+        cwd: Option<String>,
+        mode: Option<String>,
+        prompt: Option<String>,
+        /// Profile and avatar (optional: a default avatar is picked from the id).
+        #[serde(default, alias = "bot")]
+        profile: Option<Profile>,
+        /// Make it the main bot (top-level only).
+        #[serde(default)]
+        main: bool,
+    },
+    /// Mark (or unmark) a top-level agent as the main bot.
+    SetMain { node: String, main: bool },
+    Send { node: String, text: String },
+    /// Close an open task by hand (it becomes "stopped").
+    TaskClose { id: String },
+    SendNow { node: String },
+    Unqueue { node: String, index: usize },
+    /// `from`: with `before`, load back at least to this seq (a history-search jump).
+    Open { node: String, before: Option<u64>, after: Option<u64>, #[serde(default)] from: Option<u64> },
+    /// Full-text search of one agent's history (answered with `history_hits`).
+    HistorySearch { node: String, query: String },
+    /// Compact the working context now, or at the end of the current turn.
+    Compact { node: String },
+    Approve { node: String, id: String, decision: String, message: Option<String> },
+    /// Answers to a question card: question text -> label, list of labels, or free text.
+    Answer { node: String, id: String, answers: Value },
+    Interrupt { node: String },
+    End { node: String },
+    Resume { node: String },
+    Archive { node: String },
+    Restore { node: String },
+    Delete { node: String },
+    Rename { node: String, title: String },
+    Mode { node: String, mode: String },
+    Model { node: String, model: Option<String>, effort: Option<String> },
+    Cwd { node: String, cwd: String },
+    Theme { settings: Value },
+    /// Profiles and memory (agents/profile.rs). `bot_save` / `bot` are the old names.
+    #[serde(alias = "bot_save")]
+    ProfileSave { node: String, #[serde(alias = "bot")] profile: Option<Profile> },
+    MemoryGet { node: String },
+    MemorySave { node: String, text: String },
+    /// Routines (agents/runs.rs): create (no id; `routine.owner` names the owner) or change.
+    RoutineSave { id: Option<String>, routine: Value },
+    RoutineToggle { id: String, enabled: bool },
+    RoutineDelete { id: String },
+    RoutineRun { id: String },
+    EndIdle,
+    /// A client-side timing sample (tab switch etc.) for /metrics.
+    Perf { name: String, ms: f64 },
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Unix time in milliseconds with sub-millisecond precision, for wire-delay measurement.
+pub fn now_ms_f64() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
+}

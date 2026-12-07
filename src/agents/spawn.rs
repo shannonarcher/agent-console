@@ -1,0 +1,267 @@
+//! Starting a new agent. Preparing its folder runs git (init, worktree add: a few hundred
+//! milliseconds on Windows), so that part runs on a blocking thread while the actor keeps
+//! streaming every other agent; the result comes back as a `SpawnDone` and the actor
+//! creates the node, starts the engine and answers whoever asked.
+use std::sync::atomic::Ordering;
+
+use serde_json::{json, Value};
+use tokio::sync::oneshot;
+
+use super::Manager;
+use crate::bus::Client;
+use crate::engines::Registry;
+use crate::protocol::{now_ms, TreeNode, Usage};
+use crate::workdir::{self, Workdir};
+
+/// Who to answer once the agent exists.
+pub(crate) enum SpawnReply {
+    /// The browser: a toast, then the first prompt. `main`: it becomes the main bot.
+    Ui { client: Client, prompt: Option<String>, main: bool },
+    /// An MCP `spawn_agent` call: the first prompt, then the node as the tool result.
+    Mcp { prompt: Option<String>, reply: oneshot::Sender<Result<Value, String>> },
+    /// An MCP `delegate` call: a reporting child gets the brief; the parent's chat gets a
+    /// delegation card; the tool answers at once (the parent does not wait for the work).
+    Delegate { brief: String, task: String, reply: oneshot::Sender<Result<Value, String>> },
+    /// A routine run: the child gets the routine's prompt; `direct`: it works in the
+    /// routine's own scratch folder (not a worktree).
+    Routine { run: String, text: String, direct: bool },
+}
+
+pub(crate) struct SpawnReq {
+    pub id: String,
+    pub parent: Option<TreeNode>,
+    pub engine: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub title: Option<String>,
+    pub mode: Option<String>,
+    pub origin: Option<String>,
+    pub profile: Option<crate::protocol::Profile>,
+    pub reply: SpawnReply,
+    /// A chosen folder held for this spawn until it finishes (see `folder_owner`).
+    pub reserved: Option<String>,
+}
+
+pub(crate) struct SpawnDone {
+    pub req: SpawnReq,
+    pub wd: Result<Workdir, String>,
+}
+
+/// How the new agent's folder is made.
+enum Plan {
+    Fresh { projects_dir: std::path::PathBuf, title: String, id: String },
+    Direct { path: String },
+    Worktree { source: String, id: String, title: String },
+}
+
+impl Plan {
+    fn run(self) -> Result<Workdir, String> {
+        match self {
+            Plan::Fresh { projects_dir, title, id } => workdir::fresh_project(&projects_dir, &title, &id),
+            Plan::Direct { path } => workdir::direct(&path),
+            Plan::Worktree { source, id, title } => workdir::worktree(&source, &id, &title),
+        }
+    }
+}
+
+impl Manager {
+    /// Validate a spawn, decide its folder and prepare it off the actor. The agent appears
+    /// when `finish_spawn` runs; an error found here is sent to the requester at once.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_spawn(
+        &mut self,
+        parent: Option<String>,
+        engine: &str,
+        model: Option<String>,
+        effort: Option<String>,
+        title: Option<String>,
+        cwd: Option<String>,
+        mode: Option<String>,
+        origin: Option<&str>,
+        profile: Option<crate::protocol::Profile>,
+        reply: SpawnReply,
+    ) {
+        if let Err(e) = self.try_begin_spawn(parent, engine, model, effort, title, cwd, mode, origin, profile, reply) {
+            self.spawn_failed(e.1, e.0);
+        }
+    }
+
+    /// The spawn could not happen: a delegation's task fails, and whoever asked hears why.
+    fn spawn_failed(&mut self, reply: SpawnReply, e: String) {
+        if let SpawnReply::Delegate { task, .. } = &reply {
+            self.move_task(task, "failed", &e);
+        }
+        if let SpawnReply::Routine { run, .. } = &reply {
+            self.routine_failed(run, &e);
+        }
+        answer_err(reply, e);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_begin_spawn(
+        &mut self,
+        parent: Option<String>,
+        engine: &str,
+        model: Option<String>,
+        effort: Option<String>,
+        title: Option<String>,
+        cwd: Option<String>,
+        mode: Option<String>,
+        origin: Option<&str>,
+        profile: Option<crate::protocol::Profile>,
+        reply: SpawnReply,
+    ) -> Result<(), (String, SpawnReply)> {
+        if !self.registry.has(engine) {
+            return Err((format!("unknown engine {engine}"), reply));
+        }
+        let parent = parent.and_then(|p| self.store.get(&p).cloned());
+        let id = self.store.new_id(false);
+        let t = title.clone().unwrap_or_default();
+        let named = cwd.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+        let explicit = named.is_some();
+        let mut reserved = None;
+        let main_home = matches!(reply, SpawnReply::Ui { main: true, .. }) && parent.is_none() && !explicit;
+        let scratch = matches!(reply, SpawnReply::Routine { direct: true, .. });
+        let plan = match named.or_else(|| parent.as_ref().map(|p| p.cwd.clone())) {
+            // a routine run: the routine's own scratch folder, reused run after run
+            Some(path) if scratch => Plan::Direct { path },
+            // the main bot with no project: a home folder of its own under the state dir
+            // (it delegates project work to children, which get worktrees of the projects)
+            None if main_home => Plan::Direct { path: self.state_dir.join("agents").join(&id).join("home").to_string_lossy().to_string() },
+            // no project and no parent: a brand-new project folder
+            None => Plan::Fresh { projects_dir: self.projects_dir.clone(), title: t, id: id.clone() },
+            Some(source) => {
+                let path = std::path::Path::new(&self.default_cwd).join(&source).to_string_lossy().to_string();
+                let p = std::path::Path::new(&path);
+                // Always a worktree of an existing project. Only a folder named explicitly
+                // that is missing or empty is used directly: it becomes this agent's new project.
+                let empty = !p.exists() || std::fs::read_dir(p).map(|mut d| d.next().is_none()).unwrap_or(false);
+                if explicit && empty {
+                    if let Some(o) = self.folder_owner(&path, &id) {
+                        let e = format!("{path} is in use by {} ({}); pick another folder", o.title, o.id);
+                        return Err((e, reply));
+                    }
+                    let k = workdir::key(&path);
+                    if !self.reserved.insert(k.clone()) {
+                        return Err((format!("{path} is being set up for another new agent"), reply));
+                    }
+                    reserved = Some(k);
+                    Plan::Direct { path }
+                } else {
+                    Plan::Worktree { source: path, id: id.clone(), title: t }
+                }
+            }
+        };
+        let req = SpawnReq {
+            id,
+            parent,
+            engine: engine.to_string(),
+            model,
+            effort,
+            title,
+            mode,
+            origin: origin.map(String::from),
+            profile,
+            reply,
+            reserved,
+        };
+        let tx = self.spawn_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let wd = plan.run();
+            let _ = tx.send(SpawnDone { req, wd });
+        });
+        Ok(())
+    }
+
+    /// The folder is ready (or failed): create the node, start it, answer the requester.
+    pub(crate) fn finish_spawn(&mut self, done: SpawnDone) {
+        let SpawnDone { req, wd } = done;
+        if let Some(k) = &req.reserved {
+            self.reserved.remove(k);
+        }
+        let wd = match wd {
+            Ok(wd) => wd,
+            Err(e) => return self.spawn_failed(req.reply, format!("could not prepare a folder for the new agent: {e}")),
+        };
+        let engine = req.engine.as_str();
+        let parent = req.parent.as_ref();
+        let t = now_ms();
+        let n = TreeNode {
+            id: req.id.clone(),
+            parent: parent.map(|p| p.id.clone()),
+            title: req.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| format!("{} agent", Registry::label(engine))),
+            engine: engine.into(),
+            // Unnamed model/effort: the console's "new agents" setting (Opus at high unless changed).
+            model: req.model.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| {
+                if engine == self.theme.default_engine { self.theme.default_model.clone() } else { Registry::default_model(engine).into() }
+            }),
+            effort: req.effort.filter(|e| !e.trim().is_empty()).unwrap_or_else(|| self.theme.default_effort.clone()),
+            perm_mode: req.mode.or_else(|| parent.map(|p| p.perm_mode.clone())).unwrap_or_else(|| "auto".into()),
+            allow_always: parent.map(|p| p.allow_always.clone()).unwrap_or_default(),
+            session_id: None,
+            status: "idle".into(),
+            archived: false,
+            readonly: false,
+            cwd: wd.cwd,
+            created: t,
+            updated: t,
+            usage: Usage::default(),
+            queue: vec![],
+            origin: req.origin,
+            project: wd.project,
+            branch: wd.branch,
+            own_folder: true,
+            profile: req.profile,
+            context_mark: None,
+            main: matches!(req.reply, SpawnReply::Ui { main: true, .. }) && parent.is_none(),
+            delegated: matches!(req.reply, SpawnReply::Delegate { .. }),
+            inbox: vec![],
+            routine: match &req.reply {
+                SpawnReply::Routine { run, .. } => Some(run.clone()),
+                _ => None,
+            },
+        };
+        let id = n.id.clone();
+        if n.main {
+            // at most one main bot
+            for m in self.store.tree.nodes.iter_mut() {
+                m.main = false;
+            }
+        }
+        self.store.add(n.clone());
+        self.agent_count.store(self.store.tree.nodes.len(), Ordering::Relaxed);
+        self.emit_tree();
+        self.start(&id, false);
+        match req.reply {
+            SpawnReply::Ui { client, prompt, .. } => {
+                client.send(&json!({"type": "toast", "level": "info", "text": format!("started {}", n.title)}));
+                if let Some(p) = prompt.filter(|p| !p.trim().is_empty()) {
+                    if let Err(e) = self.send(&id, p.trim().to_string()) {
+                        client.send(&json!({"type": "toast", "level": "error", "text": e}));
+                    }
+                }
+            }
+            SpawnReply::Mcp { prompt, reply } => {
+                let r = match prompt.map(|p| self.send(&id, p)) {
+                    Some(Err(e)) => Err(e),
+                    _ => self.need(&id).map(|n| self.node_json(&n)),
+                };
+                let _ = reply.send(r);
+            }
+            SpawnReply::Delegate { brief, task, reply } => {
+                let _ = reply.send(self.finish_delegate(&id, &brief, &task));
+            }
+            SpawnReply::Routine { run, text, .. } => self.finish_routine_spawn(&id, &run, &text),
+        }
+    }
+}
+
+fn answer_err(reply: SpawnReply, e: String) {
+    match reply {
+        SpawnReply::Ui { client, .. } => client.send(&json!({"type": "toast", "level": "error", "text": e})),
+        SpawnReply::Mcp { reply, .. } | SpawnReply::Delegate { reply, .. } => {
+            let _ = reply.send(Err(e));
+        }
+        SpawnReply::Routine { .. } => {}
+    }
+}

@@ -1,0 +1,197 @@
+// Every agent has a profile: an animated avatar, persona, instructions and rules, plus a
+// notes file (memory). Top-level agents also have schedules and webhooks. All of it is
+// edited in the right rail; the New dialog can set the profile at spawn.
+import { createEffect, createSignal, For, on, Show } from "solid-js";
+import { current, memory, node, send } from "../store";
+import type { Avatar, Profile, TreeNode } from "../types";
+import { stripeColor } from "./icons";
+import { RoutinesTab } from "./Routines";
+
+export const SHAPES = ["round", "square", "antenna", "visor"] as const;
+export const COLORS = ["#7c5cff", "#ff8800", "#22aa66", "#e0457b", "#2f80ed", "#c9a227"];
+
+/** The agent's avatar (the server always sends one; the fallback covers a node from an older server). */
+export const avatarOf = (n: TreeNode): Avatar => (n.profile?.avatar?.shape ? n.profile.avatar : { shape: "round", color: stripeColor(n.id) });
+
+/** CSS-animated face: shape, color, blinking eyes (still under reduced motion). */
+export function AgentAvatar(p: { avatar: Avatar; id?: string; class?: string; title?: string }) {
+  return (
+    <span id={p.id} class={`avatar face ${p.avatar.shape} ${p.class ?? ""}`} style={{ "--face": p.avatar.color }} aria-hidden="true" title={p.title}>
+      <i class="eye l" />
+      <i class="eye r" />
+    </span>
+  );
+}
+
+/** Shape and color. `value` null: none chosen yet (the agent gets its default avatar). */
+export function AvatarPicker(p: { value: Avatar | null; onChange: (a: Avatar) => void; name: string }) {
+  const color = () => p.value?.color ?? COLORS[0];
+  const shape = () => p.value?.shape ?? "";
+  return (
+    <div class="avatar-picker" role="radiogroup" aria-label="Avatar">
+      <For each={SHAPES}>
+        {(s) => (
+          <label class={"pick" + (shape() === s ? " sel" : "")} title={s}>
+            <input type="radio" name={p.name} value={s} checked={shape() === s} onChange={() => p.onChange({ shape: s, color: color() })} />
+            <AgentAvatar avatar={{ shape: s, color: color() }} />
+          </label>
+        )}
+      </For>
+      <span class="colors">
+        <For each={COLORS}>
+          {(c) => (
+            <button
+              type="button"
+              class={"swatch-dot" + (p.value?.color === c ? " sel" : "")}
+              style={{ background: c }}
+              title={c}
+              aria-label={`Color ${c}`}
+              onClick={() => p.onChange({ shape: shape() || "round", color: c })}
+            />
+          )}
+        </For>
+        <input type="color" aria-label="Custom color" value={color()} onInput={(e) => p.onChange({ shape: shape() || "round", color: e.currentTarget.value })} />
+      </span>
+    </div>
+  );
+}
+
+export const rulesOf = (text: string) =>
+  text
+    .split("\n")
+    .map((r) => r.trim())
+    .filter((r) => r);
+
+// ---------- right rail ----------
+const RAIL_KEY = "ac.rail";
+const [railOpen, setRailOpenState] = createSignal(
+  (() => {
+    try {
+      return localStorage.getItem(RAIL_KEY) === "1";
+    } catch {
+      return false;
+    }
+  })(),
+);
+export { railOpen };
+export function setRailOpen(v: boolean) {
+  setRailOpenState(v);
+  try {
+    localStorage.setItem(RAIL_KEY, v ? "1" : "0");
+  } catch {}
+}
+type Tab = "profile" | "memory" | "routines";
+const [tab, setTab] = createSignal<Tab>("profile");
+
+function ProfileTab(p: { n: TreeNode }) {
+  const [avatar, setAvatar] = createSignal<Avatar>(avatarOf(p.n));
+  let form!: HTMLFormElement;
+  const f = (name: string) => form.elements.namedItem(name) as HTMLInputElement;
+  // only when the saved avatar changes, not on every status or usage update of the node
+  createEffect(on(() => [p.n.id, p.n.profile?.avatar?.shape, p.n.profile?.avatar?.color], () => setAvatar(avatarOf(p.n))));
+  const pr = () => p.n.profile;
+  const pct = () => {
+    const u = p.n.usage;
+    return u?.window ? Math.round((u.context / u.window) * 100) : 0;
+  };
+  return (
+    <form
+      ref={form}
+      class="rail-form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        const profile: Profile = { persona: f("persona").value.trim(), instructions: f("instructions").value.trim(), rules: rulesOf(f("rules").value), avatar: avatar() };
+        send({ op: "profile_save", node: p.n.id, profile });
+      }}
+    >
+      <div class="lbl">
+        Avatar <AvatarPicker value={avatar()} onChange={setAvatar} name={`rail-shape-${p.n.id}`} />
+      </div>
+      <label>
+        Persona <textarea name="persona" rows={3} value={pr()?.persona ?? ""} placeholder="Who the agent is and how it talks" />
+      </label>
+      <label>
+        Instructions <textarea name="instructions" rows={3} value={pr()?.instructions ?? ""} placeholder="What it works on" />
+      </label>
+      <label>
+        Rules (one per line) <textarea name="rules" rows={3} value={(pr()?.rules ?? []).join("\n")} placeholder={"Never push\nAsk before deleting files"} />
+      </label>
+      <div class="dlg-actions">
+        <button type="submit" class="btn primary">
+          Save profile
+        </button>
+      </div>
+      <p class="hint">Applies when the agent next starts.</p>
+      <div class="rail-sec">
+        <div class="rail-sec-title">Context</div>
+        <p class="hint">
+          {`${pct()}% of the window in use. The console compacts on its own at 75%: older turns become a summary, the recent ones stay verbatim, and the full history stays searchable.`}
+        </p>
+        <button type="button" id="btn-compact" class="btn small" onClick={() => send({ op: "compact", node: p.n.id })}>
+          Compact context
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function MemoryTab(p: { n: TreeNode }) {
+  let ta!: HTMLTextAreaElement;
+  createEffect(on(() => p.n.id, (id) => send({ op: "memory_get", node: id })));
+  createEffect(() => {
+    const m = memory[p.n.id];
+    if (m && ta && document.activeElement !== ta) ta.value = m.text;
+  });
+  return (
+    <div class="rail-form">
+      <textarea id="memory-text" ref={ta} rows={14} spellcheck={false} aria-label="Memory" />
+      <div class="dlg-actions">
+        <button type="button" class="btn" onClick={() => send({ op: "memory_get", node: p.n.id })}>
+          Reload
+        </button>
+        <button type="button" class="btn primary" onClick={() => send({ op: "memory_save", node: p.n.id, text: ta.value })}>
+          Save memory
+        </button>
+      </div>
+      <p class="hint" title={memory[p.n.id]?.path}>
+        In the agent's system prompt, and sent again with its next message whenever it changes (by you or by the agent). A top-level agent's memory is shared with every agent below it.
+      </p>
+    </div>
+  );
+}
+
+export function Rail() {
+  const n = () => node(current());
+  const tabs = (): [Tab, string][] => [
+    ["profile", "Profile"],
+    ["memory", "Memory"],
+    ["routines", "Routines"],
+  ];
+  const shown = () => (tabs().some(([id]) => id === tab()) ? tab() : "profile");
+  return (
+    <aside id="rail" hidden={!railOpen() || !n() || !!n()?.readonly} aria-label="Agent details">
+      <Show when={n()}>
+        <div class="rail-tabs" role="tablist">
+          <For each={tabs()}>
+            {([id, label]) => (
+              <button type="button" role="tab" id={`rail-tab-${id}`} aria-selected={shown() === id} class={"tab" + (shown() === id ? " sel" : "")} onClick={() => setTab(id)}>
+                {label}
+              </button>
+            )}
+          </For>
+        </div>
+        <div class="rail-body" role="tabpanel" aria-labelledby={`rail-tab-${shown()}`}>
+          <Show when={shown() === "profile"}>
+            <ProfileTab n={n()!} />
+          </Show>
+          <Show when={shown() === "memory"}>
+            <MemoryTab n={n()!} />
+          </Show>
+          <Show when={shown() === "routines"}>
+            <RoutinesTab n={n()!} />
+          </Show>
+        </div>
+      </Show>
+    </aside>
+  );
+}

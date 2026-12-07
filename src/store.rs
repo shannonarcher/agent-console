@@ -1,0 +1,420 @@
+//! Persistence: `tree.json` for the tree, `<node>.jsonl` per transcript (append-only,
+//! with patch lines folded in on load), `theme.json` for settings. The whole
+//! transcript tail lives in memory so `open` never touches the disk.
+//!
+//! Transcripts are never deleted: removing an agent moves its jsonl (and its
+//! compactions) to `archived/` next to a `<id>.json` copy of its node, so an ancestor
+//! can still search and read what it did.
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Map, Value};
+
+use crate::protocol::{now_ms, ThemeSettings, TreeFile, TreeNode};
+
+struct Transcript {
+    events: Vec<Value>,
+    next_seq: u64,
+}
+
+pub struct Store {
+    dir: PathBuf,
+    pub tree: TreeFile,
+    transcripts: HashMap<String, Transcript>,
+    dirty: bool,
+    /// Removed agents: id -> parent, from `archived/<id>.json` (their history stays readable).
+    gone: HashMap<String, Option<String>>,
+}
+
+pub fn seq_of(e: &Value) -> u64 {
+    e.get("seq").and_then(|s| s.as_u64()).unwrap_or(0)
+}
+
+/// Reads a transcript file, folding patch lines into the events they change.
+pub fn read_events(path: &Path) -> Vec<Value> {
+    let mut events: Vec<Value> = vec![];
+    let mut index: HashMap<u64, usize> = HashMap::new();
+    let Ok(text) = fs::read_to_string(path) else { return events };
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if let Some(target) = v.get("patch").and_then(|p| p.as_u64()) {
+            if let Some(&i) = index.get(&target) {
+                if let (Some(dst), Some(src)) = (events[i].as_object_mut(), v.as_object()) {
+                    for (k, val) in src {
+                        if k != "patch" && k != "ts" {
+                            dst.insert(k.clone(), val.clone());
+                        }
+                    }
+                }
+            }
+        } else if let Some(seq) = v.get("seq").and_then(|s| s.as_u64()) {
+            index.insert(seq, events.len());
+            events.push(v);
+        }
+    }
+    events
+}
+
+impl Store {
+    pub fn open(dir: &Path) -> Store {
+        let _ = fs::create_dir_all(dir);
+        let raw = fs::read_to_string(dir.join("tree.json")).ok();
+        let mut tree = match &raw {
+            Some(s) => serde_json::from_str::<TreeFile>(s).unwrap_or_else(|e| {
+                tracing::error!("tree.json unreadable, starting empty: {e}");
+                TreeFile::default()
+            }),
+            None => TreeFile::default(),
+        };
+        // Nothing is spawned on startup: every agent comes back ended and resumes on the next message.
+        // Agents from before profiles get their default avatar, and the old `bot` key is
+        // written back as `profile` (both on the first flush).
+        let mut dirty = raw.is_some_and(|s| s.contains("\"bot\":"));
+        for n in &mut tree.nodes {
+            n.status = "ended".into();
+            dirty |= n.ensure_profile();
+        }
+        let mut gone = HashMap::new();
+        if let Ok(rd) = fs::read_dir(dir.join("archived")) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Some(n) = fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str::<TreeNode>(&s).ok()) {
+                    gone.insert(n.id, n.parent);
+                }
+            }
+        }
+        Store { dir: dir.to_path_buf(), tree, transcripts: HashMap::new(), dirty, gone }
+    }
+
+    // ---- tree ----
+    pub fn get(&self, id: &str) -> Option<&TreeNode> {
+        self.tree.nodes.iter().find(|n| n.id == id)
+    }
+
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut TreeNode> {
+        self.dirty = true;
+        self.tree.nodes.iter_mut().find(|n| n.id == id)
+    }
+
+    pub fn new_id(&mut self, sub: bool) -> String {
+        self.dirty = true;
+        if sub {
+            let id = format!("s{}", self.tree.next_sub);
+            self.tree.next_sub += 1;
+            id
+        } else {
+            let id = format!("a{}", self.tree.next_agent);
+            self.tree.next_agent += 1;
+            id
+        }
+    }
+
+    pub fn add(&mut self, mut node: TreeNode) {
+        node.ensure_profile();
+        self.tree.nodes.push(node);
+        self.dirty = true;
+    }
+
+    /// Removes the node from the tree. Its transcript and compactions move to `archived/`
+    /// (with a copy of the node) instead of being deleted.
+    pub fn remove(&mut self, id: &str) {
+        let arch = self.dir.join("archived");
+        let _ = fs::create_dir_all(&arch);
+        if let Some(n) = self.get(id) {
+            if let Ok(s) = serde_json::to_string_pretty(n) {
+                let _ = fs::write(arch.join(format!("{id}.json")), s);
+            }
+            self.gone.insert(id.to_string(), n.parent.clone());
+        }
+        self.tree.nodes.retain(|n| n.id != id);
+        self.transcripts.remove(id);
+        for name in [format!("{id}.jsonl"), format!("{id}.compactions.jsonl")] {
+            let live = self.dir.join(&name);
+            if live.exists() {
+                if let Err(e) = fs::rename(&live, arch.join(&name)) {
+                    tracing::error!("could not archive {}: {e}", live.display());
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn descendants(&self, id: &str) -> Vec<String> {
+        let mut out = vec![];
+        let mut stack = vec![id.to_string()];
+        while let Some(pid) = stack.pop() {
+            for n in &self.tree.nodes {
+                if n.parent.as_deref() == Some(pid.as_str()) {
+                    out.push(n.id.clone());
+                    stack.push(n.id.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// The parent of a node, live or removed.
+    pub fn parent_of(&self, id: &str) -> Option<String> {
+        match self.get(id) {
+            Some(n) => n.parent.clone(),
+            None => self.gone.get(id).cloned().flatten(),
+        }
+    }
+
+    /// A live or removed agent with this id.
+    pub fn known(&self, id: &str) -> bool {
+        self.get(id).is_some() || self.gone.contains_key(id)
+    }
+
+    /// A removed agent (its history is under `archived/`).
+    pub fn is_gone(&self, id: &str) -> bool {
+        self.get(id).is_none() && self.gone.contains_key(id)
+    }
+
+    /// `id` is `root` or one of its descendants, removed ones included.
+    pub fn in_subtree(&self, root: &str, id: &str) -> bool {
+        let mut cur = Some(id.to_string());
+        let mut hops = 0;
+        while let Some(c) = cur {
+            if c == root {
+                return true;
+            }
+            hops += 1;
+            if hops > 10_000 {
+                return false;
+            }
+            cur = self.parent_of(&c);
+        }
+        false
+    }
+
+    /// `root` and every descendant, removed ones included.
+    pub fn subtree(&self, root: &str) -> Vec<String> {
+        let mut all: Vec<(&str, Option<&str>)> = self.tree.nodes.iter().map(|n| (n.id.as_str(), n.parent.as_deref())).collect();
+        all.extend(self.gone.iter().map(|(k, v)| (k.as_str(), v.as_deref())));
+        let mut out = vec![root.to_string()];
+        let mut i = 0;
+        while i < out.len() {
+            let p = out[i].clone();
+            for (id, parent) in &all {
+                if *parent == Some(p.as_str()) && !out.iter().any(|x| x == id) {
+                    out.push(id.to_string());
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Atomic write: tmp file then rename.
+    pub fn flush_tree(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        let p = self.dir.join("tree.json");
+        let tmp = self.dir.join("tree.json.tmp");
+        match serde_json::to_string_pretty(&self.tree) {
+            Ok(s) => {
+                if let Err(e) = fs::write(&tmp, s).and_then(|_| fs::rename(&tmp, &p)) {
+                    tracing::error!("could not save tree.json: {e}");
+                }
+            }
+            Err(e) => tracing::error!("could not serialize tree: {e}"),
+        }
+    }
+
+    // ---- transcripts ----
+    /// The jsonl of a node: `<id>.jsonl`, or `archived/<id>.jsonl` once it was removed.
+    pub fn transcript_path(&self, id: &str) -> PathBuf {
+        if self.is_gone(id) {
+            return self.dir.join("archived").join(format!("{id}.jsonl"));
+        }
+        self.dir.join(format!("{id}.jsonl"))
+    }
+
+    /// `<id>.compactions.jsonl` (or its archived copy).
+    pub fn compactions_path(&self, id: &str) -> PathBuf {
+        if self.is_gone(id) {
+            return self.dir.join("archived").join(format!("{id}.compactions.jsonl"));
+        }
+        self.dir.join(format!("{id}.compactions.jsonl"))
+    }
+
+    fn load(&mut self, id: &str) -> &mut Transcript {
+        if !self.transcripts.contains_key(id) {
+            let events = read_events(&self.transcript_path(id));
+            let next_seq = events.last().map(seq_of).unwrap_or(0) + 1;
+            self.transcripts.insert(id.to_string(), Transcript { events, next_seq });
+        }
+        self.transcripts.get_mut(id).unwrap()
+    }
+
+    /// Every event of a transcript, oldest first (read once, then from memory).
+    pub fn all(&mut self, id: &str) -> &[Value] {
+        &self.load(id).events
+    }
+
+    fn append_line(&self, id: &str, line: &str) {
+        let path = self.transcript_path(id);
+        match OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(mut f) => {
+                let _ = f.write_all(line.as_bytes());
+                let _ = f.write_all(b"\n");
+            }
+            Err(e) => tracing::error!("could not append to {}: {e}", path.display()),
+        }
+    }
+
+    /// Assigns seq/ts, stores the event in memory and returns it. The caller
+    /// broadcasts it and then calls `append_commit` to write the line, so the
+    /// browser never waits for the disk.
+    pub fn append_prepare(&mut self, id: &str, mut ev: Value) -> Value {
+        let t = self.load(id);
+        let seq = t.next_seq;
+        t.next_seq += 1;
+        if let Some(o) = ev.as_object_mut() {
+            o.insert("seq".into(), json!(seq));
+            o.insert("ts".into(), json!(now_ms()));
+        }
+        t.events.push(ev.clone());
+        ev
+    }
+
+    pub fn append_commit(&self, id: &str, ev: &Value) {
+        self.append_line(id, &ev.to_string());
+    }
+
+    /// Updates an existing event in memory and writes a patch line.
+    pub fn patch(&mut self, id: &str, seq: u64, changes: Map<String, Value>) -> Option<Value> {
+        let t = self.load(id);
+        let ev = t.events.iter_mut().find(|e| seq_of(e) == seq)?;
+        if let Some(o) = ev.as_object_mut() {
+            for (k, v) in &changes {
+                o.insert(k.clone(), v.clone());
+            }
+        }
+        let out = ev.clone();
+        let mut line = Map::new();
+        line.insert("patch".into(), json!(seq));
+        line.insert("ts".into(), json!(now_ms()));
+        for (k, v) in changes {
+            line.insert(k, v);
+        }
+        self.append_line(id, &Value::Object(line).to_string());
+        Some(out)
+    }
+
+    /// Last `limit` events before `before` (exclusive), or everything after `after`.
+    pub fn page(&mut self, id: &str, limit: usize, before: Option<u64>, after: Option<u64>) -> (Vec<Value>, bool) {
+        self.page_from(id, limit, before, after, None)
+    }
+
+    /// Like `page`; with `from`, the page reaches back at least to that seq (at most 20000
+    /// events), so a history-search hit far back loads contiguously with what is shown.
+    pub fn page_from(&mut self, id: &str, limit: usize, before: Option<u64>, after: Option<u64>, from: Option<u64>) -> (Vec<Value>, bool) {
+        let t = self.load(id);
+        if let Some(after) = after {
+            let start = t.events.partition_point(|e| seq_of(e) <= after);
+            return (t.events[start..].to_vec(), false);
+        }
+        let end = match before {
+            Some(b) => t.events.partition_point(|e| seq_of(e) < b),
+            None => t.events.len(),
+        };
+        let mut start = end.saturating_sub(limit);
+        if let Some(f) = from {
+            start = start.min(t.events.partition_point(|e| seq_of(e) < f)).max(end.saturating_sub(20_000));
+        }
+        (t.events[start..end].to_vec(), start > 0)
+    }
+
+    /// Events with `from <= seq <= to`, oldest first.
+    pub fn range(&mut self, id: &str, from: u64, to: u64) -> Vec<Value> {
+        let t = self.load(id);
+        let a = t.events.partition_point(|e| seq_of(e) < from);
+        let b = t.events.partition_point(|e| seq_of(e) <= to);
+        t.events[a..b.max(a)].to_vec()
+    }
+
+    // ---- theme ----
+    pub fn load_theme(&self) -> ThemeSettings {
+        fs::read_to_string(self.dir.join("theme.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_theme(&self, t: &ThemeSettings) {
+        if let Ok(s) = serde_json::to_string_pretty(t) {
+            let _ = fs::write(self.dir.join("theme.json"), s);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_bots_and_gives_every_agent_an_avatar() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = |id: &str, extra: &str| {
+            format!(r#"{{"id":"{id}","parent":null,"title":"T","engine":"mock","model":"m","effort":"low","perm_mode":"auto"{extra}}}"#)
+        };
+        let tree = format!(
+            r#"{{"nodes":[{},{}],"nextAgent":3,"nextSub":1}}"#,
+            node("a1", r##","bot":{"persona":"Old bot","rules":["x"],"avatar":{"shape":"visor","color":"#22aa66"}}"##),
+            node("a2", "")
+        );
+        fs::write(dir.path().join("tree.json"), tree).unwrap();
+        let mut s = Store::open(dir.path());
+        let a1 = s.get("a1").unwrap().profile.clone().unwrap();
+        assert_eq!(a1.persona, "Old bot");
+        assert_eq!(a1.avatar.shape, "visor");
+        let a2 = s.get("a2").unwrap().profile.clone().unwrap();
+        assert_eq!(a2.avatar.shape, crate::protocol::Avatar::for_id("a2").shape, "default avatar from the id");
+        assert_eq!(a2.persona, "");
+        s.flush_tree();
+        let written = fs::read_to_string(dir.path().join("tree.json")).unwrap();
+        assert!(written.contains("\"profile\"") && !written.contains("\"bot\""), "{written}");
+        // stable across loads
+        let s2 = Store::open(dir.path());
+        assert_eq!(s2.get("a2").unwrap().profile.as_ref().unwrap().avatar.color, a2.avatar.color);
+    }
+
+    #[test]
+    fn removed_agents_keep_their_history_and_lineage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path());
+        let mk = |id: &str, parent: Option<&str>| {
+            serde_json::from_value::<TreeNode>(json!({"id": id, "parent": parent, "title": id, "engine": "mock", "model": "m", "effort": "low", "perm_mode": "auto"})).unwrap()
+        };
+        s.add(mk("a1", None));
+        s.add(mk("a2", Some("a1")));
+        s.add(mk("a3", Some("a2")));
+        let ev = s.append_prepare("a3", json!({"kind": "user", "text": "hello"}));
+        s.append_commit("a3", &ev);
+        s.remove("a3");
+        s.remove("a2");
+        assert!(dir.path().join("archived").join("a3.jsonl").exists());
+        assert!(!dir.path().join("a3.jsonl").exists());
+        assert!(s.in_subtree("a1", "a3"), "lineage survives removal");
+        assert!(!s.in_subtree("a3", "a1"));
+        assert_eq!(s.subtree("a1"), vec!["a1", "a2", "a3"]);
+        assert_eq!(s.all("a3")[0]["text"], "hello", "readable from archived/");
+        // and after a restart
+        s.flush_tree();
+        let mut s2 = Store::open(dir.path());
+        assert!(s2.in_subtree("a1", "a3"));
+        assert_eq!(s2.all("a3")[0]["text"], "hello");
+    }
+}

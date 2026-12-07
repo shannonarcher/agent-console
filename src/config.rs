@@ -1,0 +1,109 @@
+//! Configuration from environment variables (same names as the Bun server).
+use std::env;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub host: String,
+    pub port: u16,
+    pub state_dir: PathBuf,
+    pub static_dir: PathBuf,
+    pub idle_minutes: u64,
+    pub history_page: usize,
+    pub default_cwd: String,
+    /// Where brand-new projects get their own folder (PROJECTS_DIR; default: the parent of AGENT_CWD).
+    pub projects_dir: PathBuf,
+    pub claude_bin: Option<String>,
+    pub grok_bin: Option<String>,
+    pub engines: Vec<String>,
+    pub mock_step_ms: u64,
+    pub mcp_max_agents: usize,
+    pub mcp_max_depth: usize,
+    /// Compact an agent's working context after a turn that ends at or above this share of its window (CONTEXT_COMPACT_PCT, default 75).
+    pub compact_pct: u64,
+    /// At or above this share, messages sent while a compaction runs wait for it (CONTEXT_HARD_PCT, default 90).
+    pub hard_pct: u64,
+    /// Model for compaction summaries (COMPACT_MODEL; default: haiku for Claude, the agent's own model otherwise).
+    pub compact_model: Option<String>,
+    /// How long a summary call may take before the mechanical summary is used (COMPACT_TIMEOUT_SECS, default 120).
+    pub compact_timeout_secs: u64,
+    /// Web server: address of a running engine host (default: state/host.addr, else spawn one).
+    pub host_addr: Option<String>,
+    /// Engine host: port of its loopback link (0 picks a free one; the web server reads state/host.addr).
+    pub host_port: u16,
+    pub host_bin: Option<String>,
+    /// Engine host: exit after this many seconds without any web server attached (0 = never).
+    pub host_idle_exit_secs: u64,
+    /// Web server: push reload hints to browsers when files in static/ change.
+    pub watch_static: bool,
+}
+
+impl Config {
+    pub fn from_env() -> Config {
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let state_dir = env::var("STATE_DIR").map(PathBuf::from).unwrap_or_else(|_| cwd.join("state"));
+        let static_dir = env::var("STATIC_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| default_static_dir(&cwd));
+        let engines: Vec<String> = env::var("ENGINES")
+            .unwrap_or_else(|_| "claude,grok,mock".into())
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        Config {
+            host: env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into()),
+            port: env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(4810),
+            state_dir: absolutize(&cwd, state_dir),
+            static_dir: absolutize(&cwd, static_dir),
+            idle_minutes: env::var("IDLE_MINUTES").ok().and_then(|p| p.parse().ok()).unwrap_or(15),
+            history_page: env::var("HISTORY_PAGE").ok().and_then(|p| p.parse().ok()).unwrap_or(400),
+            default_cwd: env::var("AGENT_CWD").unwrap_or_else(|_| cwd.to_string_lossy().to_string()),
+            projects_dir: env::var("PROJECTS_DIR").map(PathBuf::from).unwrap_or_else(|_| {
+                let base = env::var("AGENT_CWD").map(PathBuf::from).unwrap_or_else(|_| cwd.clone());
+                base.parent().map(PathBuf::from).unwrap_or(base)
+            }),
+            claude_bin: env::var("CLAUDE_BIN").ok().filter(|s| !s.is_empty()),
+            grok_bin: env::var("GROK_BIN").ok().filter(|s| !s.is_empty()),
+            engines,
+            mock_step_ms: env::var("MOCK_STEP_MS").ok().and_then(|p| p.parse().ok()).unwrap_or(25),
+            mcp_max_agents: env::var("MCP_MAX_AGENTS").ok().and_then(|p| p.parse().ok()).unwrap_or(usize::MAX),
+            mcp_max_depth: env::var("MCP_MAX_DEPTH").ok().and_then(|p| p.parse().ok()).unwrap_or(usize::MAX),
+            compact_pct: env::var("CONTEXT_COMPACT_PCT").ok().and_then(|p| p.parse().ok()).filter(|p: &u64| (1..=100).contains(p)).unwrap_or(75),
+            hard_pct: env::var("CONTEXT_HARD_PCT").ok().and_then(|p| p.parse().ok()).filter(|p: &u64| (1..=100).contains(p)).unwrap_or(90),
+            compact_model: env::var("COMPACT_MODEL").ok().filter(|s| !s.is_empty()),
+            compact_timeout_secs: env::var("COMPACT_TIMEOUT_SECS").ok().and_then(|p| p.parse().ok()).filter(|p: &u64| *p > 0).unwrap_or(120),
+            host_addr: env::var("HOST_ADDR").ok().filter(|s| !s.is_empty()),
+            host_port: env::var("HOST_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(4811),
+            host_bin: env::var("HOST_BIN").ok().filter(|s| !s.is_empty()),
+            host_idle_exit_secs: env::var("HOST_IDLE_EXIT_SECS").ok().and_then(|p| p.parse().ok()).unwrap_or(0),
+            watch_static: env::var("WATCH_STATIC").map(|v| v != "0" && v != "false").unwrap_or(true),
+        }
+    }
+}
+
+fn absolutize(cwd: &PathBuf, p: PathBuf) -> PathBuf {
+    if p.is_absolute() {
+        p
+    } else {
+        cwd.join(p)
+    }
+}
+
+/// `static/` next to the executable's source tree: the repo root when run with
+/// `cargo run`, or next to the binary when deployed.
+fn default_static_dir(cwd: &PathBuf) -> PathBuf {
+    let in_cwd = cwd.join("static");
+    if in_cwd.is_dir() {
+        return in_cwd;
+    }
+    if let Ok(exe) = env::current_exe() {
+        for anc in exe.ancestors().skip(1) {
+            let c = anc.join("static");
+            if c.join("index.html").is_file() {
+                return c;
+            }
+        }
+    }
+    in_cwd
+}

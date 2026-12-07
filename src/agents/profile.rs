@@ -1,0 +1,182 @@
+//! Every agent has a profile (persona, instructions, rules, avatar) and a notes file
+//! (`state/agents/<id>/memory.md`). Routines that send work to agents are in runs.rs.
+use std::path::PathBuf;
+
+use serde_json::{json, Value};
+
+use super::Manager;
+use crate::bus::Client;
+use crate::protocol::{ClientOp, Profile, TreeNode, AVATAR_SHAPES};
+
+impl Manager {
+    pub(super) fn memory_path(&self, id: &str) -> PathBuf {
+        self.state_dir.join("agents").join(id).join("memory.md")
+    }
+
+    /// An agent's notes file, created with a short header the first time it is opened.
+    pub(super) fn ensure_memory(&self, n: &TreeNode) {
+        let p = self.memory_path(&n.id);
+        if p.exists() {
+            return;
+        }
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&p, format!("# Memory of {}\n\n{MEMORY_TEMPLATE}", n.title));
+    }
+
+    /// The memory an agent is given, in its system prompt and again whenever it changes: its
+    /// own notes, and for an agent below a top-level one, that root's notes (shared down the
+    /// tree: the user's profile facts and behavior rules reach every child). With a hash.
+    pub(super) fn memory_block(&self, n: &TreeNode) -> (String, u64) {
+        let own = self.read_memory(n).0;
+        let mut s = format!("Your memory ({}):\n{}", self.memory_path(&n.id).display(), clip_memory(&own));
+        let mut root = n.clone();
+        while let Some(p) = root.parent.as_deref().and_then(|p| self.store.get(p)) {
+            root = p.clone();
+        }
+        if root.id != n.id {
+            let shared = std::fs::read_to_string(self.memory_path(&root.id)).unwrap_or_default();
+            if !shared.trim().is_empty() {
+                s.push_str(&format!(
+                    "\n\nShared memory of \"{}\" ({}), the top of your tree: follow its behavior rules too. Read-only for you; ask up the tree to change it.\n{}",
+                    root.title,
+                    root.id,
+                    clip_memory(&shared)
+                ));
+            }
+        }
+        let h = s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+        (s, h)
+    }
+
+    /// After a memory file changed: every open rail showing it updates; the agent itself was
+    /// the writer, so its session already knows (others hear it with their next message).
+    pub(super) fn memory_changed(&mut self, id: &str, text: &str, by_self: bool) {
+        let path = self.memory_path(id).display().to_string();
+        self.emit(json!({"type": "memory", "node": id, "text": text, "path": path}));
+        if by_self {
+            if let Some(n) = self.store.get(id).cloned() {
+                let h = self.memory_block(&n).1;
+                if let Some(r) = self.rt.get_mut(id) {
+                    r.memory_seen = Some(h);
+                }
+            }
+        }
+    }
+
+    pub(super) fn read_memory(&self, n: &TreeNode) -> (String, PathBuf) {
+        self.ensure_memory(n);
+        let p = self.memory_path(&n.id);
+        (std::fs::read_to_string(&p).unwrap_or_default(), p)
+    }
+
+    pub(super) fn write_memory(&self, n: &TreeNode, text: &str) -> Result<PathBuf, String> {
+        let p = self.memory_path(&n.id);
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&p, text).map_err(|e| format!("cannot save memory: {e}"))?;
+        Ok(p)
+    }
+
+    /// A file edit aimed at exactly this agent's own memory.md (auto-approved).
+    pub(super) fn is_own_memory_write(&self, id: &str, kind: &str, input: &Value) -> bool {
+        if kind != "edit" {
+            return false;
+        }
+        let Some(p) = ["file_path", "path", "notebook_path"].iter().find_map(|k| input.get(*k).and_then(|v| v.as_str())) else {
+            return false;
+        };
+        crate::workdir::key(p) == crate::workdir::key(&self.memory_path(id).to_string_lossy())
+    }
+
+    /// Who the agent is (Claude: --append-system-prompt; other engines: the working context).
+    pub(super) fn profile_prompt(&self, n: &TreeNode) -> String {
+        let mut s = format!("You are \"{}\", an agent in Agent Console.", n.title);
+        if let Some(b) = &n.profile {
+            if !b.persona.trim().is_empty() {
+                s.push_str(&format!("\nPersona: {}", b.persona.trim()));
+            }
+            if !b.instructions.trim().is_empty() {
+                s.push_str(&format!("\nInstructions: {}", b.instructions.trim()));
+            }
+            let rules: Vec<&str> = b.rules.iter().map(|r| r.trim()).filter(|r| !r.is_empty()).collect();
+            if !rules.is_empty() {
+                s.push_str("\nRules:");
+                for r in rules {
+                    s.push_str(&format!("\n- {r}"));
+                }
+            }
+        }
+        s.push_str(&format!(
+            "\nMemory: your own notes file is {} (memory_read / memory_write, or edit it directly). It is given to you below and again whenever it changes. Keep it short and current: profile facts about the user, behavior rules they give you, and durable decisions.",
+            self.memory_path(&n.id).display()
+        ));
+        s
+    }
+
+    fn need_node(&self, id: &str) -> Result<TreeNode, String> {
+        self.store.get(id).cloned().ok_or_else(|| "no such agent".to_string())
+    }
+
+    pub(super) fn valid_profile(b: &Profile) -> Result<(), String> {
+        if b.avatar.is_unset() {
+            return Ok(()); // the agent's default avatar
+        }
+        if !AVATAR_SHAPES.contains(&b.avatar.shape.as_str()) {
+            return Err(format!("avatar shape must be one of {}", AVATAR_SHAPES.join(", ")));
+        }
+        let c = b.avatar.color.trim_start_matches('#');
+        if !(b.avatar.color.starts_with('#') && c.len() == 6 && c.chars().all(|x| x.is_ascii_hexdigit())) {
+            return Err("avatar color must be #rrggbb".into());
+        }
+        Ok(())
+    }
+
+    /// The profile and memory ops.
+    pub(super) fn profile_op(&mut self, client: &Client, op: ClientOp) -> Result<(), String> {
+        match op {
+            ClientOp::ProfileSave { node, profile } => {
+                let n = self.need_node(&node)?;
+                if n.readonly {
+                    return Err("subagent nodes are read-only".into());
+                }
+                // Clearing a profile resets it to the default: no agent is left without an avatar.
+                let p = profile.unwrap_or_else(|| Profile::default_for(&node));
+                Self::valid_profile(&p)?;
+                if let Some(m) = self.store.get_mut(&node) {
+                    m.profile = Some(p);
+                    m.ensure_profile();
+                }
+                self.record(&node, json!({"kind": "status", "text": "profile saved; applies when the agent next starts"}));
+                self.touch(&node);
+            }
+            ClientOp::MemoryGet { node } => {
+                let n = self.need_node(&node)?;
+                let (text, p) = self.read_memory(&n);
+                client.send(&json!({"type": "memory", "node": node, "text": text, "path": p.display().to_string()}));
+            }
+            ClientOp::MemorySave { node, text } => {
+                let n = self.need_node(&node)?;
+                self.write_memory(&n, &text)?;
+                self.memory_changed(&node, &text, false);
+                client.send(&json!({"type": "toast", "level": "info", "text": "memory saved; the agent sees it with its next message"}));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// The sections a new memory file starts with.
+pub const MEMORY_TEMPLATE: &str = "## Profile facts\n\nFacts about the user worth keeping (name, projects, preferences).\n\n## Behavior rules\n\nHow the user wants this agent to work.\n";
+
+fn clip_memory(s: &str) -> String {
+    const MAX: usize = 6000;
+    if s.len() <= MAX {
+        return s.trim_end().to_string();
+    }
+    let cut = s.char_indices().map(|(i, _)| i).take_while(|&i| i <= MAX).last().unwrap_or(0);
+    format!("{}\n… (truncated; memory_read has the rest)", &s[..cut])
+}

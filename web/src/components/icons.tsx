@@ -1,0 +1,141 @@
+// Lucide-style stroke icons (the vanilla markup's paths plus the ones the UI pass added).
+const PATHS = {
+  zap: () => <path d="M13 2 3 14h9l-1 8 10-12h-9z" />,
+  shield: () => <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />,
+  plus: () => <path d="M12 5v14M5 12h14" />,
+  x: () => <path d="M18 6 6 18M6 6l12 12" />,
+  archive: () => (
+    <>
+      <rect x="3" y="4" width="18" height="4" rx="1" />
+      <path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4" />
+    </>
+  ),
+  trash: () => <path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 10v6M14 10v6" />,
+  panel: () => (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M15 4v16" />
+    </>
+  ),
+  broom: () => <path d="M3 11h18M5 11l1.5 9h11L19 11M9 11V7a3 3 0 0 1 6 0v4" />,
+  gear: () => (
+    <>
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" />
+    </>
+  ),
+  send: () => <path d="M12 19V5M5 12l7-7 7 7" />,
+  file: () => (
+    <>
+      <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+      <path d="M14 3v6h6" />
+    </>
+  ),
+  search: () => (
+    <>
+      <circle cx="11" cy="11" r="7" />
+      <path d="m20 20-3.5-3.5" />
+    </>
+  ),
+  pencil: () => <path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z" />,
+  terminal: () => (
+    <>
+      <path d="m4 17 6-6-6-6" />
+      <path d="M12 19h8" />
+    </>
+  ),
+  branch: () => (
+    <>
+      <circle cx="6" cy="4" r="2" />
+      <circle cx="18" cy="8" r="2" />
+      <circle cx="6" cy="20" r="2" />
+      <path d="M6 6v12M18 10a6 6 0 0 1-6 6H6" />
+    </>
+  ),
+  globe: () => (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
+    </>
+  ),
+  tool: () => <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />,
+  play: () => <path d="M6 4l14 8-14 8z" />,
+  star: () => <path d="m12 2 3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z" />,
+  open: () => <path d="M7 17 17 7M8 7h9v9" />,
+  up: () => <path d="M12 19V5M5 12l7-7 7 7" />,
+  stop: () => <rect x="5" y="5" width="14" height="14" rx="2" />,
+  power: () => (
+    <>
+      <path d="M12 2v10" />
+      <path d="M18.4 6.6a9 9 0 1 1-12.8 0" />
+    </>
+  ),
+  repeat: () => <path d="M17 2l4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4M21 13v2a3 3 0 0 1-3 3H3" />,
+  clock: () => (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 7v5l3 2" />
+    </>
+  ),
+  webhook: () => <path d="M18 16.1a4 4 0 1 1-4 3.9H7M6 15.9a4 4 0 1 1 1.6-6.7l3.4 6M12 6a4 4 0 1 1 3.9 4.9L13 4.7" />,
+  more: () => <path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3.2" />,
+  sidebar: () => (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M9 4v16" />
+    </>
+  ),
+  chevron: () => <path d="m9 6 6 6-6 6" />,
+  sliders: () => <path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0M14 4v4M8 10v4M16 16v4" />,
+  check: () => <path d="m5 12 5 5 9-10" />,
+  // task statuses: filled/stroked circles read at 12px
+  "st-queued": () => <circle cx="12" cy="12" r="8" stroke-dasharray="3 3.3" />,
+  "st-working": () => (
+    <>
+      <circle cx="12" cy="12" r="8" opacity="0.3" />
+      <path d="M12 4a8 8 0 0 1 8 8" />
+    </>
+  ),
+  "st-needs_you": () => (
+    <>
+      <circle cx="12" cy="12" r="8" />
+      <path d="M12 8v4.5M12 15.8h.01" />
+    </>
+  ),
+  "st-done": () => (
+    <>
+      <circle cx="12" cy="12" r="8" />
+      <path d="m8.5 12.2 2.4 2.4 4.6-5" />
+    </>
+  ),
+  "st-failed": () => (
+    <>
+      <circle cx="12" cy="12" r="8" />
+      <path d="m9.5 9.5 5 5M14.5 9.5l-5 5" />
+    </>
+  ),
+  "st-stopped": () => (
+    <>
+      <circle cx="12" cy="12" r="8" />
+      <rect x="9.5" y="9.5" width="5" height="5" rx="0.6" />
+    </>
+  ),
+  bot: () => (
+    <>
+      <rect x="4" y="8" width="16" height="12" rx="3" />
+      <path d="M12 4v4M9 14h.01M15 14h.01M2 14h2M20 14h2" />
+    </>
+  ),
+};
+export type IconName = keyof typeof PATHS;
+
+export function Icon(p: { name: IconName }) {
+  return <svg viewBox="0 0 24 24" aria-hidden="true">{PATHS[p.name]()}</svg>;
+}
+
+export function hue(id: string) {
+  let h = 0;
+  for (const c of id) h = (h * 31 + c.charCodeAt(0)) % 360;
+  return (h * 47) % 360;
+}
+export const stripeColor = (id: string) => `hsl(${hue(id)} 60% 50%)`;
