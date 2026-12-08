@@ -157,6 +157,8 @@ impl Manager {
             Some(p) => (p.clone(), false),
             None => (self.routine_folder(rid), true),
         };
+        // the notes folder every run of this owner's routines shares
+        let _ = std::fs::create_dir_all(self.shared_dir(&owner.id));
         let reply = SpawnReply::Routine { run: run.id.clone(), text, direct };
         self.begin_spawn(Some(owner.id.clone()), &owner.engine.clone(), model, None, Some(r.name.clone()), Some(cwd), true, None, Some("routine"), None, reply);
         self.emit_routines();
@@ -203,12 +205,13 @@ impl Manager {
 on your own (nobody is watching this chat), then end your turn with a short report. Your final message is posted into {owner}'s chat as a \
 routine report the user reads, so write it for them: the result first, in a few lines, then anything that needs their decision. Your folder \
 {cwd} is this routine's own scratch space and is kept between runs, so you can leave notes there for the next run (for example \
-the last state you saw, to tell what changed); the user's projects are under {projects} (use absolute paths, e.g. `git -C <path> status`). Do not \
+the last state you saw, to tell what changed). The folder {shared} is shared by every routine of {owner} and kept too: use it for notes other routines should see (for example a log one routine appends to and another reads); writing files there never asks for approval. The user's projects are under {projects} (use absolute paths, e.g. `git -C <path> status`). Do not \
 push, merge or change a project's main checkout unless the routine says to. The user's shared memory is below.",
             name = r.name,
             rid = r.id,
             oid = r.owner,
             cwd = n.cwd,
+            shared = self.shared_dir(&r.owner).display(),
             projects = self.projects_dir.display(),
         );
         if r.quiet {

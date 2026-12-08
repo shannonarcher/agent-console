@@ -5,6 +5,7 @@
 //!   "ask"     -> asks a question with two options (question card), then says the pick
 //!   "approve" -> asks permission to run `bun test` (card in ask mode)
 //!   "danger"  -> asks permission to run `rm -rf node_modules` (hard-deny card)
+//!   "writefile:<absolute path>" -> asks permission to Write that file, and writes it if allowed
 //!   "child"   -> spawns a Task subagent with its own events
 //!   "error"   -> the turn fails
 //!   "long"    -> a long answer
@@ -197,6 +198,22 @@ impl Script {
                 self.tool("Bash", input, out, None).await;
             } else {
                 self.stream(Block::Text, "Understood, I will not run that command. ", None, step).await;
+            }
+        }
+
+        if let Some(path) = own.split_whitespace().find_map(|w| w.strip_prefix("writefile:")).filter(|p| !p.is_empty()) {
+            let input = json!({ "file_path": path, "content": "a note from the mock engine
+" });
+            if self.ask("Write", input.clone()).await {
+                if let Some(dir) = std::path::Path::new(path).parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::write(path, "a note from the mock engine
+");
+                self.tool("Write", input, "written", None).await;
+            }
+            if self.cancelled() {
+                return "interrupted".into();
             }
         }
 

@@ -166,6 +166,30 @@ fn keep_out_of_git(root: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot write .git/info/exclude: {e}"))
 }
 
+/// Whether the absolute path `p` (which may not exist yet) is inside `dir`. Compared by
+/// canonical folder identity (see `key`); a path with `..` in it is never inside.
+pub fn inside(dir: &Path, p: &str) -> bool {
+    let path = Path::new(p);
+    if !path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return false;
+    }
+    // the nearest folder that exists, canonicalised, plus the rest of the path as written
+    let mut base = path;
+    let mut rest = vec![];
+    while !base.exists() {
+        let (Some(parent), Some(name)) = (base.parent(), base.file_name()) else { return false };
+        rest.push(name.to_string_lossy().to_string());
+        base = parent;
+    }
+    let mut k = key(&base.to_string_lossy());
+    for name in rest.iter().rev() {
+        k.push('/');
+        k.push_str(&if cfg!(windows) { name.to_lowercase() } else { name.clone() });
+    }
+    let d = key(&dir.to_string_lossy());
+    k.len() > d.len() && k.starts_with(&d) && k.as_bytes()[d.len()] == b'/'
+}
+
 fn is_empty_dir(p: &Path) -> bool {
     std::fs::read_dir(p).map(|mut d| d.next().is_none()).unwrap_or(false)
 }
@@ -248,6 +272,24 @@ pub fn worktree(source: &str, id: &str, title: &str) -> Result<Workdir, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_inside() {
+        let t = tempfile::tempdir().unwrap();
+        let shared = t.path().join("agents").join("a1").join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let s = |p: std::path::PathBuf| p.to_string_lossy().to_string();
+        assert!(inside(&shared, &s(shared.join("log.md"))));
+        assert!(inside(&shared, &s(shared.join("new").join("deeper").join("x.md"))), "folders that do not exist yet");
+        assert!(!inside(&shared, &s(shared.clone())), "the folder itself is not a file in it");
+        assert!(!inside(&shared, &s(shared.join("..").join("memory.md"))));
+        assert!(!inside(&shared, &s(t.path().join("agents").join("a1").join("shared-not").join("x"))));
+        assert!(!inside(&shared, &s(t.path().join("agents").join("a2").join("shared").join("x"))));
+        assert!(!inside(&shared, "shared/log.md"), "relative paths never count");
+        if cfg!(windows) {
+            assert!(inside(&shared, &s(shared.join("log.md")).to_uppercase()), "case-insensitive on Windows");
+        }
+    }
 
     #[test]
     fn slugs() {

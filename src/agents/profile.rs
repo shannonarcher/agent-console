@@ -1,5 +1,6 @@
-//! Every agent has a profile (persona, instructions, rules, avatar) and a notes file
-//! (`state/agents/<id>/memory.md`). Routines that send work to agents are in runs.rs.
+//! Every agent has a profile (persona, instructions, rules, avatar), a notes file
+//! (`state/agents/<id>/memory.md`) and a notes folder its routine runs share
+//! (`state/agents/<id>/shared`). Routines that send work to agents are in runs.rs.
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
@@ -81,14 +82,38 @@ impl Manager {
     }
 
     /// A file edit aimed at exactly this agent's own memory.md (auto-approved).
-    pub(super) fn is_own_memory_write(&self, id: &str, kind: &str, input: &Value) -> bool {
+    /// The notes folder shared by an agent and every run of its routines.
+    pub(super) fn shared_dir(&self, owner: &str) -> PathBuf {
+        self.state_dir.join("agents").join(owner).join("shared")
+    }
+
+    /// Whose shared folder an agent works with: a routine run's owner's, else its own.
+    pub(super) fn shared_owner(&self, id: &str) -> String {
+        self.store
+            .get(id)
+            .and_then(|n| n.routine.as_deref())
+            .and_then(|run| self.routines.get(run.split('#').next().unwrap_or("")))
+            .map(|r| r.owner.clone())
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    /// A file write the console answers without a card: the agent's own notes file
+    /// ("memory"), or files in the shared notes folder of its routines ("shared"; the
+    /// hard-deny rules still apply there).
+    pub(super) fn free_write(&self, id: &str, kind: &str, input: &Value) -> Option<&'static str> {
         if kind != "edit" {
-            return false;
+            return None;
         }
         let Some(p) = ["file_path", "path", "notebook_path"].iter().find_map(|k| input.get(*k).and_then(|v| v.as_str())) else {
-            return false;
+            return None;
         };
-        crate::workdir::key(p) == crate::workdir::key(&self.memory_path(id).to_string_lossy())
+        if crate::workdir::key(p) == crate::workdir::key(&self.memory_path(id).to_string_lossy()) {
+            return Some("memory");
+        }
+        let shared = self.shared_dir(&self.shared_owner(id));
+        let paths = crate::approvals::request_text(input).paths;
+        let req = crate::approvals::ToolRequest { name: "", kind, input };
+        (paths.iter().all(|p| crate::workdir::inside(&shared, p)) && crate::approvals::hard_deny_reason(&req).is_none()).then_some("shared")
     }
 
     /// Who the agent is (Claude: --append-system-prompt; other engines: the working context).

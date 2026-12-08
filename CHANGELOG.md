@@ -3,6 +3,14 @@
 All notable changes to Agent Console. Nightly builds are tagged `nightly-v<version>`
 on the `nightly` branch.
 
+## [0.1.7] - 2026-12-07 (nightly)
+
+### Added
+- A notes folder per agent, `state/agents/<id>/shared`, shared by every run of its
+  routines. Each run's system prompt names it, and file writes inside it never ask for
+  approval (the hard-deny rules still apply) (#4).
+- Mock engine keyword `writefile:<path>` for testing file-write approvals.
+
 ## [0.1.6] - 2026-12-07 (nightly)
 
 ### Fixed

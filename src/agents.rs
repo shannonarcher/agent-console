@@ -1117,9 +1117,9 @@ impl Manager {
                 let kind = infer_kind(&name, hint.as_deref(), &input);
                 let title = title.unwrap_or_else(|| describe_tool(&name, &input));
                 let n = self.store.get(&id).unwrap().clone();
-                // An agent's own notes file is always writable; nothing else changes.
-                let d = if self.is_own_memory_write(&id, kind, &input) {
-                    Decision::Allow("memory")
+                // An agent's own notes file and its routines' shared folder are always writable.
+                let d = if let Some(by) = self.free_write(&id, kind, &input) {
+                    Decision::Allow(by)
                 } else {
                     decide(&n.perm_mode, &n.allow_always, &ToolRequest { name: &name, kind, input: &input })
                 };

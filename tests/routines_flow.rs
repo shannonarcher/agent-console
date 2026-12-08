@@ -191,3 +191,36 @@ async fn missed_fires_are_caught_up_once_or_skipped() {
     assert_eq!(flex["runs"].as_array().unwrap().len(), 1);
     assert!(flex["next_run"].as_u64().unwrap() > now);
 }
+
+#[tokio::test]
+async fn routines_share_a_notes_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start_server(dir.path(), "1").await;
+    let mut ui = Browser::connect(&srv.base).await;
+    ui.wait("hello", |m| m["type"] == "hello").await;
+    // in ask mode, so only a rule can let the run's write through without a card
+    ui.send(json!({"op": "spawn", "engine": "mock", "title": "Owner", "mode": "ask"})).await;
+    let t = ui.wait("owner", |m| node_titled(m, "Owner").is_some()).await;
+    let oid = node_titled(&t, "Owner").unwrap()["id"].as_str().unwrap().to_string();
+    let shared = dir.path().join("agents").join(&oid).join("shared");
+    let log = shared.join("log.md");
+
+    let r = call(&srv, Some(&oid), "routine_create", json!({"name": "Writer", "prompt": format!("fast echo writefile:{}", log.display()), "in_minutes": 0.02})).await.unwrap();
+    let rid = r["routine"]["id"].as_str().unwrap().to_string();
+    let rep = ui.wait("report", |m| report_for(m, &oid, &rid)).await;
+    let text = rep["event"]["text"].as_str().unwrap();
+    assert!(text.contains("shared is shared by every routine of Owner"), "the run is told about the folder: {text}");
+    let child = rep["event"]["child"].as_str().unwrap().to_string();
+    let allowed = ui.seen(|m| ev(m, &child, "approval") && m["event"]["by"] == "shared");
+    assert_eq!(allowed.len(), 1, "the write was allowed by the shared-folder rule, with no card");
+    assert!(log.exists(), "the run wrote into the shared folder");
+
+    // a second routine of the same owner gets the same folder; a write elsewhere still asks
+    let elsewhere = dir.path().join("elsewhere.md");
+    let r = call(&srv, Some(&oid), "routine_create", json!({"name": "Stray", "prompt": format!("fast writefile:{}", elsewhere.display()), "in_minutes": 0.02})).await.unwrap();
+    assert!(r["routine"]["id"].is_string());
+    let card = ui.wait("card", |m| m["type"] == "event" && m["event"]["kind"] == "approval" && m["event"]["status"] == "pending").await;
+    assert!(card["event"]["input"]["file_path"].as_str().unwrap().ends_with("elsewhere.md"), "{card}");
+    assert!(!elsewhere.exists());
+    post_status(&srv.base, "/admin/shutdown", &[("x-console-admin", "1"), ("x-console-scope", "all")], "").await;
+}

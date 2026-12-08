@@ -337,7 +337,7 @@ delay per frame and 0.17 ms open → history with the same bench.
 Start an agent with engine **Mock** and send any of these words: `tools` (collapsed tool
 run), `ask` (question card), `approve` (card in ask mode), `danger` (hard-deny card in
 both modes), `child` (subagent), `long`, `slow` (good for Stop and the queue), `fast` (no
-pacing), `error`.
+pacing), `error`, `writefile:<absolute path>` (asks to write that file).
 
 ## MCP: bots drive the console
 
@@ -491,6 +491,10 @@ record is in `src/routines.rs`, saved in `state/routines.json`; the manager side
   - Folder: the routine's scratch folder `state/routines/<id>/work`, which is kept between
     runs so a run can leave notes for the next one. With `project` set, it is a worktree of
     that project instead.
+  - Shared notes: `state/agents/<owner>/shared` is shared by every run of the owner's
+    routines (a log one routine appends to and another reads). The run's system prompt names
+    it, and file writes (Write/Edit tools) inside it never ask for approval, even in ask mode;
+    the hard-deny rules still apply. The owner can write there without asking too.
   - Context: the owner's memory, plus a system prompt saying it is a routine run whose
     final message is a report.
 - **When the run's turn ends:**
