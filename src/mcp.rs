@@ -99,7 +99,8 @@ fn tools() -> Value {
                 "engine": {"type": "string", "enum": ["claude", "grok", "mock"], "description": "Defaults to the caller's engine"},
                 "model": s("Model name, engine specific"),
                 "effort": {"type": "string", "enum": ["low", "medium", "high"]},
-                "cwd": s("Project folder. The agent works in its own git worktree of it (default: the parent's folder; none and no parent: a new project folder)"),
+                "cwd": s("Project folder. The agent works in its own git worktree of it (default: the parent's folder; none and no parent: a new project folder). A missing or empty folder is used directly"),
+                "git_init": {"type": "boolean", "description": "Whether a missing or empty cwd is git-initialised (default true). false: use it as a plain folder"},
                 "mode": {"type": "string", "enum": ["auto", "ask"], "description": "Permission mode; defaults to the parent's"},
                 "parent": s("Parent agent id; defaults to the caller")
             }), &[]),

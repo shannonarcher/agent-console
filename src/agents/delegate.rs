@@ -177,7 +177,7 @@ task_update({{\"update\": \"...\"}}).",
         let task = self.tasks.create(&title, None, Some(&parent), true, "queued", &brief).id;
         self.emit_tasks();
         let r = SpawnReply::Delegate { brief, task, reply };
-        self.begin_spawn(Some(parent), &engine, model, s("effort"), Some(title), cwd, s("mode"), Some("mcp"), None, r);
+        self.begin_spawn(Some(parent), &engine, model, s("effort"), Some(title), cwd, true, s("mode"), Some("mcp"), None, r);
     }
 
     /// The delegated child exists: the parent's chat gets the card, the child its brief.

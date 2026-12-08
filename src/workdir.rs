@@ -5,7 +5,8 @@
 //!   A project that is not a git repository yet is `git init`ed first.
 //! - No project (a brand-new top-level agent): a fresh folder `<projects dir>/<slug>`,
 //!   `git init`ed.
-//! - An explicitly chosen folder used directly (empty, missing, or not owned by anyone).
+//! - An explicitly chosen folder used directly (empty, missing, or not owned by anyone),
+//!   `git init`ed unless the spawn asked for a plain folder.
 //!
 //! Plain `git` through std::process; nothing here deletes or rewrites existing work.
 use std::path::{Path, PathBuf};
@@ -189,12 +190,15 @@ pub fn fresh_project(projects_dir: &Path, title: &str, id: &str) -> Result<Workd
     Ok(Workdir { branch: branch_of(&cwd), cwd, project: None })
 }
 
-/// Use a chosen folder as the agent's own. A missing or empty folder becomes a new git project.
-pub fn direct(path: &str) -> Result<Workdir, String> {
+/// Use a chosen folder as the agent's own. A missing or empty folder becomes a new git
+/// project when `init` is set, and stays a plain folder otherwise.
+pub fn direct(path: &str, init: bool) -> Result<Workdir, String> {
     let dir = PathBuf::from(path);
     if !dir.exists() || is_empty_dir(&dir) {
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        ensure_repo(&dir)?;
+        if init {
+            ensure_repo(&dir)?;
+        }
     } else if !dir.is_dir() {
         return Err(format!("not a directory: {path}"));
     }
@@ -319,8 +323,14 @@ mod tests {
         assert!(!wp.join(".env.local").exists() && !wp.join("huge.dat").exists());
 
         // direct use: a missing folder is created and initialised
-        let d = direct(&t.path().join("mine").to_string_lossy()).unwrap();
+        let d = direct(&t.path().join("mine").to_string_lossy(), true).unwrap();
         assert!(Path::new(&d.cwd).join(".git").exists());
         assert!(d.project.is_none());
+        // ... or left a plain folder when asked: no git init, no branch
+        let plain = t.path().join("plain-empty");
+        std::fs::create_dir_all(&plain).unwrap();
+        let d = direct(&plain.to_string_lossy(), false).unwrap();
+        assert!(!plain.join(".git").exists() && std::fs::read_dir(&plain).unwrap().next().is_none());
+        assert!(d.branch.is_none() && d.project.is_none());
     }
 }

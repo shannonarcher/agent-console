@@ -158,7 +158,7 @@ impl Manager {
             None => (self.routine_folder(rid), true),
         };
         let reply = SpawnReply::Routine { run: run.id.clone(), text, direct };
-        self.begin_spawn(Some(owner.id.clone()), &owner.engine.clone(), model, None, Some(r.name.clone()), Some(cwd), None, Some("routine"), None, reply);
+        self.begin_spawn(Some(owner.id.clone()), &owner.engine.clone(), model, None, Some(r.name.clone()), Some(cwd), true, None, Some("routine"), None, reply);
         self.emit_routines();
         Ok(run)
     }

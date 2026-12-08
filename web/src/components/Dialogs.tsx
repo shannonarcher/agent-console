@@ -93,6 +93,8 @@ export function openNewDialog(parentId: string | null) {
   const main = formNew.elements.namedItem("main") as HTMLInputElement | null;
   if (main) main.checked = !tree.order.some((id) => tree.nodes[id]?.main);
   el("cwd").value = parent ? "" : lastProject();
+  const gitInit = formNew.elements.namedItem("git_init") as HTMLInputElement | null;
+  if (gitInit) gitInit.checked = true;
   el("prompt").value = "";
   for (const k of ["persona", "instructions", "rules"]) el(k).value = "";
   setNewAvatar(null);
@@ -164,6 +166,7 @@ export function Dialogs() {
               mode: el("mode").value,
               prompt: el("prompt").value.trim(),
               main: !newParent() && !!el("main")?.checked,
+              git_init: !!el("git_init")?.checked,
             });
             if (!newParent() && el("cwd").value.trim()) {
               try {
@@ -247,6 +250,10 @@ export function Dialogs() {
               </datalist>
             </label>
           </div>
+          <label class="check" title="A folder that already has files always gets a git worktree of its own. A new or empty folder is used as it is; with this on it is git-initialised first, so children can work in worktrees of it.">
+            <input type="checkbox" name="git_init" id="new-git-init" checked /> git init a new or empty folder
+          </label>
+          <span class="hint">A folder with files gets its own git worktree and branch. A new or empty folder is used directly, as a plain folder when the box is off.</span>
           <Show when={!isChild()}>
             <label class="check" title="The chat that opens first. It hands long work to Claude Code children in their own worktrees.">
               <input type="checkbox" name="main" id="new-main" checked={!tree.order.some((id) => tree.nodes[id]?.main)} /> Main bot (delegates work to children)

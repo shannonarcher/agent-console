@@ -3,6 +3,14 @@
 All notable changes to Agent Console. Nightly builds are tagged `nightly-v<version>`
 on the `nightly` branch.
 
+## [0.1.3] - 2026-12-07 (nightly)
+
+### Changed
+- A new or empty folder named for a new agent can stay a plain folder: the New dialog has a
+  "git init a new or empty folder" box (on by default) with a note on what happens to each
+  kind of folder, and the `spawn` websocket op and MCP `spawn_agent` take `git_init: false`.
+  Previously such a folder was always silently `git init`ed (#9).
+
 ## [0.1.2] - 2026-12-07 (nightly)
 
 ### Added

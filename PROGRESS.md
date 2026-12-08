@@ -208,7 +208,9 @@ delay per frame and 0.17 ms open → history with the same bench.
   child with no folder named works in a worktree of its parent's; no project means a fresh
   `PROJECTS_DIR/<slug>` (default the parent of AGENT_CWD). Folders the console git-inits
   get a .gitignore and `.git/info/exclude` so secrets, build output and files over 50 MB
-  are never committed. One live owner per folder (spawn, resume and set_cwd are refused
+  are never committed. A new or empty folder named explicitly is used directly and git-initialised
+  unless the New dialog box "git init a new or empty folder" is off (`git_init: false` on the
+  `spawn` op or MCP `spawn_agent`), which keeps it a plain folder. One live owner per folder (spawn, resume and set_cwd are refused
   otherwise); agents from before worktrees move into a worktree if their folder is taken.
   The git work runs off the actor, so other agents keep streaming during a spawn.
 - **New agents default** to Opus at high effort; Settings > New agents changes the

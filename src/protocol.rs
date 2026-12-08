@@ -269,6 +269,10 @@ pub enum ClientOp {
         /// Make it the main bot (top-level only).
         #[serde(default)]
         main: bool,
+        /// A new or empty folder named in `cwd` is `git init`ed (default). `false` uses it
+        /// as a plain folder.
+        #[serde(default)]
+        git_init: Option<bool>,
     },
     /// Mark (or unmark) a top-level agent as the main bot.
     SetMain { node: String, main: bool },

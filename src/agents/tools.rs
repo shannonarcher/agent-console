@@ -196,7 +196,8 @@ impl Manager {
             return;
         }
         let r = super::spawn::SpawnReply::Mcp { prompt: s("prompt"), reply };
-        self.begin_spawn(parent, &engine, s("model"), s("effort"), s("title"), s("cwd"), mode, Some("mcp"), None, r);
+        let git_init = args.get("git_init").and_then(Value::as_bool).unwrap_or(true);
+        self.begin_spawn(parent, &engine, s("model"), s("effort"), s("title"), s("cwd"), git_init, mode, Some("mcp"), None, r);
     }
 
     pub(super) fn mcp_call(&mut self, caller: Option<&str>, tool: &str, args: &Value) -> Result<Value, String> {

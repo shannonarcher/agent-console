@@ -336,7 +336,7 @@ impl Manager {
     // ---- client ops ----
     fn on_op(&mut self, client: &Client, op: ClientOp) -> Result<(), String> {
         match op {
-            ClientOp::Spawn { parent, engine, model, effort, title, cwd, mode, prompt, profile, main } => {
+            ClientOp::Spawn { parent, engine, model, effort, title, cwd, mode, prompt, profile, main, git_init } => {
                 if let Some(p) = &profile {
                     Self::valid_profile(p)?;
                 }
@@ -344,7 +344,7 @@ impl Manager {
                     return Err("only a top-level agent can be the main bot".into());
                 }
                 let reply = spawn::SpawnReply::Ui { client: client.clone(), prompt, main };
-                self.begin_spawn(parent, &engine, model, effort, title, cwd, mode, None, profile, reply);
+                self.begin_spawn(parent, &engine, model, effort, title, cwd, git_init.unwrap_or(true), mode, None, profile, reply);
             }
             ClientOp::HistorySearch { node, query } => {
                 self.store.known(&node).then_some(()).ok_or("no such agent")?;

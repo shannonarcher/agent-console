@@ -50,7 +50,8 @@ pub(crate) struct SpawnDone {
 /// How the new agent's folder is made.
 enum Plan {
     Fresh { projects_dir: std::path::PathBuf, title: String, id: String },
-    Direct { path: String },
+    /// `init`: `git init` the folder if it is new or empty.
+    Direct { path: String, init: bool },
     Worktree { source: String, id: String, title: String },
 }
 
@@ -58,7 +59,7 @@ impl Plan {
     fn run(self) -> Result<Workdir, String> {
         match self {
             Plan::Fresh { projects_dir, title, id } => workdir::fresh_project(&projects_dir, &title, &id),
-            Plan::Direct { path } => workdir::direct(&path),
+            Plan::Direct { path, init } => workdir::direct(&path, init),
             Plan::Worktree { source, id, title } => workdir::worktree(&source, &id, &title),
         }
     }
@@ -76,12 +77,13 @@ impl Manager {
         effort: Option<String>,
         title: Option<String>,
         cwd: Option<String>,
+        git_init: bool,
         mode: Option<String>,
         origin: Option<&str>,
         profile: Option<crate::protocol::Profile>,
         reply: SpawnReply,
     ) {
-        if let Err(e) = self.try_begin_spawn(parent, engine, model, effort, title, cwd, mode, origin, profile, reply) {
+        if let Err(e) = self.try_begin_spawn(parent, engine, model, effort, title, cwd, git_init, mode, origin, profile, reply) {
             self.spawn_failed(e.1, e.0);
         }
     }
@@ -106,6 +108,7 @@ impl Manager {
         effort: Option<String>,
         title: Option<String>,
         cwd: Option<String>,
+        git_init: bool,
         mode: Option<String>,
         origin: Option<&str>,
         profile: Option<crate::protocol::Profile>,
@@ -124,10 +127,10 @@ impl Manager {
         let scratch = matches!(reply, SpawnReply::Routine { direct: true, .. });
         let plan = match named.or_else(|| parent.as_ref().map(|p| p.cwd.clone())) {
             // a routine run: the routine's own scratch folder, reused run after run
-            Some(path) if scratch => Plan::Direct { path },
+            Some(path) if scratch => Plan::Direct { path, init: true },
             // the main bot with no project: a home folder of its own under the state dir
             // (it delegates project work to children, which get worktrees of the projects)
-            None if main_home => Plan::Direct { path: self.state_dir.join("agents").join(&id).join("home").to_string_lossy().to_string() },
+            None if main_home => Plan::Direct { path: self.state_dir.join("agents").join(&id).join("home").to_string_lossy().to_string(), init: true },
             // no project and no parent: a brand-new project folder
             None => Plan::Fresh { projects_dir: self.projects_dir.clone(), title: t, id: id.clone() },
             Some(source) => {
@@ -146,7 +149,8 @@ impl Manager {
                         return Err((format!("{path} is being set up for another new agent"), reply));
                     }
                     reserved = Some(k);
-                    Plan::Direct { path }
+                    // git-initialised unless the caller asked for a plain folder
+                    Plan::Direct { path, init: git_init }
                 } else {
                     Plan::Worktree { source: path, id: id.clone(), title: t }
                 }
