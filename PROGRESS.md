@@ -275,6 +275,16 @@ delay per frame and 0.17 ms open → history with the same bench.
   `rm -rf`, `git push`, `gh pr merge`, `kill`, `printenv`, writes under `~/.grok` or
   `~/.claude`), and "Yes, and don't ask again" saved per agent in `state/tree.json`.
   Grok still sends no permission requests (spec section 13, item 1).
+- **Ask rules** ("Ask before" in the rail's Profile tab, `{op:"ask_rules",node,rules}`): per-agent
+  rules for requests that always get a card, in auto mode too, so an agent can run unattended
+  but ask before anything that leaves the machine as the user. A rule is a regular expression
+  searched in a shell command (`ghs+prs+(create|merge|comment|review)`), or a glob on a
+  tool name: `mcp__*__create_*`, or `tool:<glob>` for any tool (`tool:WebFetch`). They are
+  checked right after the hard-deny list, before "don't ask again", the allow list and the
+  mode. Children and routine runs follow their ancestors' rules; the card names the rule;
+  like hard-deny cards, a bot can only deny them. Removing a rule lets waiting cards through.
+  `ROUTINE_CARD_TIMEOUT_MINUTES` (default 0, off) stops a routine run whose card has waited
+  that long and marks the run failed, so its next fire is not skipped.
 - **Queue, never cancel.** Messages sent during a turn wait as chips (click to edit, ✕
   to remove) and go out as one prompt when the turn ends; `Send now` interrupts.
 - **Lifecycle.** End, Resume, idle auto-end, 🧹 end all idle, graceful shutdown that

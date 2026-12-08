@@ -18,6 +18,8 @@ export interface TreeNode {
   effort: string;
   perm_mode: "auto" | "ask" | string;
   allow_always?: string[];
+  /** "Ask before" rules: matching requests always get a card (children follow them too). */
+  ask_rules?: string[];
   session_id?: string | null;
   status: string;
   archived?: boolean;

@@ -34,6 +34,10 @@ pub struct TreeNode {
     pub perm_mode: String,
     #[serde(default)]
     pub allow_always: Vec<String>,
+    /// "Ask before" rules (approvals.rs `check_ask_rule`): matching requests always get a
+    /// card, in auto mode too. Children and routine runs follow their ancestors' rules too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ask_rules: Vec<String>,
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default = "default_status")]
@@ -301,6 +305,8 @@ pub enum ClientOp {
     Delete { node: String },
     Rename { node: String, title: String },
     Mode { node: String, mode: String },
+    /// Replace an agent's "ask before" rules (one rule per entry).
+    AskRules { node: String, rules: Vec<String> },
     Model { node: String, model: Option<String>, effort: Option<String> },
     Cwd { node: String, cwd: String },
     Theme { settings: Value },

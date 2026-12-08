@@ -373,7 +373,7 @@ function StopRow(p: { items: Ev[] }) {
   return <div class={"row stop" + (err() ? " err" : "")} data-seq={p.items[0].seq}>{text()}</div>;
 }
 
-const BY_LABEL: Record<string, string> = { auto: "auto mode", rule: "allow list", always: "don't-ask-again rule", user: "you" };
+const BY_LABEL: Record<string, string> = { auto: "auto mode", rule: "allow list", always: "don't-ask-again rule", user: "you", memory: "own notes", shared: "shared notes folder" };
 
 function ApprovalCard(p: { a: Ev; node: string }) {
   const decided = () => p.a.status !== "pending";
@@ -390,7 +390,7 @@ function ApprovalCard(p: { a: Ev; node: string }) {
         <span class="kind">{p.a.name}</span>
         <span class="badge">{p.a.toolKind}</span>
         <Show when={p.a.reason}>
-          <span class="why">{`always asks: ${p.a.reason}`}</span>
+          <span class="why" title={p.a.rule ? String(p.a.rule) : undefined}>{p.a.rule ? `ask rule: ${String(p.a.rule)}` : `always asks: ${p.a.reason}`}</span>
         </Show>
       </div>
       <pre>{detail() ? String(detail()) : JSON.stringify(input(), null, 1).slice(0, 1500)}</pre>

@@ -223,9 +223,71 @@ pub fn command_allowed(command: &str) -> bool {
     !parts.is_empty() && parts.iter().all(|p| SAFE_COMMANDS.iter().any(|re| re.is_match(p)))
 }
 
-pub fn decide(perm_mode: &str, allow_always: &[String], r: &ToolRequest) -> Decision {
+/// The card reason for a request that matches one of the agent's ask rules.
+pub const ASK_RULE: &str = "matches an ask rule";
+
+/// Per-agent "ask before" rules (with its ancestors' rules): requests that always get a
+/// card, in auto mode too, while everything else follows the mode. A rule is one of
+///
+/// - `mcp__server__tool` with `*` and `?` wildcards: a glob on the tool name
+///   (`mcp__*__create_*`, `mcp__slack__*`), case-insensitive;
+/// - `tool:<glob>`: a glob on any tool's name (`tool:WebFetch`, `tool:Write`);
+/// - anything else: a regular expression searched for in a shell command
+///   (`\bgh\s+pr\s+(create|comment|review)`, `curl .*-X\s*POST`).
+pub fn check_ask_rule(rule: &str) -> Result<(), String> {
+    match rule_target(rule) {
+        RuleTarget::Tool(g) if g.is_empty() => Err(format!("ask rule {rule:?}: empty tool pattern")),
+        RuleTarget::Tool(_) => Ok(()),
+        RuleTarget::Command(re) => Regex::new(re).map(|_| ()).map_err(|e| format!("ask rule {rule:?} is not a valid regular expression: {e}")),
+    }
+}
+
+enum RuleTarget<'a> {
+    Tool(&'a str),
+    Command(&'a str),
+}
+
+fn rule_target(rule: &str) -> RuleTarget<'_> {
+    let rule = rule.trim();
+    if let Some(g) = rule.strip_prefix("tool:") {
+        RuleTarget::Tool(g.trim())
+    } else if rule.starts_with("mcp__") {
+        RuleTarget::Tool(rule)
+    } else {
+        RuleTarget::Command(rule)
+    }
+}
+
+/// `*` any run of characters, `?` one character, everything else literal; whole name.
+fn glob_match(glob: &str, name: &str) -> bool {
+    let mut re = String::from("(?i)^");
+    for c in glob.chars() {
+        match c {
+            '*' => re.push_str(".*"),
+            '?' => re.push('.'),
+            c => re.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    re.push('$');
+    Regex::new(&re).is_ok_and(|r| r.is_match(name))
+}
+
+/// The first ask rule that `r` matches.
+pub fn ask_rule_match<'a>(rules: &'a [String], r: &ToolRequest) -> Option<&'a str> {
+    let command = request_text(r.input).command;
+    rules.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).find(|rule| match rule_target(rule) {
+        RuleTarget::Tool(g) => glob_match(g, r.name),
+        RuleTarget::Command(re) => !command.is_empty() && Regex::new(re).is_ok_and(|re| re.is_match(&command)),
+    })
+}
+
+pub fn decide(perm_mode: &str, allow_always: &[String], ask_rules: &[String], r: &ToolRequest) -> Decision {
     if let Some(reason) = hard_deny_reason(r) {
         return Decision::Ask(Some(reason));
+    }
+    // the agent's own "ask before" rules come before every allow rule and the mode
+    if ask_rule_match(ask_rules, r).is_some() {
+        return Decision::Ask(Some(ASK_RULE));
     }
     if allow_always.iter().any(|k| k == r.kind) {
         return Decision::Allow("always");
@@ -337,26 +399,54 @@ mod tests {
     #[test]
     fn decisions() {
         let push = json!({"command": "git push"});
-        assert_eq!(decide("auto", &[], &req("Bash", "execute", &push)), Decision::Ask(Some("git push")));
-        assert_eq!(decide("ask", &[], &req("Bash", "execute", &push)), Decision::Ask(Some("git push")));
+        assert_eq!(decide("auto", &[], &[], &req("Bash", "execute", &push)), Decision::Ask(Some("git push")));
+        assert_eq!(decide("ask", &[], &[], &req("Bash", "execute", &push)), Decision::Ask(Some("git push")));
         let read = json!({"file_path": "a.ts"});
-        assert_eq!(decide("ask", &[], &req("Read", "read", &read)), Decision::Allow("rule"));
+        assert_eq!(decide("ask", &[], &[], &req("Read", "read", &read)), Decision::Allow("rule"));
         let status = json!({"command": "git status"});
-        assert_eq!(decide("ask", &[], &req("Bash", "execute", &status)), Decision::Allow("rule"));
+        assert_eq!(decide("ask", &[], &[], &req("Bash", "execute", &status)), Decision::Allow("rule"));
         let test = json!({"command": "bun test"});
-        assert_eq!(decide("auto", &[], &req("Bash", "execute", &test)), Decision::Allow("auto"));
-        assert_eq!(decide("ask", &[], &req("Bash", "execute", &test)), Decision::Ask(None));
+        assert_eq!(decide("auto", &[], &[], &req("Bash", "execute", &test)), Decision::Allow("auto"));
+        assert_eq!(decide("ask", &[], &[], &req("Bash", "execute", &test)), Decision::Ask(None));
         let none = json!({});
-        assert_eq!(decide("ask", &[], &req("mcp__console__list_agents", "mcp", &none)), Decision::Allow("rule"));
-        assert_eq!(decide("ask", &[], &req("mcp__console__spawn_agent", "mcp", &none)), Decision::Ask(None));
-        assert_eq!(decide("ask", &[], &req("mcp__console__delegate", "mcp", &json!({"brief": "x"}))), Decision::Allow("rule"));
-        assert_eq!(decide("ask", &[], &req("mcp__console__message_child", "mcp", &none)), Decision::Allow("rule"));
-        assert_eq!(decide("ask", &[], &req("mcp__console__redirect_child", "mcp", &none)), Decision::Allow("rule"));
-        assert_eq!(decide("ask", &[], &req("mcp__console__task_update", "mcp", &none)), Decision::Allow("rule"));
-        assert_eq!(decide("ask", &[], &req("mcp__console__memory_write", "mcp", &json!({"text": "x"}))), Decision::Allow("rule"));
-        assert_eq!(decide("ask", &[], &req("mcp__console__memory_write", "mcp", &json!({"node": "a2", "text": "x"}))), Decision::Ask(None));
+        assert_eq!(decide("ask", &[], &[], &req("mcp__console__list_agents", "mcp", &none)), Decision::Allow("rule"));
+        assert_eq!(decide("ask", &[], &[], &req("mcp__console__spawn_agent", "mcp", &none)), Decision::Ask(None));
+        assert_eq!(decide("ask", &[], &[], &req("mcp__console__delegate", "mcp", &json!({"brief": "x"}))), Decision::Allow("rule"));
+        assert_eq!(decide("ask", &[], &[], &req("mcp__console__message_child", "mcp", &none)), Decision::Allow("rule"));
+        assert_eq!(decide("ask", &[], &[], &req("mcp__console__redirect_child", "mcp", &none)), Decision::Allow("rule"));
+        assert_eq!(decide("ask", &[], &[], &req("mcp__console__task_update", "mcp", &none)), Decision::Allow("rule"));
+        assert_eq!(decide("ask", &[], &[], &req("mcp__console__memory_write", "mcp", &json!({"text": "x"}))), Decision::Allow("rule"));
+        assert_eq!(decide("ask", &[], &[], &req("mcp__console__memory_write", "mcp", &json!({"node": "a2", "text": "x"}))), Decision::Ask(None));
         let edit = json!({"file_path": "a.ts"});
-        assert_eq!(decide("ask", &["edit".to_string()], &req("Edit", "edit", &edit)), Decision::Allow("always"));
+        assert_eq!(decide("ask", &["edit".to_string()], &[], &req("Edit", "edit", &edit)), Decision::Allow("always"));
+    }
+
+    #[test]
+    fn ask_rules() {
+        let rules: Vec<String> = ["mcp__*__create_*", r"\bgh\s+pr\s+(create|comment|review)", "tool:WebFetch", ""].iter().map(|s| s.to_string()).collect();
+        let none = json!({});
+        let pr = json!({"command": "git status && gh pr comment 12 --body hi"});
+        let test = json!({"command": "bun test"});
+        // ask rules ask in auto mode, with their own reason
+        assert_eq!(decide("auto", &[], &rules, &req("mcp__linear__create_issue", "mcp", &none)), Decision::Ask(Some(ASK_RULE)));
+        assert_eq!(decide("auto", &[], &rules, &req("MCP__Linear__Create_Issue", "mcp", &none)), Decision::Ask(Some(ASK_RULE)), "case-insensitive");
+        assert_eq!(decide("auto", &[], &rules, &req("Bash", "execute", &pr)), Decision::Ask(Some(ASK_RULE)));
+        assert_eq!(decide("auto", &[], &rules, &req("WebFetch", "fetch", &json!({"url": "https://x"}))), Decision::Ask(Some(ASK_RULE)));
+        // everything else follows the mode: auto-allowed
+        assert_eq!(decide("auto", &[], &rules, &req("mcp__linear__list_issues", "mcp", &none)), Decision::Allow("auto"));
+        assert_eq!(decide("auto", &[], &rules, &req("Bash", "execute", &test)), Decision::Allow("auto"));
+        // before "always" and the allow rules; hard-deny keeps its own reason
+        let always = vec!["execute".to_string(), "mcp".to_string()];
+        assert_eq!(decide("auto", &always, &rules, &req("Bash", "execute", &pr)), Decision::Ask(Some(ASK_RULE)));
+        let status = vec![r"^git\s+status".to_string()];
+        assert_eq!(decide("auto", &[], &status, &req("Bash", "execute", &json!({"command": "git status"}))), Decision::Ask(Some(ASK_RULE)));
+        assert_eq!(decide("auto", &[], &rules, &req("Bash", "execute", &json!({"command": "git push"}))), Decision::Ask(Some("git push")));
+        assert_eq!(ask_rule_match(&rules, &req("Bash", "execute", &pr)), Some(r"\bgh\s+pr\s+(create|comment|review)"));
+        // validation
+        assert!(check_ask_rule("mcp__slack__*").is_ok());
+        assert!(check_ask_rule(r"curl .*-X\s*POST").is_ok());
+        assert!(check_ask_rule("gh pr (create").is_err());
+        assert!(check_ask_rule("tool:").is_err());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 // notes file (memory). Top-level agents also have schedules and webhooks. All of it is
 // edited in the right rail; the New dialog can set the profile at spawn.
 import { createEffect, createSignal, For, on, Show } from "solid-js";
-import { current, memory, node, send } from "../store";
+import { current, memory, node, send, tree } from "../store";
 import type { Avatar, Profile, TreeNode } from "../types";
 import { stripeColor } from "./icons";
 import { RoutinesTab } from "./Routines";
@@ -122,6 +122,7 @@ function ProfileTab(p: { n: TreeNode }) {
         </button>
       </div>
       <p class="hint">Applies when the agent next starts.</p>
+      <AskRules n={p.n} />
       <div class="rail-sec">
         <div class="rail-sec-title">Context</div>
         <p class="hint">
@@ -132,6 +133,47 @@ function ProfileTab(p: { n: TreeNode }) {
         </button>
       </div>
     </form>
+  );
+}
+
+/** The ask rules of an agent's ancestors, which apply to it too. */
+const inheritedRules = (n: TreeNode) => {
+  const out: string[] = [];
+  for (let p = n.parent ? tree.nodes[n.parent] : undefined; p; p = p.parent ? tree.nodes[p.parent] : undefined) out.push(...(p.ask_rules ?? []));
+  return [...new Set(out)];
+};
+
+/** "Ask before": requests matching these always get a card, in auto mode too. */
+function AskRules(p: { n: TreeNode }) {
+  let ta!: HTMLTextAreaElement;
+  createEffect(on(() => [p.n.id, (p.n.ask_rules ?? []).join("\n")] as const, ([, text]) => {
+    if (ta && document.activeElement !== ta) ta.value = text;
+  }));
+  return (
+    <div class="rail-sec" id="ask-rules">
+      <div class="rail-sec-title">Ask before</div>
+      <textarea
+        ref={ta}
+        name="ask_rules"
+        rows={3}
+        spellcheck={false}
+        aria-label="Ask before rules"
+        placeholder={"\\bgh\\s+pr\\s+(create|merge|comment|review)\nmcp__*__create_*\ntool:WebFetch"}
+      />
+      <div class="dlg-actions">
+        <button type="button" class="btn small" id="btn-ask-rules" onClick={() => send({ op: "ask_rules", node: p.n.id, rules: rulesOf(ta.value) })}>
+          Save rules
+        </button>
+      </div>
+      <p class="hint">
+        One rule per line. Matching requests always show a card, even in auto mode; everything else follows the mode. A shell command rule is a regular expression; <code>mcp__…</code> and <code>tool:Name</code> match tool names (<code>*</code> wildcards). Children and routine runs follow these rules too.
+      </p>
+      <Show when={inheritedRules(p.n).length}>
+        <p class="hint">
+          Also applies, from above: <For each={inheritedRules(p.n)}>{(r) => <code class="rule">{r}</code>}</For>
+        </p>
+      </Show>
+    </div>
   );
 }
 

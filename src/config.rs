@@ -36,6 +36,9 @@ pub struct Config {
     pub host_idle_exit_secs: u64,
     /// Web server: push reload hints to browsers when files in static/ change.
     pub watch_static: bool,
+    /// A routine run whose approval or question card waits this long is stopped and marked
+    /// failed (ROUTINE_CARD_TIMEOUT_MINUTES; 0, the default, waits for the user).
+    pub routine_card_timeout_mins: f64,
 }
 
 impl Config {
@@ -78,6 +81,7 @@ impl Config {
             host_bin: env::var("HOST_BIN").ok().filter(|s| !s.is_empty()),
             host_idle_exit_secs: env::var("HOST_IDLE_EXIT_SECS").ok().and_then(|p| p.parse().ok()).unwrap_or(0),
             watch_static: env::var("WATCH_STATIC").map(|v| v != "0" && v != "false").unwrap_or(true),
+            routine_card_timeout_mins: env::var("ROUTINE_CARD_TIMEOUT_MINUTES").ok().and_then(|p| p.parse().ok()).filter(|m: &f64| *m > 0.0).unwrap_or(0.0),
         }
     }
 }

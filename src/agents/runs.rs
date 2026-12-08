@@ -233,9 +233,10 @@ push, merge or change a project's main checkout unless the routine says to. The 
         if !interrupted && !self.busy_children_of(id).is_empty() {
             return; // its own children report to it first; their reports wake it
         }
+        let stop_reason = self.rt.get_mut(id).and_then(|x| x.stop_reason.take());
         let text = self.last_turn_text(id).unwrap_or_default();
         let (outcome, summary) = if interrupted {
-            ("failed", "stopped before it finished".to_string())
+            ("failed", stop_reason.unwrap_or_else(|| "stopped before it finished".to_string()))
         } else if !ok {
             ("failed", format!("the run failed: {reason}"))
         } else if r.quiet && is_quiet(&text) {
@@ -353,6 +354,7 @@ push, merge or change a project's main checkout unless the routine says to. The 
             }
             self.emit_routines();
         }
+        self.stop_stuck_runs();
         let mut changed = !self.routines.expire(now).is_empty();
         for rid in self.routines.due(now) {
             let how = if matches!(self.routines.get(&rid).map(|r| &r.trigger), Some(Trigger::Once { .. })) { "once" } else { "schedule" };
@@ -361,6 +363,34 @@ push, merge or change a project's main checkout unless the routine says to. The 
         }
         if changed {
             self.emit_routines();
+        }
+    }
+
+    /// ROUTINE_CARD_TIMEOUT_MINUTES: a routine run whose approval or question card has
+    /// waited that long is stopped; its run is marked failed with what it waited on, so the
+    /// next fire is not skipped as "still working".
+    fn stop_stuck_runs(&mut self) {
+        if self.routine_card_timeout_mins <= 0.0 {
+            return;
+        }
+        let limit = std::time::Duration::from_secs_f64(self.routine_card_timeout_mins * 60.0);
+        let stuck: Vec<(String, String)> = self
+            .rt
+            .iter()
+            .filter(|(id, r)| r.stop_reason.is_none() && self.store.get(id).is_some_and(|n| n.routine.is_some()))
+            .filter_map(|(id, r)| {
+                let oldest = r.approvals.values().filter(|p| p.since.elapsed() >= limit).min_by_key(|p| p.seq)?;
+                Some((id.clone(), oldest.title.clone()))
+            })
+            .collect();
+        for (id, title) in stuck {
+            let mins = self.routine_card_timeout_mins;
+            let why = format!("stopped after waiting {} for an answer: {}", if mins < 1.0 { format!("{:.0} s", mins * 60.0) } else { format!("{mins:.0} min") }, one_line(&title, 120));
+            self.record(&id, json!({"kind": "status", "text": why.clone()}));
+            if let Some(r) = self.rt.get_mut(&id) {
+                r.stop_reason = Some(why);
+            }
+            self.interrupt(&id);
         }
     }
 

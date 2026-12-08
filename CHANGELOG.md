@@ -3,6 +3,17 @@
 All notable changes to Agent Console. Nightly builds are tagged `nightly-v<version>`
 on the `nightly` branch.
 
+## [0.1.9] - 2026-12-07 (nightly)
+
+### Added
+- Per-agent ask rules ("Ask before" in the rail's Profile tab, websocket op `ask_rules`):
+  requests matching a rule always get an approval card, even in auto mode, while everything
+  else follows the mode. Rules are regexes on shell commands, or globs on tool names
+  (`mcp__*__create_*`, `tool:WebFetch`). Children and routine runs follow their ancestors'
+  rules, and the card names the matching rule (#1).
+- `ROUTINE_CARD_TIMEOUT_MINUTES` (off by default): a routine run whose card waits that long
+  is stopped and marked failed, so its next fire isn't skipped (#1).
+
 ## [0.1.8] - 2026-12-07 (nightly)
 
 ### Added

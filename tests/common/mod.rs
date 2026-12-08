@@ -30,8 +30,17 @@ pub struct Server {
 }
 
 pub async fn start_server(state_dir: &std::path::Path, step_ms: &str) -> Server {
+    start_server_with(state_dir, step_ms, &[]).await
+}
+
+/// A console with extra environment variables (e.g. a feature's setting).
+pub async fn start_server_with(state_dir: &std::path::Path, step_ms: &str, env: &[(&str, &str)]) -> Server {
     let exe = env!("CARGO_BIN_EXE_agent-console");
-    let mut child = Command::new(exe)
+    let mut cmd = Command::new(exe);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
         .env("PORT", "0")
         .env("HOST_PORT", "0")
         .env("STATE_DIR", state_dir)

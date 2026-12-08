@@ -203,6 +203,7 @@ impl Manager {
             effort: req.effort.filter(|e| !e.trim().is_empty()).unwrap_or_else(|| self.theme.default_effort.clone()),
             perm_mode: req.mode.or_else(|| parent.map(|p| p.perm_mode.clone())).unwrap_or_else(|| "auto".into()),
             allow_always: parent.map(|p| p.allow_always.clone()).unwrap_or_default(),
+            ask_rules: vec![],
             session_id: None,
             status: "idle".into(),
             archived: false,

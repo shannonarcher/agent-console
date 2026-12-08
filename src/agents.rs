@@ -58,6 +58,8 @@ struct PendingApproval {
     hard: bool,
     /// A question for the user (answered with `answer`, never by approval rules).
     question: bool,
+    /// When the card appeared (a routine run waiting too long on one is stopped).
+    since: Instant,
 }
 
 #[derive(Default)]
@@ -93,6 +95,8 @@ struct Runtime {
     last_send: Option<String>,
     /// The current turn was interrupted (by the user or a parent): it does not report up.
     interrupted: bool,
+    /// Why the console stopped this routine run's turn (its run is marked failed with it).
+    stop_reason: Option<String>,
     /// Hash of the memory text this engine session was given (system prompt or an update).
     memory_seen: Option<u64>,
 }
@@ -134,6 +138,7 @@ pub struct Manager {
     compactions: HashMap<String, Option<crate::context::Compaction>>,
     compact_pct: u64,
     hard_pct: u64,
+    routine_card_timeout_mins: f64,
     compact_model: Option<String>,
     compact_timeout_secs: u64,
     /// Finished summary calls (compact.rs), and a counter that tells them apart.
@@ -191,6 +196,7 @@ impl Manager {
             compactions: HashMap::new(),
             compact_pct: cfg.compact_pct,
             hard_pct: cfg.hard_pct.max(cfg.compact_pct),
+            routine_card_timeout_mins: cfg.routine_card_timeout_mins,
             compact_model: cfg.compact_model.clone(),
             compact_timeout_secs: cfg.compact_timeout_secs,
             compact_tx,
@@ -444,6 +450,7 @@ impl Manager {
                 self.touch(&node);
             }
             ClientOp::Mode { node, mode } => self.set_mode(&node, &mode),
+            ClientOp::AskRules { node, rules } => self.set_ask_rules(&node, rules)?,
             ClientOp::Model { node, model, effort } => self.set_model(&node, model, effort)?,
             ClientOp::Cwd { node, cwd } => self.set_cwd(&node, &cwd)?,
             ClientOp::Theme { settings } => {
@@ -800,6 +807,42 @@ impl Manager {
         self.emit_tree();
     }
 
+    /// Replace an agent's "ask before" rules. Cards they no longer cover (here and below)
+    /// are answered by the other rules again.
+    fn set_ask_rules(&mut self, id: &str, rules: Vec<String>) -> Result<(), String> {
+        let mut clean: Vec<String> = vec![];
+        for r in rules.iter().map(|r| r.trim()).filter(|r| !r.is_empty()) {
+            crate::approvals::check_ask_rule(r)?;
+            if !clean.iter().any(|c| c == r) {
+                clean.push(r.to_string());
+            }
+        }
+        let n = self.store.get_mut(id).ok_or("no such agent")?;
+        if n.readonly {
+            return Err("subagent nodes are read-only".into());
+        }
+        n.ask_rules = clean;
+        n.updated = now_ms();
+        let mut ids = vec![id.to_string()];
+        ids.extend(self.store.descendants(id));
+        for m in &ids {
+            self.reconsider_approvals(m);
+        }
+        self.emit_tree();
+        Ok(())
+    }
+
+    /// The ask rules that apply to an agent: its own and every ancestor's.
+    pub(crate) fn ask_rules_for(&self, id: &str) -> Vec<String> {
+        let mut out = vec![];
+        let mut cur = self.store.get(id);
+        while let Some(n) = cur {
+            out.extend(n.ask_rules.iter().cloned());
+            cur = n.parent.as_deref().and_then(|p| self.store.get(p));
+        }
+        out
+    }
+
     fn set_model(&mut self, id: &str, model: Option<String>, effort: Option<String>) -> Result<(), String> {
         let n = self.store.get_mut(id).ok_or("no such agent")?;
         if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
@@ -972,13 +1015,14 @@ impl Manager {
     fn reconsider_approvals(&mut self, id: &str) {
         let Some(n) = self.store.get(id).cloned() else { return };
         let Some(h) = self.rt.get(id).and_then(|r| r.handle.clone()) else { return };
-        let pending: Vec<(String, u64, String, Value)> = self
+        let rules = self.ask_rules_for(id);
+        let pending: Vec<(String, u64, String, String, Value)> = self
             .rt
             .get(id)
-            .map(|r| r.approvals.iter().filter(|(_, p)| !p.question).map(|(k, p)| (k.clone(), p.seq, p.tool_kind.clone(), p.input.clone())).collect())
+            .map(|r| r.approvals.iter().filter(|(_, p)| !p.question).map(|(k, p)| (k.clone(), p.seq, p.name.clone(), p.tool_kind.clone(), p.input.clone())).collect())
             .unwrap_or_default();
-        for (req_id, seq, kind, input) in pending {
-            if let Decision::Allow(by) = decide(&n.perm_mode, &n.allow_always, &ToolRequest { name: "", kind: &kind, input: &input }) {
+        for (req_id, seq, name, kind, input) in pending {
+            if let Decision::Allow(by) = decide(&n.perm_mode, &n.allow_always, &rules, &ToolRequest { name: &name, kind: &kind, input: &input }) {
                 self.rt.get_mut(id).unwrap().approvals.remove(&req_id);
                 h.permission(&req_id, true, None, false);
                 let mut changes = Map::new();
@@ -1117,19 +1161,23 @@ impl Manager {
                 let kind = infer_kind(&name, hint.as_deref(), &input);
                 let title = title.unwrap_or_else(|| describe_tool(&name, &input));
                 let n = self.store.get(&id).unwrap().clone();
-                // An agent's own notes file and its routines' shared folder are always writable.
-                let d = if let Some(by) = self.free_write(&id, kind, &input) {
-                    Decision::Allow(by)
-                } else {
-                    decide(&n.perm_mode, &n.allow_always, &ToolRequest { name: &name, kind, input: &input })
+                // An agent's own notes file and its routines' shared folder are always writable,
+                // unless one of its ask rules covers the write.
+                let rules = self.ask_rules_for(&id);
+                let req = ToolRequest { name: &name, kind, input: &input };
+                let rule = crate::approvals::ask_rule_match(&rules, &req).map(String::from);
+                let d = match self.free_write(&id, kind, &input) {
+                    Some(by) if rule.is_none() => Decision::Allow(by),
+                    _ => decide(&n.perm_mode, &n.allow_always, &rules, &req),
                 };
                 let (status, by, reason) = match &d {
                     Decision::Allow(by) => ("allowed", Some(*by), None),
                     Decision::Ask(reason) => ("pending", None, *reason),
                 };
+                let rule = rule.filter(|_| reason == Some(crate::approvals::ASK_RULE));
                 let ev = self.record(
                     &id,
-                    json!({"kind": "approval", "id": req_id, "name": name, "toolKind": kind, "input": input, "title": title, "reason": reason, "status": status, "by": by}),
+                    json!({"kind": "approval", "id": req_id, "name": name, "toolKind": kind, "input": input, "title": title, "reason": reason, "rule": rule, "status": status, "by": by}),
                 );
                 match d {
                     Decision::Allow(_) => {
@@ -1139,7 +1187,7 @@ impl Manager {
                     }
                     Decision::Ask(_) => {
                         let seq = ev["seq"].as_u64().unwrap_or(0);
-                        self.rt.get_mut(&id).unwrap().approvals.insert(req_id, PendingApproval { seq, name: name.clone(), title: title.clone(), tool_kind: kind.into(), input, hard: reason.is_some(), question: false });
+                        self.rt.get_mut(&id).unwrap().approvals.insert(req_id, PendingApproval { seq, name: name.clone(), title: title.clone(), tool_kind: kind.into(), input, hard: reason.is_some(), question: false, since: Instant::now() });
                         self.set_status(&id, "waiting");
                         self.task_needs_you(&id, &format!("approval to run {name}: {title}"));
                     }
@@ -1153,7 +1201,7 @@ impl Manager {
                 let seq = ev["seq"].as_u64().unwrap_or(0);
                 self.rt.get_mut(&id).unwrap().approvals.insert(
                     req_id,
-                    PendingApproval { seq, name: "AskUserQuestion".into(), title: title.clone(), tool_kind: "question".into(), input: json!({"questions": questions}), hard: false, question: true },
+                    PendingApproval { seq, name: "AskUserQuestion".into(), title: title.clone(), tool_kind: "question".into(), input: json!({"questions": questions}), hard: false, question: true, since: Instant::now() },
                 );
                 self.set_status(&id, "waiting");
                 self.task_needs_you(&id, &format!("an answer to its question: {title}"));
@@ -1313,6 +1361,7 @@ impl Manager {
             effort: parent.effort.clone(),
             perm_mode: parent.perm_mode.clone(),
             allow_always: vec![],
+            ask_rules: vec![],
             session_id: None,
             status: "working".into(),
             archived: false,
