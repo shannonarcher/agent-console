@@ -17,8 +17,10 @@ chat. Children report up the tree, you can step into any of them, and a **routin
   persistence and resume.
 - A default **Main** bot that delegates, inspects and redirects children, keeps a task
   panel, and raises "needs you" when it is blocked.
-- **Routines**: saved prompts with cron (with a timezone), one-off and webhook (HMAC or
-  bearer secret) triggers, owned by an agent, whose reports land in that agent's chat.
+- **Routines**: saved prompts with cron (with a timezone), one-off, webhook (HMAC or
+  bearer secret) and new-event triggers (a local command polled for events such as merged
+  pull requests, one run per new event), owned by an agent, whose reports land in that
+  agent's chat.
 - Durable history and compaction, so agents keep their context across long sessions.
 - Engines: Claude Code (default), Grok, and a mock engine for tests (no keys needed).
 - Backend in Rust (tokio + axum); UI in Solid + TypeScript.

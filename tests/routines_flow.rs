@@ -224,3 +224,52 @@ async fn routines_share_a_notes_folder() {
     assert!(!elsewhere.exists());
     post_status(&srv.base, "/admin/shutdown", &[("x-console-admin", "1"), ("x-console-scope", "all")], "").await;
 }
+
+#[tokio::test]
+async fn poll_routines_run_once_per_new_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start_server(dir.path(), "1").await;
+    let mut ui = Browser::connect(&srv.base).await;
+    ui.wait("hello", |m| m["type"] == "hello").await;
+    ui.send(json!({"op": "spawn", "engine": "mock", "title": "Watcher"})).await;
+    let t = ui.wait("owner", |m| node_titled(m, "Watcher").is_some()).await;
+    let oid = node_titled(&t, "Watcher").unwrap()["id"].as_str().unwrap().to_string();
+
+    // the "source": a file of JSON lines the poll command prints
+    let feed = dir.path().join("feed.jsonl");
+    std::fs::write(&feed, "{\"id\": \"pr-1\", \"title\": \"old one\"}\n").unwrap();
+    let command = if cfg!(windows) { format!("type \"{}\"", feed.display()) } else { format!("cat '{}'", feed.display()) };
+
+    // agents cannot set up a command trigger over MCP
+    let err = call(&srv, Some(&oid), "routine_create", json!({"prompt": "x", "poll": {"command": command, "every_seconds": 1}})).await.unwrap_err();
+    assert!(err.contains("only the user"), "{err}");
+
+    ui.send(json!({"op": "routine_save", "request_id": "p", "routine": {"owner": oid, "name": "Merged PRs", "prompt": "fast echo review this pull request", "poll": {"command": command, "every_seconds": 1}}})).await;
+    let rid = ui.wait("created", |m| m["type"] == "created" && m["request_id"] == "p").await["id"].as_str().unwrap().to_string();
+    // the first poll notes pr-1 without a run
+    let first = ui.wait("first poll", |m| routine(m, &rid).is_some_and(|r| r["poll"]["polled"] == true)).await;
+    let r = routine(&first, &rid).unwrap();
+    assert_eq!((r["poll"]["seen"].as_u64(), r["runs"].as_array().unwrap().len()), (Some(1), 0), "{r}");
+    assert!(r["when"].as_str().unwrap().starts_with("on each new event, checked every 1 seconds"), "{r}");
+
+    // two new events: two runs, one after the other, each with its event
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().append(true).open(&feed).unwrap();
+    writeln!(f, "{{\"id\": \"pr-2\", \"title\": \"Fix the rename bug\"}}\n{{\"id\": \"pr-3\", \"title\": \"Add dark mode\"}}").unwrap();
+    drop(f);
+    let a = ui.wait("report 1", |m| report_for(m, &oid, &rid)).await;
+    let b = ui.wait("report 2", |m| report_for(m, &oid, &rid)).await;
+    let (ta, tb) = (a["event"]["text"].as_str().unwrap(), b["event"]["text"].as_str().unwrap());
+    assert!(ta.contains("New event:") && ta.contains("Fix the rename bug") && !ta.contains("Add dark mode"), "{ta}");
+    assert!(tb.contains("Add dark mode") && !tb.contains("old one"), "{tb}");
+    assert_eq!(a["event"]["how"], "event");
+    // nothing new: no more runs
+    ui.drain_for(std::time::Duration::from_secs(3)).await;
+    assert_eq!(ui.seen(|m| report_for(m, &oid, &rid)).len(), 2);
+
+    // a failing command shows its error on the routine
+    std::fs::remove_file(&feed).unwrap();
+    let e = ui.wait("poll error", |m| routine(m, &rid).is_some_and(|r| r["poll"]["error"].is_string())).await;
+    assert!(routine(&e, &rid).unwrap()["poll"]["error"].as_str().unwrap().contains("the poll command failed"));
+    post_status(&srv.base, "/admin/shutdown", &[("x-console-admin", "1"), ("x-console-scope", "all")], "").await;
+}

@@ -47,6 +47,7 @@ export const HOW_LABEL: Record<string, string> = {
   schedule: "scheduled",
   once: "one-off",
   webhook: "webhook",
+  event: "new event",
   manual: "run now",
   "catch-up": "catch-up",
 };
@@ -79,6 +80,11 @@ export function until(ms: number, now = Date.now()): string {
 export function nextLine(r: Routine, now = Date.now()): string {
   if (!r.enabled) return "Paused";
   if (r.trigger.kind === "webhook") return "Runs on each webhook POST";
+  if (r.trigger.kind === "poll") {
+    const p = r.poll;
+    const waiting = p?.queued ? ` · ${p.queued} event${p.queued === 1 ? "" : "s"} waiting` : "";
+    return p?.last_poll ? `Last checked ${ago(p.last_poll, now)}${waiting}` : "Checks for events soon";
+  }
   if (r.next_run) return `Next ${r.next_text ?? new Date(r.next_run).toLocaleString()} · ${until(r.next_run, now)}`;
   return "No upcoming run";
 }

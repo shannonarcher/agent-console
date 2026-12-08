@@ -144,6 +144,10 @@ pub struct Manager {
     /// Finished summary calls (compact.rs), and a counter that tells them apart.
     compact_tx: mpsc::UnboundedSender<compact::CompactDone>,
     compact_rx: mpsc::UnboundedReceiver<compact::CompactDone>,
+    /// Finished poll commands of poll routines (runs.rs), and the routines polling now.
+    poll_tx: mpsc::UnboundedSender<runs::PollDone>,
+    poll_rx: mpsc::UnboundedReceiver<runs::PollDone>,
+    polling: std::collections::HashSet<String>,
     compact_token: u64,
 }
 
@@ -154,6 +158,7 @@ impl Manager {
         let (engine_tx, engine_rx) = mpsc::unbounded_channel();
         let (spawn_tx, spawn_rx) = mpsc::unbounded_channel();
         let (compact_tx, compact_rx) = mpsc::unbounded_channel();
+        let (poll_tx, poll_rx) = mpsc::unbounded_channel();
         agent_count.store(store.tree.nodes.len(), Ordering::Relaxed);
         Manager {
             store,
@@ -201,6 +206,9 @@ impl Manager {
             compact_timeout_secs: cfg.compact_timeout_secs,
             compact_tx,
             compact_rx,
+            poll_tx,
+            poll_rx,
+            polling: Default::default(),
             compact_token: 0,
         }
     }
@@ -222,6 +230,7 @@ impl Manager {
                 }
                 Some(done) = self.spawn_rx.recv() => self.finish_spawn(done),
                 Some(done) = self.compact_rx.recv() => self.finish_compact(done),
+                Some(done) = self.poll_rx.recv() => self.finish_poll(done),
                 msg = rx.recv() => match msg {
                     Some(ManagerMsg::Connect { tx, reply }) => { let _ = reply.send(self.bus.connect(tx)); }
                     Some(ManagerMsg::Disconnect(id)) => self.bus.disconnect(id),

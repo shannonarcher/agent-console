@@ -7,8 +7,10 @@
 //!
 //! Triggers: a cron schedule in a timezone (default America/Chicago) with an optional
 //! "flexible" window (a random delay of up to that many minutes, which is also how late a
-//! missed fire may still be caught up after the console was down), a one-off time, or a
-//! webhook (`POST /hooks/{id}`, signed with HMAC-SHA256 or carrying the secret).
+//! missed fire may still be caught up after the console was down), a one-off time, a
+//! webhook (`POST /hooks/{id}`, signed with HMAC-SHA256 or carrying the secret), or a
+//! poll: a command run every so often that prints events with ids; each new id is one run
+//! (no inbound network needed, e.g. pull requests merged, messages in a channel).
 //!
 //! The pre-routine schedules and webhooks (`automation.json`) are migrated on first start:
 //! they become routines that run directly in their agent's conversation, as before.
@@ -22,6 +24,13 @@ use crate::automation::{describe_cron, now_ms, random_hex, same_secret, verify, 
 const HISTORY: usize = 30;
 /// A one-off that was missed while the console was down still runs within this many minutes.
 const ONCE_GRACE_MIN: u64 = 60;
+/// Event ids remembered per poll routine (oldest dropped first), and events waiting to run.
+const POLL_SEEN: usize = 5000;
+const POLL_QUEUE: usize = 200;
+
+fn default_every() -> u64 {
+    300
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -40,6 +49,75 @@ pub enum Trigger {
         tz: String,
     },
     Webhook {},
+    /// Runs `command` every `every` seconds; each event it prints with an id not seen
+    /// before becomes one run, with the event as its input. The first poll only notes the
+    /// events already there, unless `backfill`.
+    Poll {
+        command: String,
+        #[serde(default = "default_every")]
+        every: u64,
+        #[serde(default)]
+        backfill: bool,
+    },
+}
+
+/// A poll routine's state: ids already seen, events waiting for a run, the last error.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct PollState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seen: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queue: Vec<serde_json::Value>,
+    /// The first poll happened (its events were noted, or queued with backfill).
+    #[serde(default)]
+    pub polled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_poll: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl PollState {
+    fn is_empty(&self) -> bool {
+        *self == PollState::default()
+    }
+}
+
+/// Events from a poll command's output: a JSON array, or one event per line. A JSON object
+/// needs an `id` (string or number); any other line is an event whose id is the line itself.
+pub fn parse_events(out: &str) -> Result<Vec<(String, serde_json::Value)>, String> {
+    use serde_json::Value;
+    let out = out.trim();
+    if out.is_empty() {
+        return Ok(vec![]);
+    }
+    let items: Vec<Value> = if out.starts_with('[') {
+        serde_json::from_str::<Vec<Value>>(out).map_err(|e| format!("the output looks like a JSON array but does not parse: {e}"))?
+    } else {
+        out.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| serde_json::from_str::<Value>(l).ok().filter(Value::is_object).unwrap_or_else(|| Value::String(l.to_string()))).collect()
+    };
+    let mut events = vec![];
+    for v in items {
+        let id = match &v {
+            Value::Object(o) => match o.get("id") {
+                Some(Value::String(s)) if !s.is_empty() => s.clone(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => return Err(format!("an event has no \"id\": {}", one_line_json(&v))),
+            },
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            other => return Err(format!("an event is neither an object with an id nor a line of text: {}", one_line_json(other))),
+        };
+        if !events.iter().any(|(e, _): &(String, Value)| *e == id) {
+            events.push((id, v));
+        }
+    }
+    Ok(events)
+}
+
+fn one_line_json(v: &serde_json::Value) -> String {
+    let s = v.to_string();
+    if s.chars().count() > 120 { format!("{}...", s.chars().take(117).collect::<String>()) } else { s }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -97,13 +175,15 @@ pub struct Routine {
     pub creator: Option<String>,
     #[serde(default)]
     pub run_count: u64,
+    #[serde(default, skip_serializing_if = "PollState::is_empty")]
+    pub poll: PollState,
 }
 
 impl Routine {
     pub fn zone(&self) -> Zone {
         let tz = match &self.trigger {
             Trigger::Cron { tz, .. } | Trigger::Once { tz, .. } => tz.as_str(),
-            Trigger::Webhook {} => "",
+            Trigger::Webhook {} | Trigger::Poll { .. } => "",
         };
         Zone::parse(tz).unwrap_or(Zone::Tz(chrono_tz::America::Chicago))
     }
@@ -118,6 +198,7 @@ impl Routine {
             }
             Trigger::Once { at, .. } => format!("once, {}", self.zone().show(*at)),
             Trigger::Webhook {} => "on a webhook POST".into(),
+            Trigger::Poll { every, .. } => format!("on each new event, checked every {}", every_words(*every)),
         }
     }
 
@@ -130,8 +211,16 @@ impl Routine {
         match &self.trigger {
             Trigger::Cron { flexible, .. } => *flexible as u64 * 60_000,
             Trigger::Once { .. } => ONCE_GRACE_MIN * 60_000,
-            Trigger::Webhook {} => 0,
+            Trigger::Webhook {} | Trigger::Poll { .. } => 0,
         }
+    }
+}
+
+fn every_words(secs: u64) -> String {
+    match secs {
+        s if s % 3600 == 0 => format!("{} hour{}", s / 3600, if s == 3600 { "" } else { "s" }),
+        s if s % 60 == 0 => format!("{} minute{}", s / 60, if s == 60 { "" } else { "s" }),
+        s => format!("{s} seconds"),
     }
 }
 
@@ -188,6 +277,7 @@ pub fn next_fire(t: &Trigger, after: u64) -> Option<u64> {
         }
         Trigger::Once { at, .. } => (*at > after).then_some(*at),
         Trigger::Webhook {} => None,
+        Trigger::Poll { every, .. } => Some(after + every * 1000),
     }
 }
 
@@ -204,6 +294,14 @@ pub fn validate(t: &Trigger) -> Result<(), String> {
             Zone::parse(tz)?;
         }
         Trigger::Webhook {} => {}
+        Trigger::Poll { command, every, .. } => {
+            if command.trim().is_empty() {
+                return Err("a poll trigger needs a command that prints events".into());
+            }
+            if !(1..=86_400).contains(every) {
+                return Err("poll every is in seconds, from 1 to 86400 (a day)".into());
+            }
+        }
     }
     Ok(())
 }
@@ -243,6 +341,7 @@ impl Routines {
                     created: s.created,
                     creator: None,
                     run_count: 0,
+                    poll: PollState::default(),
                 });
             }
             for h in old.hooks {
@@ -267,6 +366,7 @@ impl Routines {
                     created: h.created,
                     creator: None,
                     run_count: 0,
+                    poll: PollState::default(),
                 });
             }
             let _ = std::fs::rename(state_dir.join("automation.json"), state_dir.join("automation.json.migrated"));
@@ -339,6 +439,7 @@ impl Routines {
             created: now,
             creator: creator.map(String::from),
             run_count: 0,
+            poll: PollState::default(),
         };
         let secret = if matches!(r.trigger, Trigger::Webhook {}) { Some(self.new_secret(&r.id)?) } else { None };
         self.list.push(r.clone());
@@ -373,6 +474,10 @@ impl Routines {
             r.prompt = p;
         }
         if let Some(t) = spec.trigger {
+            // a different poll command or kind: start over with a fresh first poll
+            if t != r.trigger {
+                r.poll = PollState::default();
+            }
             r.trigger = t;
         }
         if let Some(e) = spec.enabled {
@@ -436,6 +541,11 @@ impl Routines {
     pub fn missed(&mut self, now: u64) -> Vec<(String, Missed)> {
         let mut out = vec![];
         for r in self.list.iter_mut().filter(|r| r.enabled) {
+            if matches!(r.trigger, Trigger::Poll { .. }) {
+                // polls just poll again now; the events since are still there to find
+                r.next_run = Some(now);
+                continue;
+            }
             let Some(next) = r.next_run.filter(|n| *n <= now) else { continue };
             let late = now - next;
             out.push((r.id.clone(), if late <= r.catch_up_window_ms() { Missed::Run } else { Missed::Skip(next) }));
@@ -465,7 +575,7 @@ impl Routines {
             let cut = r.runs.len() - HISTORY;
             r.runs.drain(..cut);
         }
-        if how != "manual" && how != "webhook" {
+        if how != "manual" && how != "webhook" && how != "event" {
             match r.trigger {
                 Trigger::Once { .. } => {
                     r.enabled = false;
@@ -476,6 +586,70 @@ impl Routines {
         }
         self.save();
         Some(run)
+    }
+
+    /// A poll is starting: the routine's next poll is scheduled, and its command returned.
+    pub fn start_poll(&mut self, id: &str) -> Option<String> {
+        let now = now_ms();
+        let r = self.get_mut(id)?;
+        let Trigger::Poll { command, every, .. } = &r.trigger else { return None };
+        let command = command.clone();
+        r.next_run = Some(now + every * 1000);
+        Some(command)
+    }
+
+    /// A poll's events: new ids are remembered and queued (the first poll only remembers
+    /// them, unless backfill). Returns how many were queued.
+    pub fn poll_result(&mut self, id: &str, result: Result<Vec<(String, serde_json::Value)>, String>) -> usize {
+        let Some(r) = self.get_mut(id) else { return 0 };
+        let Trigger::Poll { backfill, .. } = r.trigger else { return 0 };
+        let p = &mut r.poll;
+        p.last_poll = Some(now_ms());
+        let events = match result {
+            Ok(e) => e,
+            Err(e) => {
+                p.error = Some(e);
+                self.save();
+                return 0;
+            }
+        };
+        p.error = None;
+        let queue = p.polled || backfill;
+        let mut queued = 0;
+        for (eid, ev) in events {
+            if p.seen.contains(&eid) {
+                continue;
+            }
+            p.seen.push(eid.clone());
+            if queue && p.queue.len() < POLL_QUEUE {
+                let ev = match ev {
+                    serde_json::Value::Object(o) => serde_json::Value::Object(o),
+                    other => serde_json::json!({"id": eid, "text": other}),
+                };
+                p.queue.push(ev);
+                queued += 1;
+            }
+        }
+        p.polled = true;
+        if p.seen.len() > POLL_SEEN {
+            let cut = p.seen.len() - POLL_SEEN;
+            p.seen.drain(..cut);
+        }
+        self.save();
+        queued
+    }
+
+    /// The next waiting event of an enabled poll routine that is not running.
+    pub fn next_event(&mut self, id: &str) -> Option<serde_json::Value> {
+        let r = self.get_mut(id).filter(|r| r.enabled && r.running().is_none() && !r.poll.queue.is_empty())?;
+        let ev = r.poll.queue.remove(0);
+        self.save();
+        Some(ev)
+    }
+
+    /// Poll routines with events waiting.
+    pub fn with_events(&self) -> Vec<String> {
+        self.list.iter().filter(|r| r.enabled && !r.poll.queue.is_empty() && r.running().is_none()).map(|r| r.id.clone()).collect()
     }
 
     /// Fills in a run (its child, task, outcome and summary).
@@ -524,6 +698,49 @@ impl Routines {
 mod tests {
     use super::*;
     use crate::automation::sign;
+
+    #[test]
+    fn poll_events() {
+        use serde_json::json;
+        assert_eq!(parse_events("").unwrap(), vec![]);
+        let e = parse_events("pr-1\n\n pr-2 \npr-1\n").unwrap();
+        assert_eq!(e.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["pr-1", "pr-2"], "lines, trimmed, deduped");
+        let e = parse_events("{\"id\": 7, \"title\": \"x\"}\n{\"id\": \"a@1\"}").unwrap();
+        assert_eq!((e[0].0.as_str(), e[0].1["title"].as_str()), ("7", Some("x")));
+        assert_eq!(e[1].0, "a@1");
+        let e = parse_events(r#"[{"id": "m1", "text": "hi"}, {"id": 2}]"#).unwrap();
+        assert_eq!(e.len(), 2);
+        assert!(parse_events(r#"{"title": "no id"}"#).unwrap_err().contains("no \"id\""));
+        assert!(parse_events("[1, 2").is_err());
+
+        let t = tempfile::tempdir().unwrap();
+        let mut rs = Routines::open(t.path());
+        let spec = |backfill| Spec { prompt: Some("p".into()), trigger: Some(Trigger::Poll { command: "x".into(), every: 60, backfill }), ..Spec::default() };
+        let (r, _) = rs.create("a1", None, spec(false)).unwrap();
+        assert!(r.next_run.is_some());
+        let evs = |ids: &[&str]| Ok(ids.iter().map(|i| (i.to_string(), json!({"id": i}))).collect());
+        // first poll: what is there already is noted, not run
+        assert_eq!(rs.poll_result(&r.id, evs(&["1", "2"])), 0);
+        assert_eq!(rs.poll_result(&r.id, evs(&["1", "2", "3"])), 1);
+        assert_eq!(rs.poll_result(&r.id, evs(&["2", "3", "4", "5"])), 2);
+        assert_eq!(rs.with_events(), vec![r.id.clone()]);
+        assert_eq!(rs.next_event(&r.id).unwrap()["id"], "3");
+        // an error is kept for the UI and clears on the next good poll
+        assert_eq!(rs.poll_result(&r.id, Err("boom".into())), 0);
+        assert_eq!(rs.get(&r.id).unwrap().poll.error.as_deref(), Some("boom"));
+        rs.poll_result(&r.id, evs(&[]));
+        assert_eq!(rs.get(&r.id).unwrap().poll.error, None);
+        // saved: the state survives a restart
+        let rs2 = Routines::open(t.path());
+        assert_eq!(rs2.get(&r.id).unwrap().poll.queue.len(), 2);
+        // backfill runs the first poll's events too; a new command starts over
+        let (b, _) = rs.create("a1", None, spec(true)).unwrap();
+        assert_eq!(rs.poll_result(&b.id, evs(&["1", "2"])), 2);
+        rs.update(&b.id, Spec { trigger: Some(Trigger::Poll { command: "y".into(), every: 60, backfill: false }), ..Spec::default() }).unwrap();
+        assert!(rs.get(&b.id).unwrap().poll.seen.is_empty());
+        assert!(validate(&Trigger::Poll { command: " ".into(), every: 60, backfill: false }).is_err());
+        assert!(validate(&Trigger::Poll { command: "x".into(), every: 0, backfill: false }).is_err());
+    }
 
     fn cron(c: &str) -> Trigger {
         Trigger::Cron { cron: c.into(), tz: String::new(), flexible: 0 }

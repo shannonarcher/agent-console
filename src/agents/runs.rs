@@ -70,6 +70,15 @@ fn spec_from(args: &Value) -> Result<Spec, String> {
         Some(Trigger::Once { at: now_ms() + (m.max(0.0) * 60_000.0) as u64, tz })
     } else if b("webhook") == Some(true) {
         Some(Trigger::Webhook {})
+    } else if let Some(p) = args.get("poll").filter(|p| p.is_object()) {
+        let every = p.get("every_seconds").or_else(|| p.get("every")).and_then(|v| v.as_u64())
+            .or_else(|| p.get("every_minutes").and_then(|v| v.as_f64()).map(|m| (m * 60.0).round() as u64))
+            .unwrap_or(300);
+        Some(Trigger::Poll {
+            command: p.get("command").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+            every,
+            backfill: p.get("backfill").and_then(|v| v.as_bool()).unwrap_or(false),
+        })
     } else {
         None
     };
@@ -94,9 +103,124 @@ fn spec_from(args: &Value) -> Result<Spec, String> {
     })
 }
 
+/// A poll trigger runs a command on this machine with no approval card, so only the user
+/// sets one up (Routines tab or websocket), never an agent through MCP.
+fn no_poll_from_agents(spec: &Spec) -> Result<(), String> {
+    if matches!(spec.trigger, Some(Trigger::Poll { .. })) {
+        return Err("a poll trigger runs a command on this machine, so only the user can set one up (in the console's Routines tab)".into());
+    }
+    Ok(())
+}
+
+/// A finished poll command: its output, or why it failed.
+pub(crate) struct PollDone {
+    pub id: String,
+    pub result: Result<String, String>,
+}
+
+/// How long a poll command may run.
+const POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Runs a poll routine's command in its scratch folder, with `shell` (POLL_SHELL): `sh -c`
+/// by default, `cmd /C` on Windows; `powershell`/`pwsh` get `-NoProfile -Command`, any other
+/// shell `-c` (e.g. `bash` from Git for Windows, for the same commands as macOS and Linux).
+async fn run_poll(command: String, cwd: std::path::PathBuf, shell: Option<String>) -> Result<String, String> {
+    use tokio::process::Command;
+    let _ = std::fs::create_dir_all(&cwd);
+    let shell = shell.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| if cfg!(windows) { "cmd".into() } else { "sh".into() });
+    let base = std::path::Path::new(&shell).file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let mut cmd = Command::new(&shell);
+    match base.as_str() {
+        "cmd" => {
+            cmd.arg("/C");
+            // cmd.exe parses its own command line: hand it over exactly as written
+            #[cfg(windows)]
+            cmd.raw_arg(&command);
+            #[cfg(not(windows))]
+            cmd.arg(&command);
+        }
+        "powershell" | "pwsh" => {
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", &command]);
+        }
+        _ => {
+            cmd.args(["-c", &command]);
+        }
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd.current_dir(&cwd).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let out = match tokio::time::timeout(POLL_TIMEOUT, cmd.output()).await {
+        Err(_) => return Err(format!("the poll command took longer than {}s", POLL_TIMEOUT.as_secs())),
+        Ok(Err(e)) => return Err(format!("could not run the poll command: {e}")),
+        Ok(Ok(o)) => o,
+    };
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let why = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no error output");
+        return Err(format!("the poll command failed ({}): {}", out.status, one_line(why, 200)));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 impl Manager {
+    /// "Run now" on a poll routine checks for new events at once (a run needs an event).
+    fn poll_now(&mut self, rid: &str) -> bool {
+        if !matches!(self.routines.get(rid).map(|r| &r.trigger), Some(Trigger::Poll { .. })) {
+            return false;
+        }
+        self.start_polls(&[rid.to_string()]);
+        true
+    }
+
+    /// Poll routines that are due: their commands start off the actor.
+    fn start_polls(&mut self, due: &[String]) {
+        for rid in due {
+            if self.polling.contains(rid) {
+                continue;
+            }
+            let Some(command) = self.routines.start_poll(rid) else { continue };
+            self.polling.insert(rid.clone());
+            let cwd = std::path::PathBuf::from(self.routine_folder(rid));
+            let tx = self.poll_tx.clone();
+            let id = rid.clone();
+            let shell = std::env::var("POLL_SHELL").ok();
+            tokio::spawn(async move {
+                let result = run_poll(command, cwd, shell).await;
+                let _ = tx.send(PollDone { id, result });
+            });
+        }
+    }
+
+    /// A poll finished: new events wait for runs (one at a time, in order).
+    pub(super) fn finish_poll(&mut self, done: PollDone) {
+        self.polling.remove(&done.id);
+        let events = done.result.and_then(|out| crate::routines::parse_events(&out));
+        if let Err(e) = &events {
+            tracing::info!("routine {}: poll failed: {e}", done.id);
+        }
+        self.routines.poll_result(&done.id, events);
+        self.fire_events();
+        self.emit_routines();
+    }
+
+    /// Starts a run for the next waiting event of every poll routine that is free.
+    fn fire_events(&mut self) -> bool {
+        let mut fired = false;
+        for rid in self.routines.with_events() {
+            if let Some(ev) = self.routines.next_event(&rid) {
+                let _ = self.fire_routine(&rid, "event", Some(serde_json::to_string_pretty(&ev).unwrap_or_default()));
+                fired = true;
+            }
+        }
+        fired
+    }
+
     pub(super) fn routine_json(&self, r: &Routine) -> Value {
         let mut v = json!(r);
+        // the ids a poll has seen stay on the server; the UI gets counts
+        if let Some(p) = v.get_mut("poll") {
+            *p = json!({"seen": r.poll.seen.len(), "queued": r.poll.queue.len(), "polled": r.poll.polled, "last_poll": r.poll.last_poll, "error": r.poll.error});
+        }
         v["when"] = json!(r.when());
         if matches!(r.trigger, Trigger::Webhook {}) {
             v["url"] = json!(format!("{}/hooks/{}", self.hooks_base(), r.id));
@@ -136,7 +260,7 @@ impl Manager {
             return Ok(run);
         }
         let text = match &payload {
-            Some(p) => format!("{}\n\nWebhook delivery:\n```json\n{p}\n```", r.prompt),
+            Some(p) => format!("{}\n\n{}:\n```json\n{p}\n```", r.prompt, if how == "event" { "New event" } else { "Webhook delivery" }),
             None => r.prompt.clone(),
         };
         if r.mode == "direct" {
@@ -356,11 +480,15 @@ push, merge or change a project's main checkout unless the routine says to. The 
         }
         self.stop_stuck_runs();
         let mut changed = !self.routines.expire(now).is_empty();
-        for rid in self.routines.due(now) {
+        let (polls, due): (Vec<String>, Vec<String>) = self.routines.due(now).into_iter().partition(|rid| matches!(self.routines.get(rid).map(|r| &r.trigger), Some(Trigger::Poll { .. })));
+        self.start_polls(&polls);
+        for rid in due {
             let how = if matches!(self.routines.get(&rid).map(|r| &r.trigger), Some(Trigger::Once { .. })) { "once" } else { "schedule" };
             let _ = self.fire_routine(&rid, how, None);
             changed = true;
         }
+        // an event waiting while the previous run worked goes now
+        changed |= self.fire_events();
         if changed {
             self.emit_routines();
         }
@@ -465,6 +593,7 @@ push, merge or change a project's main checkout unless the routine says to. The 
                     }
                 }
                 let spec = self.resolve_spec(spec_from(args)?)?;
+                no_poll_from_agents(&spec)?;
                 let (r, secret) = self.routines.create(&owner, caller, spec)?;
                 self.emit_routines();
                 Ok(self.created_json(&r, secret))
@@ -473,6 +602,7 @@ push, merge or change a project's main checkout unless the routine says to. The 
                 let rid = id()?;
                 self.routine_in_scope(caller, &rid)?;
                 let spec = self.resolve_spec(spec_from(args)?)?;
+                no_poll_from_agents(&spec)?;
                 let (r, secret) = self.routines.update(&rid, spec)?;
                 self.emit_routines();
                 Ok(self.created_json(&r, secret))
@@ -509,6 +639,9 @@ push, merge or change a project's main checkout unless the routine says to. The 
             "routine_run" => {
                 let rid = id()?;
                 self.routine_in_scope(caller, &rid)?;
+                if self.poll_now(&rid) {
+                    return Ok(json!({"ok": true, "note": "Checking for new events now; each new one starts a run."}));
+                }
                 let run = self.fire_routine(&rid, "manual", None)?;
                 Ok(json!({"ok": true, "run": run, "note": "Started. Its report lands in the owner's chat when it is done."}))
             }
@@ -553,6 +686,10 @@ push, merge or change a project's main checkout unless the routine says to. The 
                 }
             }
             ClientOp::RoutineRun { id } => {
+                if self.poll_now(&id) {
+                    client.send(&json!({"type": "toast", "level": "info", "text": "checking for new events now"}));
+                    return Ok(());
+                }
                 let run = self.fire_routine(&id, "manual", None)?;
                 if run.outcome == "skipped" {
                     client.send(&json!({"type": "toast", "level": "info", "text": "the previous run is still working"}));
@@ -567,6 +704,22 @@ push, merge or change a project's main checkout unless the routine says to. The 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn poll_shells() {
+        let t = tempfile::tempdir().unwrap();
+        let out = run_poll("echo pr-1".into(), t.path().to_path_buf(), None).await.unwrap();
+        assert_eq!(out.trim(), "pr-1");
+        let err = run_poll("exit 3".into(), t.path().to_path_buf(), None).await.unwrap_err();
+        assert!(err.contains("the poll command failed"), "{err}");
+        // the same single-quoted command as on macOS and Linux, through a POSIX shell
+        let sh = if cfg!(windows) { "bash" } else { "sh" };
+        if std::process::Command::new(sh).arg("-c").arg("true").output().is_ok_and(|o| o.status.success()) {
+            let out = run_poll(r#"printf '%s
+' '{"id": "a|b"}' | cat"#.into(), t.path().to_path_buf(), Some(sh.into())).await.unwrap();
+            assert_eq!(out.trim(), r#"{"id": "a|b"}"#);
+        }
+    }
 
     #[test]
     fn quiet_and_times() {

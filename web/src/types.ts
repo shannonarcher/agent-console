@@ -74,7 +74,8 @@ export interface RoutineRun {
 export type RoutineTrigger =
   | { kind: "cron"; cron: string; tz: string; flexible: number }
   | { kind: "once"; at: number; tz: string }
-  | { kind: "webhook" };
+  | { kind: "webhook" }
+  | { kind: "poll"; command: string; every: number; backfill?: boolean };
 /** A saved prompt plus a trigger, owned by an agent; runs report into its chat. */
 export interface Routine {
   id: string;
@@ -98,6 +99,8 @@ export interface Routine {
   next_text?: string;
   /** Webhook routines: where to POST. */
   url?: string;
+  /** Poll routines: event ids seen, events waiting for a run, the last poll and its error. */
+  poll?: { seen: number; queued: number; polled: boolean; last_poll?: number | null; error?: string | null };
 }
 
 /** A unit of work: every delegation is one (its status follows the child), and agents can

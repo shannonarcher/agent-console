@@ -3,6 +3,19 @@
 All notable changes to Agent Console. Nightly builds are tagged `nightly-v<version>`
 on the `nightly` branch.
 
+## [0.1.10] - 2026-12-07 (nightly)
+
+### Added
+- New-event routine trigger (`poll`): a local command run on an interval that prints events
+  with ids (JSON lines, a JSON array, or one id per line). Each new id is one run with the
+  event as its input, delivered once and in order, with no inbound webhook needed. The first
+  poll notes existing events unless `backfill`. The UI has a "New events" trigger with a
+  `gh` example (merged pull requests, pushes by an author), and errors show on the routine.
+  Agents cannot create poll triggers over MCP. `POLL_SHELL` picks the shell (#2).
+
+### Fixed
+- A regex example in PROGRESS.md (0.1.9) had a stray control character.
+
 ## [0.1.9] - 2026-12-07 (nightly)
 
 ### Added

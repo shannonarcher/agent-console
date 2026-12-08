@@ -17,7 +17,7 @@ function useClock() {
   if (!clockTimer) clockTimer = window.setInterval(() => setNow(Date.now()), 15_000);
 }
 
-const TRIGGER_ICON: Record<string, IconName> = { cron: "repeat", once: "clock", webhook: "webhook" };
+const TRIGGER_ICON: Record<string, IconName> = { cron: "repeat", once: "clock", webhook: "webhook", poll: "search" };
 
 function RunLine(p: { run: RoutineRun }) {
   const child = () => (p.run.child ? tree.nodes[p.run.child] : undefined);
@@ -75,6 +75,12 @@ function RoutineItem(p: { r: Routine; self: string }) {
       <Show when={p.r.url}>
         <code class="url">{p.r.url}</code>
       </Show>
+      <Show when={p.r.trigger.kind === "poll" && p.r.trigger}>
+        {(t) => <code class="url" title="Poll command">{(t() as { command: string }).command}</code>}
+      </Show>
+      <Show when={p.r.poll?.error}>
+        <div class="hint warn rt-error">{p.r.poll!.error}</div>
+      </Show>
       <div class={"rt-prompt" + (full() ? " open" : "")} onClick={() => setFull(!full())} title={full() ? "Show less" : "Show the whole prompt"}>
         {p.r.prompt}
       </div>
@@ -124,7 +130,9 @@ function RoutineItem(p: { r: Routine; self: string }) {
   );
 }
 
-type Kind = "cron" | "once" | "webhook";
+type Kind = "cron" | "once" | "webhook" | "poll";
+
+const POLL_EXAMPLE = `gh pr list -R owner/repo --state merged --base main --json number,title,url,author --jq '.[] | {id: "pr-\\(.number)", number, title, url, author: .author.login}'`;
 
 function NewRoutine(p: { owner: string; done: () => void }) {
   const [kind, setKind] = createSignal<Kind>("cron");
@@ -136,6 +144,9 @@ function NewRoutine(p: { owner: string; done: () => void }) {
   let flex!: HTMLInputElement;
   let quiet!: HTMLInputElement;
   let direct!: HTMLInputElement;
+  let command!: HTMLTextAreaElement;
+  let every!: HTMLInputElement;
+  let backfill!: HTMLInputElement;
   return (
     <form
       class="add"
@@ -145,6 +156,7 @@ function NewRoutine(p: { owner: string; done: () => void }) {
         const r: Record<string, unknown> = { owner: p.owner, name: name.value, prompt: prompt.value, quiet: quiet.checked, mode: direct.checked ? "direct" : "child" };
         if (kind() === "cron") Object.assign(r, { schedule: cron.value, timezone: tz.value, flexible_minutes: Number(flex.value) || 0 });
         else if (kind() === "once") Object.assign(r, { at: atFromInput(at.value), timezone: tz.value });
+        else if (kind() === "poll") r.poll = { command: command.value.trim(), every_minutes: Number(every.value) || 5, backfill: backfill.checked };
         else r.webhook = true;
         send({ op: "routine_save", routine: r });
         p.done();
@@ -157,7 +169,7 @@ function NewRoutine(p: { owner: string; done: () => void }) {
         What each run should do <textarea name="prompt" ref={prompt} rows={3} required placeholder="Check pin-drop's CI and tell me if anything is red." />
       </label>
       <div class="seg-group" role="radiogroup" aria-label="Trigger">
-        <For each={[["cron", "Schedule"], ["once", "Once"], ["webhook", "Webhook"]] as [Kind, string][]}>
+        <For each={[["cron", "Schedule"], ["once", "Once"], ["webhook", "Webhook"], ["poll", "New events"]] as [Kind, string][]}>
           {([k, label]) => (
             <button type="button" role="radio" aria-checked={kind() === k} class={"seg-opt" + (kind() === k ? " sel" : "")} onClick={() => setKind(k)}>
               {label}
@@ -183,7 +195,23 @@ function NewRoutine(p: { owner: string; done: () => void }) {
           At <input name="at" ref={at} type="datetime-local" required />
         </label>
       </Show>
-      <Show when={kind() !== "webhook"}>
+      <Show when={kind() === "poll"}>
+        <label>
+          Command that prints events <textarea name="command" ref={command} rows={3} required spellcheck={false} placeholder={POLL_EXAMPLE} />
+        </label>
+        <div class="row2">
+          <label class="narrow">
+            Check every (min) <input name="every" ref={every} type="number" min="0.5" step="0.5" value="5" />
+          </label>
+          <label class="check">
+            <input type="checkbox" name="backfill" ref={backfill} /> Also run for events there now
+          </label>
+        </div>
+        <p class="hint">
+          The command runs in this routine's folder and prints JSON lines (or a JSON array) of events with an <code>id</code>, or one id per line. Each id not seen before starts one run, with the event as its input. Runs on this machine; no webhook or open port needed.
+        </p>
+      </Show>
+      <Show when={kind() === "cron" || kind() === "once"}>
         <label>
           Timezone <input name="tz" ref={tz} value="America/Chicago" spellcheck={false} autocomplete="off" />
         </label>
@@ -220,7 +248,7 @@ export function RoutinesTab(p: { n: TreeNode }) {
   return (
     <div class="rail-form routines" id="routines-view">
       <div class="rt-top">
-        <span class="hint">{mine().length ? `${mine().length} routine${mine().length === 1 ? "" : "s"}` : "Routines run a saved prompt on a schedule, once, or on a webhook, and report here."}</span>
+        <span class="hint">{mine().length ? `${mine().length} routine${mine().length === 1 ? "" : "s"}` : "Routines run a saved prompt on a schedule, once, on a webhook, or for each new event, and report here."}</span>
         <span class="grow" />
         <Show when={!adding()}>
           <button type="button" class="btn small" id="btn-new-routine" onClick={() => setAdding(true)}>

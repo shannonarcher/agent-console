@@ -278,7 +278,7 @@ delay per frame and 0.17 ms open → history with the same bench.
 - **Ask rules** ("Ask before" in the rail's Profile tab, `{op:"ask_rules",node,rules}`): per-agent
   rules for requests that always get a card, in auto mode too, so an agent can run unattended
   but ask before anything that leaves the machine as the user. A rule is a regular expression
-  searched in a shell command (`ghs+prs+(create|merge|comment|review)`), or a glob on a
+  searched in a shell command (`\bgh\s+pr\s+(create|merge|comment|review)`), or a glob on a
   tool name: `mcp__*__create_*`, or `tool:<glob>` for any tool (`tool:WebFetch`). They are
   checked right after the hard-deny list, before "don't ask again", the allow list and the
   mode. Children and routine runs follow their ancestors' rules; the card names the rule;
@@ -495,6 +495,25 @@ record is in `src/routines.rs`, saved in `state/routines.json`; the manager side
   - `webhook`: `POST /hooks/{id}`, authenticated by `X-Routine-Secret`,
     `Authorization: Bearer <secret>`, or an HMAC-SHA256 `X-Hub-Signature-256`. The body is
     passed into the run. The secret lives in `state/webhook-secrets/<id>` and is shown once.
+  - `poll` ("New events" in the UI): a command run every `every` seconds (UI: minutes) in
+    the routine's folder that prints events: JSON lines or a JSON array of objects with an
+    `id` (string or number), or one id per line. Each id not seen before is one run, with
+    the event as its input ("New event: ..."); runs go one at a time, in order. The first
+    poll only notes what is already there, unless `backfill`. Ids seen (the last 5000) and
+    waiting events are kept in `routines.json`, so a restart neither repeats nor loses one.
+    Works locally with no inbound network. Run now checks at once. Errors show on the
+    routine. Because it runs a command without an approval card, only the user sets one up
+    (Routines tab or websocket); MCP `routine_create`/`routine_update` refuse it. The
+    command runs with `sh -c` (Windows: `cmd /C`); `POLL_SHELL` picks another shell:
+    `pwsh`/`powershell`, or a POSIX shell such as Git Bash
+    (`POLL_SHELL=C:\Program Files\Git\bin\bash.exe`) to use the same commands everywhere.
+    Examples (GitHub CLI):
+    - pull requests merged into main:
+      `gh pr list -R owner/repo --state merged --base main --json number,title,url,author --jq '.[] | {id: "pr-\(.number)", number, title, url, author: .author.login}'`
+    - every push to open pull requests by one author (the head commit is part of the id):
+      `gh pr list -R owner/repo --author someone --json number,title,headRefOid,url --jq '.[] | {id: "\(.number)@\(.headRefOid)", number, title, url}'`
+    - new commits on the default branch:
+      `gh api repos/owner/repo/commits --jq '.[] | {id: .sha, message: .commit.message, author: .commit.author.name}'`
 - **Plain words:** `describe_cron` writes "every weekday at 8:00 AM" for the UI and the tools.
 - **A run** (`mode: child`, the default) is a fresh child of the owner:
   - Model: Sonnet for Claude unless the routine names one.
