@@ -1,7 +1,7 @@
 // Native <dialog> elements, as in the vanilla app (showModal gives focus trapping,
 // Escape to close and inert background for free).
 import { createSignal, For, Show } from "solid-js";
-import { accentWarn, engines, expectNewAgent, send, setTheme, theme, tree } from "../store";
+import { accentWarn, engines, expectNewAgent, notifySettings, send, setTheme, theme, tree } from "../store";
 import { swatchColor, themeId, THEMES } from "../themes";
 import type { Avatar } from "../types";
 import { AvatarPicker, rulesOf } from "./Profile";
@@ -123,6 +123,67 @@ function computeSwatches() {
   const out: Record<string, string> = {};
   for (const g of THEMES) for (const [id] of g.items) out[id] = swatchColor(id);
   return out;
+}
+
+/** Settings > Notifications: a desktop notification and/or a webhook POST for routine reports
+ * and agents waiting on you. Off by default; the saved webhook URL is never shown again. */
+function Notifications() {
+  let url!: HTMLInputElement;
+  const n = notifySettings;
+  const save = (s: Record<string, unknown>) => send({ op: "notify_save", settings: s });
+  return (
+    <div id="notify-settings">
+      <div class="sec">Notifications</div>
+      <label class="check">
+        <input type="checkbox" id="notify-desktop" checked={n().desktop} onChange={(e) => save({ desktop: e.currentTarget.checked })} /> Desktop notification
+      </label>
+      <div class="row2">
+        <label>
+          Webhook URL{" "}
+          <input
+            ref={url}
+            id="notify-webhook"
+            type="text"
+            inputmode="url"
+            autocomplete="off"
+            spellcheck={false}
+            placeholder={n().webhook ? `saved: ${n().webhook}` : "https://hooks.slack.com/services/..."}
+          />
+        </label>
+      </div>
+      <div class="dlg-actions notify-acts">
+        <button
+          type="button"
+          class="btn small"
+          id="btn-notify-save"
+          onClick={() => {
+            if (url.value.trim()) save({ webhook: url.value.trim() });
+            url.value = "";
+          }}
+        >
+          Save URL
+        </button>
+        <Show when={n().webhook}>
+          <button type="button" class="btn small ghost" onClick={() => save({ webhook: "" })}>
+            Remove URL
+          </button>
+        </Show>
+        <span class="grow" />
+        <button type="button" class="btn small" id="btn-notify-test" disabled={!n().desktop && !n().webhook} onClick={() => send({ op: "notify_test" })}>
+          Send a test
+        </button>
+      </div>
+      <div class="row2">
+        <label class="check">
+          <input type="checkbox" checked={n().reports} onChange={(e) => save({ reports: e.currentTarget.checked })} /> Routine reports
+        </label>
+        <label class="check">
+          <input type="checkbox" checked={n().needs_you} onChange={(e) => save({ needs_you: e.currentTarget.checked })} /> An agent needs you
+        </label>
+      </div>
+      <p class="hint">Off unless one is on. The webhook gets a JSON POST with a one-line summary and a link to the chat (Slack and Discord read it as is). The URL is kept on this machine and not shown again.</p>
+    </div>
+  );
 }
 
 export function Dialogs() {
@@ -372,6 +433,7 @@ export function Dialogs() {
           <div id="accent-warn" class={"hint" + (accentWarn().warn ? " warn" : "")}>
             {accentWarn().text}
           </div>
+          <Notifications />
           <div class="dlg-actions">
             <button type="submit" class="btn primary">
               Done

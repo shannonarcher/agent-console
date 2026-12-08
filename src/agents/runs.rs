@@ -388,6 +388,10 @@ push, merge or change a project's main checkout unless the routine says to. The 
             x.summary = summary.clone();
             x.ended = Some(now);
         });
+        if outcome != "quiet" && self.notify.reports {
+            let title = if outcome == "failed" { format!("Routine \"{}\" failed", r.name) } else { format!("Routine \"{}\"", r.name) };
+            self.notify("routine_report", title, summary.clone(), Some(&r.owner));
+        }
         if outcome != "quiet" {
             let shown = if text.trim().is_empty() { summary.clone() } else { text.clone() };
             self.record(

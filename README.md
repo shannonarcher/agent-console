@@ -21,6 +21,8 @@ chat. Children report up the tree, you can step into any of them, and a **routin
   bearer secret) and new-event triggers (a local command polled for events such as merged
   pull requests, one run per new event), owned by an agent, whose reports land in that
   agent's chat.
+- Optional notifications (desktop and/or a webhook such as Slack) when a routine reports or
+  an agent needs you.
 - Durable history and compaction, so agents keep their context across long sessions.
 - Engines: Claude Code (default), Grok, and a mock engine for tests (no keys needed).
 - Backend in Rust (tokio + axum); UI in Solid + TypeScript.

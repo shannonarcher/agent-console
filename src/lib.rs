@@ -17,6 +17,7 @@ pub mod ipc;
 pub mod link;
 pub mod mcp;
 pub mod metrics;
+pub mod notify;
 pub mod protocol;
 pub mod routines;
 pub mod server;

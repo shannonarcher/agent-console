@@ -145,6 +145,9 @@ pub struct Manager {
     compact_tx: mpsc::UnboundedSender<compact::CompactDone>,
     compact_rx: mpsc::UnboundedReceiver<compact::CompactDone>,
     /// Finished poll commands of poll routines (runs.rs), and the routines polling now.
+    /// Outbound notifications (notify.rs), and when each agent last sent a "needs you" one.
+    notify: crate::notify::NotifySettings,
+    notified: HashMap<String, Instant>,
     poll_tx: mpsc::UnboundedSender<runs::PollDone>,
     poll_rx: mpsc::UnboundedReceiver<runs::PollDone>,
     polling: std::collections::HashSet<String>,
@@ -206,6 +209,8 @@ impl Manager {
             compact_timeout_secs: cfg.compact_timeout_secs,
             compact_tx,
             compact_rx,
+            notify: crate::notify::NotifySettings::load(&cfg.state_dir),
+            notified: HashMap::new(),
             poll_tx,
             poll_rx,
             polling: Default::default(),
@@ -308,7 +313,35 @@ impl Manager {
             "cwd": self.default_cwd,
             "routines": self.routines_json(),
             "tasks": self.tasks_json(),
+            "notify": self.notify.public_json(),
         })
+    }
+
+    /// Sends a notification about `agent` on the channels that are on (links open its chat).
+    pub(crate) fn notify(&self, kind: &'static str, title: String, text: String, agent: Option<&str>) {
+        if !self.notify.active() {
+            return;
+        }
+        let base = self.hooks_base();
+        let link = match agent {
+            Some(a) if !base.is_empty() => format!("{base}/?chat={a}"),
+            _ => base,
+        };
+        crate::notify::send(&self.notify, crate::notify::Note { kind, title, text, agent: agent.map(String::from), link });
+    }
+
+    /// An agent waits for the user (an approval or a question): at most one notification
+    /// per agent every few minutes.
+    fn notify_needs_you(&mut self, id: &str, what: &str) {
+        if !self.notify.active() || !self.notify.needs_you {
+            return;
+        }
+        if self.notified.get(id).is_some_and(|t| t.elapsed() < Duration::from_secs(180)) {
+            return;
+        }
+        self.notified.insert(id.to_string(), Instant::now());
+        let title = self.store.get(id).map(|n| n.title.clone()).unwrap_or_else(|| id.to_string());
+        self.notify("needs_you", format!("\"{title}\" needs you"), what.to_string(), Some(id));
     }
 
     fn emit_tree(&mut self) {
@@ -490,6 +523,19 @@ impl Manager {
                 self.store.save_theme(&self.theme);
                 let hello = self.hello();
                 self.emit(hello);
+            }
+            ClientOp::NotifySave { settings } => {
+                self.notify.apply(&settings)?;
+                self.notify.save(&self.state_dir);
+                let hello = self.hello();
+                self.emit(hello);
+            }
+            ClientOp::NotifyTest => {
+                if !self.notify.active() {
+                    return Err("turn on desktop notifications or set a webhook first".into());
+                }
+                self.notify("test", "Agent Console".into(), "Notifications are working.".into(), None);
+                client.send(&json!({"type": "toast", "level": "info", "text": "test notification sent"}));
             }
             ClientOp::EndIdle => {
                 let ids: Vec<String> = self
@@ -1199,6 +1245,7 @@ impl Manager {
                         self.rt.get_mut(&id).unwrap().approvals.insert(req_id, PendingApproval { seq, name: name.clone(), title: title.clone(), tool_kind: kind.into(), input, hard: reason.is_some(), question: false, since: Instant::now() });
                         self.set_status(&id, "waiting");
                         self.task_needs_you(&id, &format!("approval to run {name}: {title}"));
+                        self.notify_needs_you(&id, &format!("approval to run {name}: {title}"));
                     }
                 }
                 self.note_first_frame(&id);
@@ -1214,6 +1261,7 @@ impl Manager {
                 );
                 self.set_status(&id, "waiting");
                 self.task_needs_you(&id, &format!("an answer to its question: {title}"));
+                self.notify_needs_you(&id, &format!("an answer to its question: {title}"));
                 self.note_first_frame(&id);
             }
             EngineEvent::PermissionCancel { id: req_id } => {

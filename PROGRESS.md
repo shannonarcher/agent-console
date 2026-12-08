@@ -342,6 +342,24 @@ delay per frame and 0.17 ms open → history with the same bench.
 - **Security.** The websocket rejects browser origins other than the console's own, so
   another page open in the browser cannot drive agents.
 
+## Notifications
+
+Optional, off by default (Settings > Notifications, `{op:"notify_save",settings}`; saved in
+`state/notify.json`). When a routine reports (or fails) or an agent starts waiting on an
+approval or question card (at most once per agent every 3 minutes), the console can:
+
+- show an **OS desktop notification**: a Windows toast through PowerShell, `osascript` on
+  macOS, `notify-send` on Linux. It comes from the engine host, so it works with no browser open;
+- **POST JSON to a webhook**: `{"text", "content", "kind", "title", "message", "agent", "url", "ts"}`,
+  where `text`/`content` hold "title: summary" plus a link that opens the agent's chat, so a
+  Slack or Discord incoming webhook works as is. Sent with `curl`.
+
+The webhook URL is often a secret: it stays in `state/notify.json` and the browser only ever
+gets a masked form (`https://hooks.slack.com/•••`). "Send a test" (`{op:"notify_test"}`)
+checks both channels. Routine reports and needs-you can be switched off separately. The text
+reaches the notifiers as arguments or environment variables, never as part of a script.
+Tests: `src/notify.rs`, `tests/notify_flow.rs` (a local webhook listener).
+
 ## Try it (mock engine)
 
 Start an agent with engine **Mock** and send any of these words: `tools` (collapsed tool

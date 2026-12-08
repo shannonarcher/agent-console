@@ -860,3 +860,4 @@ dialog p { margin: 0; line-height: 1.6; }
 .node .routine-mark svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .rail-sec code.rule { margin-right: 4px; white-space: nowrap; }
 .rt-error { margin-top: 2px; }
+.notify-acts { margin-top: 6px; }

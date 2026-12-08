@@ -144,6 +144,14 @@ export interface EngineInfo {
   warning?: string;
 }
 
+/** Outbound notifications (off by default). `webhook` is masked: the server never sends the URL back. */
+export interface NotifySettings {
+  desktop: boolean;
+  webhook?: string | null;
+  reports: boolean;
+  needs_you: boolean;
+}
+
 export interface ThemeSettings {
   theme: string;
   accent: string | null;
@@ -176,7 +184,7 @@ export interface Ev {
 }
 
 export type ServerMsg = { s?: number } & (
-  | { type: "hello"; tree: TreeNode[]; engines: EngineInfo[]; cwd: string; theme: ThemeSettings; routines?: Routine[]; tasks?: Task[] }
+  | { type: "hello"; tree: TreeNode[]; engines: EngineInfo[]; cwd: string; theme: ThemeSettings; routines?: Routine[]; tasks?: Task[]; notify?: NotifySettings }
   | { type: "tasks"; tasks: Task[] }
   | { type: "routines"; routines: Routine[] }
   | { type: "memory"; node: string; text: string; path: string }

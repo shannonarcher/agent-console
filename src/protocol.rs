@@ -310,6 +310,10 @@ pub enum ClientOp {
     Model { node: String, model: Option<String>, effort: Option<String> },
     Cwd { node: String, cwd: String },
     Theme { settings: Value },
+    /// Outbound notifications (notify.rs): `settings` has desktop, webhook ("" removes it),
+    /// reports, needs_you. `NotifyTest` sends a test notification on every channel that is on.
+    NotifySave { settings: Value },
+    NotifyTest,
     /// Profiles and memory (agents/profile.rs). `bot_save` / `bot` are the old names.
     #[serde(alias = "bot_save")]
     ProfileSave { node: String, #[serde(alias = "bot")] profile: Option<Profile> },

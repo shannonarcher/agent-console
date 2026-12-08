@@ -3,6 +3,14 @@
 All notable changes to Agent Console. Nightly builds are tagged `nightly-v<version>`
 on the `nightly` branch.
 
+## [0.1.12] - 2026-12-07 (nightly)
+
+### Added
+- Optional outbound notifications (Settings > Notifications, off by default): an OS desktop
+  notification and/or a webhook POST (Slack and Discord compatible JSON with a link to the
+  chat) when a routine reports or fails, or an agent waits on an approval or question. The
+  webhook URL is stored in `state/notify.json` and only shown masked. Includes "Send a test" (#11).
+
 ## [0.1.11] - 2026-12-07 (nightly)
 
 ### Added
