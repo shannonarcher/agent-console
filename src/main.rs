@@ -7,8 +7,60 @@ use std::time::Instant;
 use agent_console::{config, link, mcp, server};
 use tokio::sync::broadcast;
 
+const USAGE: &str = "usage: agent-console [--stop [--web]] [--version] [--help]
+
+  (no flags)    start the web server (and the engine host if none is running)
+  --stop        stop the web server and the engine host (ends every agent process)
+  --stop --web  stop only the web server; agents keep running
+  --version     print the version
+
+Configuration comes from environment variables (PORT, HOST, STATE_DIR, ...); see README.md.";
+
 fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |f: &str| args.iter().any(|a| a == f);
+    if has("--help") || has("-h") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if has("--version") || has("-V") {
+        println!("agent-console {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if has("--stop") {
+        return stop(has("--web"));
+    }
+    if let Some(a) = args.first() {
+        anyhow::bail!("unknown argument {a:?}\n\n{USAGE}");
+    }
     agent_console::runtime()?.block_on(run())
+}
+
+/// `--stop`: the same request as `bun run stop`, so stopping needs neither Bun nor curl.
+fn stop(web_only: bool) -> anyhow::Result<()> {
+    use std::io::{Read, Write};
+    let cfg = config::Config::from_env();
+    let host = if cfg.host == "0.0.0.0" { "127.0.0.1" } else { cfg.host.as_str() };
+    let addr = format!("{host}:{}", cfg.port);
+    let mut conn = match std::net::TcpStream::connect(&addr) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("nothing listening on {addr} ({e})");
+            return Ok(());
+        }
+    };
+    conn.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+    let scope = if web_only { "" } else { "x-console-scope: all\r\n" };
+    write!(
+        conn,
+        "POST /admin/shutdown HTTP/1.1\r\nHost: {addr}\r\nx-console-admin: 1\r\n{scope}Content-Length: 0\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut reply = String::new();
+    let _ = conn.read_to_string(&mut reply);
+    let status = reply.lines().next().unwrap_or("no reply");
+    let body = reply.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+    println!("shutdown ({}): {status} {body}", if web_only { "web" } else { "all" });
+    Ok(())
 }
 
 async fn run() -> anyhow::Result<()> {

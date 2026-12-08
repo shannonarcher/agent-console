@@ -53,13 +53,13 @@ server starts one detached.
 
 ```
 cargo build --release
-./target/release/agent-console.exe      # or: bun start
+./target/release/agent-console      # Windows: agent-console.exe; or: bun start
 ```
 
 Open **http://127.0.0.1:4810**. The web server starts the engine host on first use
-(logs in `state/host.log`, address in `state/host.addr`). `bun run stop` ends the web
-server and the host (every agent process); `bun run stop --web` stops only the web
-server, agents keep running. Windows keeps a running executable locked, so to rebuild
+(logs in `state/host.log`, address in `state/host.addr`). `agent-console --stop` (or
+`bun run stop`) ends the web server and the host (every agent process); `--stop --web`
+(`bun run stop --web`) stops only the web server, agents keep running. Windows keeps a running executable locked, so to rebuild
 the release binaries while the console runs from `target/release`, stop the web server
 first (`bun run stop --web`), build, start it again; the host keeps the sessions. The dev
 loop below avoids the lock by running staged copies. 4790 stays with the existing console; 5173, 5174,

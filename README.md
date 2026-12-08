@@ -31,7 +31,9 @@ processes with their own logins.
 - [Rust](https://rustup.rs) 1.95 or newer (edition 2024). `rust-toolchain.toml` pins 1.95,
   so rustup installs it automatically on the first build even if your default stable is
   older; `cargo +stable build` uses your own toolchain instead
-- [Bun](https://bun.sh)
+- [Bun](https://bun.sh), only for development (rebuilding the UI, checks and tests). The
+  built UI in `static/` is committed, so building and running the release binary does not
+  need it
 - The [Claude Code](https://docs.claude.com/en/docs/claude-code) CLI, logged in, for real
   agents (the mock engine works without it)
 - Docker, only for the browser end-to-end suite
@@ -39,17 +41,31 @@ processes with their own logins.
 ## Quick start
 
 ```sh
-bun install                 # installs the web toolchain and the pre-commit hook
-bun run build               # builds the Solid UI into static/
 cargo build --release
-./target/release/agent-console      # or: bun start
+./target/release/agent-console      # Windows: .	argeteleaseagent-console.exe
 ```
+
+The UI is prebuilt in `static/`, so that is all you need to run it. To change the UI, also
+run `bun install` (web toolchain and pre-commit hook) and `bun run build` (rebuilds
+`static/`); `bun start` is a shortcut for the two cargo steps.
 
 Open <http://127.0.0.1:4810>. Try it without any engine login using the mock engine:
 
 ```sh
 ENGINES=mock ./target/release/agent-console
 ```
+
+To stop it (the web server and the engine host, which ends every agent process):
+
+```sh
+./target/release/agent-console --stop         # --stop --web stops only the web server
+# or, without the binary at hand:
+curl -X POST -H "x-console-admin: 1" -H "x-console-scope: all" http://127.0.0.1:4810/admin/shutdown
+# or, with Bun: bun run stop
+```
+
+Leave out `x-console-scope: all` to stop only the web server; agents keep running in the
+engine host and the next start reattaches to them.
 
 State (agent history, routines, config) is written to `state/` by default. Set `STATE_DIR`
 to put it elsewhere. It is git-ignored and never needs to be committed.
