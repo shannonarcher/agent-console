@@ -3,6 +3,14 @@
 All notable changes to Agent Console. Nightly builds are tagged `nightly-v<version>`
 on the `nightly` branch.
 
+## [0.1.8] - 2026-12-07 (nightly)
+
+### Added
+- Example user-service definitions in `contrib/service/`: a systemd user unit, a macOS
+  LaunchAgent and a Windows logon task installer. They start the release binary, restart
+  the web server after a crash while the engine host keeps the agents, and log to a file.
+  README section "Run as a user service" (#10).
+
 ## [0.1.7] - 2026-12-07 (nightly)
 
 ### Added

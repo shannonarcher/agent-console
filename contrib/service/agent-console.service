@@ -1,0 +1,40 @@
+# Agent Console as a systemd user service (Linux).
+#
+#   1. Build the release binary in your clone:  cargo build --release
+#   2. Copy this file:  cp contrib/service/agent-console.service ~/.config/systemd/user/
+#      and change WorkingDirectory/ExecStart/ExecStop below if your clone is not ~/agent-console.
+#   3. systemctl --user daemon-reload
+#      systemctl --user enable --now agent-console
+#   4. To keep it running after you log out and start it at boot before you log in:
+#      loginctl enable-linger "$USER"
+#
+# Logs: ~/.local/state/agent-console/console.log (web server) and <STATE_DIR>/host.log
+# (engine host). Status: systemctl --user status agent-console.
+# Stop everything (web server, engine host, every agent): systemctl --user stop agent-console.
+
+[Unit]
+Description=Agent Console (local agent hierarchy console)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/agent-console
+ExecStartPre=/bin/mkdir -p %h/.local/state/agent-console
+ExecStart=%h/agent-console/target/release/agent-console
+# A full stop also ends the engine host and its agents.
+ExecStop=%h/agent-console/target/release/agent-console --stop
+# Restart the web server if it crashes. Only the web server is restarted: the engine host
+# it started keeps the agents running and the new web server reattaches to it.
+Restart=on-failure
+RestartSec=2
+KillMode=process
+StandardOutput=append:%h/.local/state/agent-console/console.log
+StandardError=append:%h/.local/state/agent-console/console.log
+# Engine CLIs must be on PATH (a user service does not read your shell profile).
+Environment=PATH=%h/.local/bin:%h/.bun/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+# Optional settings, see README "Configuration":
+#Environment=STATE_DIR=%h/.local/state/agent-console/state
+#Environment=PORT=4810
+
+[Install]
+WantedBy=default.target

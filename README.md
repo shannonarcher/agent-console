@@ -73,6 +73,38 @@ engine host and the next start reattaches to them.
 State (agent history, routines, config) is written to `state/` by default. Set `STATE_DIR`
 to put it elsewhere. It is git-ignored and never needs to be committed.
 
+### Run as a user service
+
+Example service definitions in [`contrib/service/`](contrib/service) keep the console running
+across logouts (Linux) and reboots. Each one starts the release binary, restarts the web
+server if it crashes (the engine host and its agents keep running, and the new web server
+reattaches), and writes logs to a file. A clean stop (`agent-console --stop`) is not restarted.
+Build first with `cargo build --release`.
+
+- **Linux (systemd user unit):** edit the paths in `agent-console.service` if your clone is
+  not `~/agent-console`, then
+  ```sh
+  cp contrib/service/agent-console.service ~/.config/systemd/user/
+  systemctl --user daemon-reload && systemctl --user enable --now agent-console
+  loginctl enable-linger "$USER"     # keep running after logout, start at boot
+  ```
+  Logs: `~/.local/state/agent-console/console.log`.
+- **macOS (LaunchAgent, starts at login):**
+  ```sh
+  sed "s#/Users/YOU#$HOME#g" contrib/service/dev.agent-console.plist > ~/Library/LaunchAgents/dev.agent-console.plist
+  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.agent-console.plist
+  ```
+  The plist assumes the clone is `~/agent-console`; edit it if not. Logs:
+  `~/Library/Logs/agent-console.log`. To remove it:
+  `launchctl bootout gui/$(id -u)/dev.agent-console`, then `agent-console --stop`.
+- **Windows (scheduled task at logon):**
+  `powershell -ExecutionPolicy Bypass -File contrib\service\install-windows-task.ps1`
+  (`-Uninstall` removes it). Logs: `state\console.log`.
+
+Service managers do not read your shell profile, so make sure the engine CLIs (`claude`,
+`grok`) are on the `PATH` set in the service file. The engine host always logs to
+`<STATE_DIR>/host.log`.
+
 ### Development
 
 ```sh

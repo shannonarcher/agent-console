@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Agent Console as a macOS LaunchAgent: starts when you log in, restarts the web server if it
+  crashes, and logs to ~/Library/Logs/agent-console.log. Replace /Users/YOU with your home
+  folder (launchd does not expand ~). Install steps: README, "Run as a user service".
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.agent-console</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/YOU/agent-console/target/release/agent-console</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/YOU/agent-console</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- Restart after a crash, not after a clean stop (a stop exits with status 0). -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <!-- The engine host the web server starts keeps running (with the agents) when the web
+       server restarts; the new web server reattaches to it. -->
+  <key>AbandonProcessGroup</key>
+  <true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- Engine CLIs (claude, grok) must be on PATH: launchd does not read your shell profile. -->
+    <key>PATH</key>
+    <string>/Users/YOU/.local/bin:/Users/YOU/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/Users/YOU/Library/Logs/agent-console.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOU/Library/Logs/agent-console.log</string>
+</dict>
+</plist>
