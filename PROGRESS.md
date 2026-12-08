@@ -342,6 +342,23 @@ delay per frame and 0.17 ms open → history with the same bench.
 - **Security.** The websocket rejects browser origins other than the console's own, so
   another page open in the browser cannot drive agents.
 
+## Engine health
+
+Settings > Engines shows, per engine CLI, whether it is signed in (account, plan, method),
+when the login expires if the CLI reports it, and each MCP connector's state. Read from the
+CLI's own commands (`claude auth status --json`, `claude mcp list`) 3 seconds after start
+and every `HEALTH_CHECK_MINUTES` (60; 0 turns it off), or with "Check now"
+(`{op:"health_check"}`). They run in an empty `state/health` folder (so only the user's own
+connectors are listed) with the same environment as sessions (`ENGINE_ENV_UNSET`). Only
+names and states are kept, never a connector's command, URL or a token. Results are in
+`hello.health` and `{type:"health"}`. Each new problem (not signed in, a login expiring
+within 3 days or expired, a connector that needs a sign-in or cannot connect) is noted once
+in the main bot's chat ("Needs you: ...") and notified when notifications are on; it is
+noted again only if it goes away and comes back. The Claude CLI does not report a login
+expiry today, so that warning shows only if a CLI reports one; the grok CLI reports neither
+its login nor its connectors, which the panel says. Tests: `src/health.rs`,
+`tests/health_flow.rs` (a stand-in `claude` CLI).
+
 ## Notifications
 
 Optional, off by default (Settings > Notifications, `{op:"notify_save",settings}`; saved in

@@ -23,6 +23,8 @@ chat. Children report up the tree, you can step into any of them, and a **routin
   agent's chat.
 - Optional notifications (desktop and/or a webhook such as Slack) when a routine reports or
   an agent needs you.
+- Engine health in Settings: whether each CLI is signed in and which connectors need a
+  sign-in, checked hourly, with a note in the main chat when something needs you.
 - Durable history and compaction, so agents keep their context across long sessions.
 - Engines: Claude Code (default), Grok, and a mock engine for tests (no keys needed).
 - Backend in Rust (tokio + axum); UI in Solid + TypeScript.

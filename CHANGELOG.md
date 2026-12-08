@@ -3,6 +3,16 @@
 All notable changes to Agent Console. Nightly builds are tagged `nightly-v<version>`
 on the `nightly` branch.
 
+## [0.1.13] - 2026-12-07 (nightly)
+
+### Added
+- Engine health (Settings > Engines): whether each engine CLI is signed in (account, plan),
+  its login expiry when the CLI reports one, and each MCP connector's state. Read from
+  `claude auth status --json` and `claude mcp list` on start and hourly
+  (`HEALTH_CHECK_MINUTES`) or with "Check now", keeping names and states only. New problems
+  (signed out, expiring or expired login, a connector needing a sign-in or failing) are
+  noted once in the main chat and notified when notifications are on (#12).
+
 ## [0.1.12] - 2026-12-07 (nightly)
 
 ### Added

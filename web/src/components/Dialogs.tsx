@@ -1,7 +1,8 @@
 // Native <dialog> elements, as in the vanilla app (showModal gives focus trapping,
 // Escape to close and inert background for free).
 import { createSignal, For, Show } from "solid-js";
-import { accentWarn, engines, expectNewAgent, notifySettings, send, setTheme, theme, tree } from "../store";
+import { accentWarn, engines, expectNewAgent, health, notifySettings, send, setTheme, theme, tree } from "../store";
+import { ago } from "../routines";
 import { swatchColor, themeId, THEMES } from "../themes";
 import type { Avatar } from "../types";
 import { AvatarPicker, rulesOf } from "./Profile";
@@ -123,6 +124,76 @@ function computeSwatches() {
   const out: Record<string, string> = {};
   for (const g of THEMES) for (const [id] of g.items) out[id] = swatchColor(id);
   return out;
+}
+
+/** Settings > Engines: each engine CLI's login and connectors (checked on start and hourly). */
+function EngineHealthList() {
+  const list = () => engines().filter((e) => e.name !== "mock");
+  const of = (name: string) => health().find((h) => h.engine === name);
+  const login = (name: string) => {
+    const h = of(name);
+    if (!h) return "not checked yet";
+    if (h.error) return h.error;
+    if (h.logged_in === false) return "not signed in";
+    if (h.logged_in == null) return "login state not reported by the CLI";
+    const plan = [h.plan, h.method].filter(Boolean).join(", ");
+    return `signed in${h.account ? ` as ${h.account}` : ""}${plan ? ` (${plan})` : ""}`;
+  };
+  const expiry = (h: { expires?: number | null } | undefined) => {
+    if (!h?.expires) return "";
+    const left = h.expires - Date.now();
+    return left <= 0 ? "login expired" : `login expires ${new Date(h.expires).toLocaleString()}`;
+  };
+  const bad = (name: string) => {
+    const h = of(name);
+    return !!h && (h.logged_in === false || !!h.error || (!!h.expires && h.expires - Date.now() < 3 * 86_400_000));
+  };
+  return (
+    <Show when={list().length}>
+      <div id="engine-health">
+        <div class="sec">Engines</div>
+        <For each={list()}>
+          {(e) => (
+            <div class="eng-health" data-engine={e.name}>
+              <div class="eng-line">
+                <b>{e.label}</b>
+                <span class={"hint" + (bad(e.name) ? " warn" : "")}>{e.available ? login(e.name) : "CLI not found"}</span>
+              </div>
+              <Show when={expiry(of(e.name))}>
+                <div class={"hint" + (bad(e.name) ? " warn" : "")}>{expiry(of(e.name))}</div>
+              </Show>
+              <Show when={of(e.name)?.connectors?.length}>
+                <div class="eng-conns">
+                  <For each={of(e.name)!.connectors!}>
+                    {(c) => (
+                      <span class={"pill " + (c.state === "ok" ? "done" : c.state === "needs_auth" || c.state === "failed" ? "failed" : "")} title={c.status}>
+                        {c.name}
+                        {c.state === "ok" ? "" : ` · ${c.status}`}
+                      </span>
+                    )}
+                  </For>
+                </div>
+              </Show>
+              <Show when={of(e.name)?.note}>
+                <div class="hint">{of(e.name)!.note}</div>
+              </Show>
+              <Show when={e.warning}>
+                <div class="hint warn">{e.warning}</div>
+              </Show>
+              <Show when={of(e.name)}>
+                <div class="hint">{`checked ${ago(of(e.name)!.checked)}`}</div>
+              </Show>
+            </div>
+          )}
+        </For>
+        <div class="dlg-actions">
+          <button type="button" class="btn small" id="btn-health-check" onClick={() => send({ op: "health_check" })}>
+            Check now
+          </button>
+        </div>
+      </div>
+    </Show>
+  );
 }
 
 /** Settings > Notifications: a desktop notification and/or a webhook POST for routine reports
@@ -433,6 +504,7 @@ export function Dialogs() {
           <div id="accent-warn" class={"hint" + (accentWarn().warn ? " warn" : "")}>
             {accentWarn().text}
           </div>
+          <EngineHealthList />
           <Notifications />
           <div class="dlg-actions">
             <button type="submit" class="btn primary">

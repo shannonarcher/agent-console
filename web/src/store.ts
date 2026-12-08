@@ -11,7 +11,7 @@
 //   only moves the cached element into #log and asks the server for newer events.
 import { batch, createSignal, type Accessor, type Setter } from "solid-js";
 import { createStore, reconcile, type SetStoreFunction } from "solid-js/store";
-import type { EngineInfo, Ev, NotifySettings, Routine, SearchHit, ServerMsg, Task, ThemeSettings, TreeNode } from "./types";
+import type { EngineHealth, EngineInfo, Ev, NotifySettings, Routine, SearchHit, ServerMsg, Task, ThemeSettings, TreeNode } from "./types";
 import { contrast, luminance, parseColor, themeId } from "./themes";
 
 // ---------- tree, engines, settings ----------
@@ -20,6 +20,7 @@ export const [engines, setEngines] = createSignal<EngineInfo[]>([]);
 export const [cwd, setCwd] = createSignal("");
 export const [theme, setThemeState] = createSignal<ThemeSettings>({ theme: "system", accent: null, stripe: false });
 export const [accentWarn, setAccentWarn] = createSignal({ text: "", warn: false });
+export const [health, setHealth] = createSignal<EngineHealth[]>([]);
 export const [notifySettings, setNotifySettings] = createSignal<NotifySettings>({ desktop: false, webhook: null, reports: true, needs_you: true });
 export const [current, setCurrent] = createSignal<string | null>(null);
 export const [connected, setConnected] = createSignal(false);
@@ -333,6 +334,9 @@ function applyNow(msg: ServerMsg) {
     case "routines":
       setRoutines(msg.routines);
       break;
+    case "health":
+      setHealth(msg.engines);
+      break;
     case "tasks":
       setTasks(msg.tasks);
       break;
@@ -353,6 +357,7 @@ function applyNow(msg: ServerMsg) {
         setEngines(msg.engines);
         setCwd(msg.cwd);
         if (msg.notify) setNotifySettings(msg.notify);
+        setHealth(msg.health ?? []);
       });
       applyTheme(msg.theme);
       if (!current()) {

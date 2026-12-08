@@ -37,11 +37,7 @@ pub async fn start_server(state_dir: &std::path::Path, step_ms: &str) -> Server 
 pub async fn start_server_with(state_dir: &std::path::Path, step_ms: &str, env: &[(&str, &str)]) -> Server {
     let exe = env!("CARGO_BIN_EXE_agent-console");
     let mut cmd = Command::new(exe);
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
-    let mut child = cmd
-        .env("PORT", "0")
+    cmd.env("PORT", "0")
         .env("HOST_PORT", "0")
         .env("STATE_DIR", state_dir)
         .env("PROJECTS_DIR", state_dir.join("projects"))
@@ -50,7 +46,12 @@ pub async fn start_server_with(state_dir: &std::path::Path, step_ms: &str, env: 
         .env("ENGINES", "mock")
         .env("MOCK_STEP_MS", step_ms)
         .env("IDLE_MINUTES", "0")
-        .env("STATIC_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/static"))
+        .env("STATIC_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/static"));
+    // the test's own settings win over the defaults above
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)

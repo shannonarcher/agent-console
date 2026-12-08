@@ -314,6 +314,8 @@ pub enum ClientOp {
     /// reports, needs_you. `NotifyTest` sends a test notification on every channel that is on.
     NotifySave { settings: Value },
     NotifyTest,
+    /// Check engine logins and connectors now (health.rs).
+    HealthCheck,
     /// Profiles and memory (agents/profile.rs). `bot_save` / `bot` are the old names.
     #[serde(alias = "bot_save")]
     ProfileSave { node: String, #[serde(alias = "bot")] profile: Option<Profile> },

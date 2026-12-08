@@ -861,3 +861,6 @@ dialog p { margin: 0; line-height: 1.6; }
 .rail-sec code.rule { margin-right: 4px; white-space: nowrap; }
 .rt-error { margin-top: 2px; }
 .notify-acts { margin-top: 6px; }
+.eng-health { padding: 6px 0; border-bottom: 1px solid var(--line); }
+.eng-line { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.eng-conns { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }

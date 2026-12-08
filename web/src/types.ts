@@ -144,6 +144,20 @@ export interface EngineInfo {
   warning?: string;
 }
 
+/** An engine CLI's login and connectors, from its own status commands (no secrets). */
+export interface EngineHealth {
+  engine: string;
+  checked: number;
+  logged_in?: boolean | null;
+  account?: string | null;
+  plan?: string | null;
+  method?: string | null;
+  expires?: number | null;
+  connectors?: { name: string; state: string; status: string }[] | null;
+  note?: string | null;
+  error?: string | null;
+}
+
 /** Outbound notifications (off by default). `webhook` is masked: the server never sends the URL back. */
 export interface NotifySettings {
   desktop: boolean;
@@ -184,9 +198,10 @@ export interface Ev {
 }
 
 export type ServerMsg = { s?: number } & (
-  | { type: "hello"; tree: TreeNode[]; engines: EngineInfo[]; cwd: string; theme: ThemeSettings; routines?: Routine[]; tasks?: Task[]; notify?: NotifySettings }
+  | { type: "hello"; tree: TreeNode[]; engines: EngineInfo[]; cwd: string; theme: ThemeSettings; routines?: Routine[]; tasks?: Task[]; notify?: NotifySettings; health?: EngineHealth[] }
   | { type: "tasks"; tasks: Task[] }
   | { type: "routines"; routines: Routine[] }
+  | { type: "health"; engines: EngineHealth[] }
   | { type: "memory"; node: string; text: string; path: string }
   | { type: "history_hits"; node: string; query: string; hits: SearchHit[] }
   | { type: "routine_secret"; id: string; secret: string; url: string }

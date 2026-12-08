@@ -39,6 +39,9 @@ pub struct Config {
     /// A routine run whose approval or question card waits this long is stopped and marked
     /// failed (ROUTINE_CARD_TIMEOUT_MINUTES; 0, the default, waits for the user).
     pub routine_card_timeout_mins: f64,
+    /// Check engine logins and connectors on start and this often (HEALTH_CHECK_MINUTES,
+    /// default 60; 0 turns the checks off).
+    pub health_check_mins: u64,
 }
 
 impl Config {
@@ -81,6 +84,7 @@ impl Config {
             host_bin: env::var("HOST_BIN").ok().filter(|s| !s.is_empty()),
             host_idle_exit_secs: env::var("HOST_IDLE_EXIT_SECS").ok().and_then(|p| p.parse().ok()).unwrap_or(0),
             watch_static: env::var("WATCH_STATIC").map(|v| v != "0" && v != "false").unwrap_or(true),
+            health_check_mins: env::var("HEALTH_CHECK_MINUTES").ok().and_then(|p| p.parse().ok()).unwrap_or(60),
             routine_card_timeout_mins: env::var("ROUTINE_CARD_TIMEOUT_MINUTES").ok().and_then(|p| p.parse().ok()).filter(|m: &f64| *m > 0.0).unwrap_or(0.0),
         }
     }

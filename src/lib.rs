@@ -11,6 +11,7 @@ pub mod bus;
 pub mod config;
 pub mod context;
 pub mod engines;
+pub mod health;
 pub mod history;
 pub mod host;
 pub mod ipc;

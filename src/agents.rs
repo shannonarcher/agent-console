@@ -148,6 +148,15 @@ pub struct Manager {
     /// Outbound notifications (notify.rs), and when each agent last sent a "needs you" one.
     notify: crate::notify::NotifySettings,
     notified: HashMap<String, Instant>,
+    /// Engine health (health.rs): the latest check per engine, checks in flight, when the
+    /// last round started, and the problems already noted in the main chat.
+    health: Vec<crate::health::EngineHealth>,
+    health_tx: mpsc::UnboundedSender<crate::health::EngineHealth>,
+    health_rx: mpsc::UnboundedReceiver<crate::health::EngineHealth>,
+    health_pending: usize,
+    health_at: Option<Instant>,
+    health_mins: u64,
+    health_noted: std::collections::HashSet<String>,
     poll_tx: mpsc::UnboundedSender<runs::PollDone>,
     poll_rx: mpsc::UnboundedReceiver<runs::PollDone>,
     polling: std::collections::HashSet<String>,
@@ -162,6 +171,7 @@ impl Manager {
         let (spawn_tx, spawn_rx) = mpsc::unbounded_channel();
         let (compact_tx, compact_rx) = mpsc::unbounded_channel();
         let (poll_tx, poll_rx) = mpsc::unbounded_channel();
+        let (health_tx, health_rx) = mpsc::unbounded_channel();
         agent_count.store(store.tree.nodes.len(), Ordering::Relaxed);
         Manager {
             store,
@@ -211,6 +221,13 @@ impl Manager {
             compact_rx,
             notify: crate::notify::NotifySettings::load(&cfg.state_dir),
             notified: HashMap::new(),
+            health: vec![],
+            health_tx,
+            health_rx,
+            health_pending: 0,
+            health_at: None,
+            health_mins: cfg.health_check_mins,
+            health_noted: Default::default(),
             poll_tx,
             poll_rx,
             polling: Default::default(),
@@ -236,6 +253,7 @@ impl Manager {
                 Some(done) = self.spawn_rx.recv() => self.finish_spawn(done),
                 Some(done) = self.compact_rx.recv() => self.finish_compact(done),
                 Some(done) = self.poll_rx.recv() => self.finish_poll(done),
+                Some(h) = self.health_rx.recv() => self.finish_health(h),
                 msg = rx.recv() => match msg {
                     Some(ManagerMsg::Connect { tx, reply }) => { let _ = reply.send(self.bus.connect(tx)); }
                     Some(ManagerMsg::Disconnect(id)) => self.bus.disconnect(id),
@@ -294,6 +312,7 @@ impl Manager {
                     self.store.flush_tree();
                     self.idle_sweep();
                     self.tick_routines();
+                    self.tick_health();
                 }
             }
         }
@@ -314,7 +333,72 @@ impl Manager {
             "routines": self.routines_json(),
             "tasks": self.tasks_json(),
             "notify": self.notify.public_json(),
+            "health": self.health,
         })
+    }
+
+    /// Engine checks are due on start (after a few seconds) and then every HEALTH_CHECK_MINUTES.
+    fn tick_health(&mut self) {
+        if self.health_mins == 0 || self.health_pending > 0 {
+            return;
+        }
+        let due = match self.health_at {
+            None => self.started.elapsed() >= Duration::from_secs(3),
+            Some(t) => t.elapsed() >= Duration::from_secs(self.health_mins * 60),
+        };
+        if due {
+            self.start_health();
+        }
+    }
+
+    /// Checks every enabled engine CLI off the actor; each result arrives on its own.
+    fn start_health(&mut self) {
+        if self.health_pending > 0 {
+            return;
+        }
+        self.health_at = Some(Instant::now());
+        let dir = self.state_dir.join("health");
+        for engine in ["claude", "grok"].into_iter().filter(|e| self.registry.has(e)) {
+            let bin = match engine {
+                "claude" => crate::engines::claude::find_claude(self.registry.claude_bin.as_deref()),
+                _ => crate::engines::grok::find_grok(self.registry.grok_bin.as_deref()),
+            };
+            self.health_pending += 1;
+            let (tx, dir) = (self.health_tx.clone(), dir.clone());
+            tokio::spawn(async move {
+                let _ = tx.send(crate::health::check(engine, bin, dir).await);
+            });
+        }
+    }
+
+    /// A check finished: shown in Settings; anything new that needs a sign-in is noted
+    /// once in the main chat (and notified, when notifications are on).
+    fn finish_health(&mut self, h: crate::health::EngineHealth) {
+        self.health_pending = self.health_pending.saturating_sub(1);
+        let problems = h.problems(now_ms());
+        let engine = h.engine.clone();
+        self.health.retain(|x| x.engine != engine);
+        self.health.push(h);
+        self.health.sort_by(|a, b| a.engine.cmp(&b.engine));
+        // a problem that went away may be noted again if it comes back
+        let prefix = format!("{engine}:");
+        self.health_noted.retain(|k| !k.starts_with(&prefix) || problems.iter().any(|p| *k == format!("{prefix}{p}")));
+        let main = self.store.tree.nodes.iter().find(|n| n.main && !n.archived).map(|n| n.id.clone());
+        for p in problems {
+            // noted once it reached someone: the main chat, or a notification
+            if main.is_none() && !self.notify.active() || !self.health_noted.insert(format!("{prefix}{p}")) {
+                continue;
+            }
+            if let Some(m) = &main {
+                self.record(m, json!({"kind": "status", "text": format!("Needs you: {p}")}));
+            }
+            if self.notify.needs_you {
+                let label = crate::engines::Registry::label(&engine);
+                self.notify("needs_you", format!("{label} needs you"), p, main.as_deref());
+            }
+        }
+        let v = json!({"type": "health", "engines": self.health});
+        self.emit(v);
     }
 
     /// Sends a notification about `agent` on the channels that are on (links open its chat).
@@ -529,6 +613,15 @@ impl Manager {
                 self.notify.save(&self.state_dir);
                 let hello = self.hello();
                 self.emit(hello);
+            }
+            ClientOp::HealthCheck => {
+                if self.health_pending > 0 {
+                    return Err("a check is already running".into());
+                }
+                if !["claude", "grok"].iter().any(|e| self.registry.has(e)) {
+                    return Err("no engine CLI to check (only the mock engine is on)".into());
+                }
+                self.start_health();
             }
             ClientOp::NotifyTest => {
                 if !self.notify.active() {
