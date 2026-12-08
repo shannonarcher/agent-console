@@ -842,4 +842,9 @@ async fn scripted_ops_reply_with_ids() {
     c.wait("bad op", |m| is(m, "error") && m["request_id"] == "r3").await;
     c.send(json!({"op": "spawn", "engine": "nope", "request_id": "r4"})).await;
     c.wait("bad spawn", |m| is(m, "error") && m["request_id"] == "r4").await;
+
+    // stop the web server and its engine host, like the other tests, so nothing outlives the test
+    let _ = reqwest_like_post(&format!("{}/admin/shutdown", server.base)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(server);
 }

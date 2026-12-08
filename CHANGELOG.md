@@ -3,6 +3,14 @@
 All notable changes to Agent Console. Nightly builds are tagged `nightly-v<version>`
 on the `nightly` branch.
 
+## [0.1.6] - 2026-12-07 (nightly)
+
+### Fixed
+- The `scripted_ops_reply_with_ids` websocket test now shuts down its web server and engine
+  host like the other tests, so no engine host outlives it (follow-up to #8). The 0.1.5
+  push went out before a full `cargo test` had finished (that run hung in this test and was
+  stopped); the full suite has since passed on 0.1.5 and on this version.
+
 ## [0.1.5] - 2026-12-07 (nightly)
 
 ### Fixed
