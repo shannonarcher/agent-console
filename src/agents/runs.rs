@@ -100,6 +100,11 @@ fn spec_from(args: &Value) -> Result<Spec, String> {
         quiet: b("quiet"),
         model: opt("model"),
         project: opt("project"),
+        cursor: match args.get("cursor") {
+            Some(Value::Null) => Some(None),
+            Some(Value::String(c)) => Some(Some(c.trim().to_string()).filter(|c| !c.is_empty())),
+            _ => None,
+        },
     })
 }
 
@@ -338,6 +343,11 @@ push, merge or change a project's main checkout unless the routine says to. The 
             shared = self.shared_dir(&r.owner).display(),
             projects = self.projects_dir.display(),
         );
+        s.push_str(" To resume where this run stops (for example after the last message you handled in a channel, or the newest item you saw), end your final message with a line `[cursor] <value>`; the next run is given it and the line is left out of the report.");
+        match &r.cursor {
+            Some(c) => s.push_str(&format!(" The previous run's cursor: `{c}`. Start after it.")),
+            None => s.push_str(" There is no cursor yet: this is the first run, or no run left one."),
+        }
         if r.quiet {
             s.push_str(" Quiet mode: if there is nothing worth telling the user (nothing changed, nothing failed, nothing new), reply with exactly [quiet] and nothing else; the run then ends without a report.");
         }
@@ -358,7 +368,11 @@ push, merge or change a project's main checkout unless the routine says to. The 
             return; // its own children report to it first; their reports wake it
         }
         let stop_reason = self.rt.get_mut(id).and_then(|x| x.stop_reason.take());
-        let text = self.last_turn_text(id).unwrap_or_default();
+        // a `[cursor] ...` line is for the next run, not for the report
+        let (text, cursor) = crate::routines::take_cursor(&self.last_turn_text(id).unwrap_or_default());
+        if let Some(c) = cursor.filter(|_| ok && !interrupted) {
+            self.routines.set_cursor(&rid, c);
+        }
         let (outcome, summary) = if interrupted {
             ("failed", stop_reason.unwrap_or_else(|| "stopped before it finished".to_string()))
         } else if !ok {

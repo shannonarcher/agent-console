@@ -273,3 +273,30 @@ async fn poll_routines_run_once_per_new_event() {
     assert!(routine(&e, &rid).unwrap()["poll"]["error"].as_str().unwrap().contains("the poll command failed"));
     post_status(&srv.base, "/admin/shutdown", &[("x-console-admin", "1"), ("x-console-scope", "all")], "").await;
 }
+
+#[tokio::test]
+async fn a_run_leaves_a_cursor_for_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start_server(dir.path(), "1").await;
+    let mut ui = Browser::connect(&srv.base).await;
+    ui.wait("hello", |m| m["type"] == "hello").await;
+    ui.send(json!({"op": "spawn", "engine": "mock", "title": "Alerts"})).await;
+    let t = ui.wait("owner", |m| node_titled(m, "Alerts").is_some()).await;
+    let oid = node_titled(&t, "Alerts").unwrap()["id"].as_str().unwrap().to_string();
+    // the mock echoes its message, so this run "ends" with a cursor line
+    let r = call(&srv, Some(&oid), "routine_create", json!({"name": "Channel", "prompt": "fast echo read new messages in #alerts\n[cursor] 1733600000.0042\nend", "in_minutes": 0.01})).await.unwrap();
+    let rid = r["routine"]["id"].as_str().unwrap().to_string();
+    let first = ui.wait("report 1", |m| report_for(m, &oid, &rid)).await;
+    let text = first["event"]["text"].as_str().unwrap();
+    assert!(text.contains("There is no cursor yet") && !text.lines().any(|l| l.trim().starts_with("[cursor]")), "the cursor line is not in the report: {text}");
+    let saved = ui.wait("cursor saved", |m| routine(m, &rid).is_some_and(|r| r["cursor"] == "1733600000.0042")).await;
+    assert!(routine(&saved, &rid).is_some());
+    // the next run is told where to resume
+    call(&srv, Some(&oid), "routine_run", json!({"id": rid})).await.unwrap();
+    let second = ui.wait("report 2", |m| report_for(m, &oid, &rid)).await;
+    assert!(second["event"]["text"].as_str().unwrap().contains("The previous run's cursor: `1733600000.0042`. Start after it."));
+    // the user (or a bot) can clear it
+    call(&srv, Some(&oid), "routine_update", json!({"id": rid, "cursor": null})).await.unwrap();
+    ui.wait("cleared", |m| routine(m, &rid).is_some_and(|r| r.get("cursor").is_none_or(|c| c.is_null()))).await;
+    post_status(&srv.base, "/admin/shutdown", &[("x-console-admin", "1"), ("x-console-scope", "all")], "").await;
+}

@@ -101,6 +101,8 @@ export interface Routine {
   url?: string;
   /** Poll routines: event ids seen, events waiting for a run, the last poll and its error. */
   poll?: { seen: number; queued: number; polled: boolean; last_poll?: number | null; error?: string | null };
+  /** Where the last run stopped (its `[cursor] ...` line), given to the next run. */
+  cursor?: string | null;
 }
 
 /** A unit of work: every delegation is one (its status follows the child), and agents can

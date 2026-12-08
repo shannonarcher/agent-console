@@ -93,6 +93,9 @@ function RoutineItem(p: { r: Routine; self: string }) {
         <Show when={p.r.quiet}>
           <span class="tag">quiet</span>
         </Show>
+        <Show when={p.r.cursor}>
+          <span class="tag" title="Where the last run stopped; the next run is given it and resumes there">{`cursor ${p.r.cursor}`}</span>
+        </Show>
         <Show when={p.r.mode === "direct"}>
           <span class="tag">in the conversation</span>
         </Show>

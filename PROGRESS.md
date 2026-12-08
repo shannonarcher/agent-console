@@ -514,6 +514,14 @@ record is in `src/routines.rs`, saved in `state/routines.json`; the manager side
       `gh pr list -R owner/repo --author someone --json number,title,headRefOid,url --jq '.[] | {id: "\(.number)@\(.headRefOid)", number, title, url}'`
     - new commits on the default branch:
       `gh api repos/owner/repo/commits --jq '.[] | {id: .sha, message: .commit.message, author: .commit.author.name}'`
+    - new messages in a Slack channel (a bot token in the console's environment):
+      `curl -s -H "Authorization: Bearer $SLACK_BOT_TOKEN" "https://slack.com/api/conversations.history?channel=C0123456&limit=50" | jq -c '.messages[] | {id: .ts, user, text}'`
+- **Cursor:** a run can end its final message with a line `[cursor] <value>` (the newest
+  message it handled, a timestamp, a page token). The line is left out of the report, the
+  value is saved on the routine (`cursor`), and the next run's system prompt says "The
+  previous run's cursor: ... Start after it." So a cron routine that reads a chat channel
+  through an engine's own connector (MCP), which the console itself cannot poll, still
+  handles each message once. `routine_save`/`routine_update` with `cursor: null` clears it.
 - **Plain words:** `describe_cron` writes "every weekday at 8:00 AM" for the UI and the tools.
 - **A run** (`mode: child`, the default) is a fresh child of the owner:
   - Model: Sonnet for Claude unless the routine names one.

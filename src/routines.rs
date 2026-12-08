@@ -177,6 +177,10 @@ pub struct Routine {
     pub run_count: u64,
     #[serde(default, skip_serializing_if = "PollState::is_empty")]
     pub poll: PollState,
+    /// Where the last run stopped, in its own words (a `[cursor] ...` line at the end of its
+    /// report): given to the next run so it can resume there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 impl Routine {
@@ -244,6 +248,26 @@ pub struct Spec {
     pub quiet: Option<bool>,
     pub model: Option<Option<String>>,
     pub project: Option<Option<String>>,
+    /// Some(None) clears it (the next run starts fresh).
+    pub cursor: Option<Option<String>>,
+}
+
+/// A run's final message without its `[cursor] <value>` lines, and the last value given.
+pub fn take_cursor(text: &str) -> (String, Option<String>) {
+    let mut cursor = None;
+    let mut kept = vec![];
+    for line in text.lines() {
+        let t = line.trim();
+        let tag = t.get(..8).filter(|h| h.eq_ignore_ascii_case("[cursor]"));
+        match tag {
+            Some(_) => {
+                let v: String = t[8..].trim().trim_matches('`').trim().chars().take(500).collect();
+                cursor = Some(v).filter(|v| !v.is_empty());
+            }
+            None => kept.push(line),
+        }
+    }
+    (kept.join("\n").trim_end().to_string(), cursor)
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -342,6 +366,7 @@ impl Routines {
                     creator: None,
                     run_count: 0,
                     poll: PollState::default(),
+                    cursor: None,
                 });
             }
             for h in old.hooks {
@@ -367,6 +392,7 @@ impl Routines {
                     creator: None,
                     run_count: 0,
                     poll: PollState::default(),
+                    cursor: None,
                 });
             }
             let _ = std::fs::rename(state_dir.join("automation.json"), state_dir.join("automation.json.migrated"));
@@ -440,6 +466,7 @@ impl Routines {
             creator: creator.map(String::from),
             run_count: 0,
             poll: PollState::default(),
+            cursor: spec.cursor.flatten(),
         };
         let secret = if matches!(r.trigger, Trigger::Webhook {}) { Some(self.new_secret(&r.id)?) } else { None };
         self.list.push(r.clone());
@@ -497,6 +524,9 @@ impl Routines {
         }
         if let Some(p) = spec.project {
             r.project = p;
+        }
+        if let Some(c) = spec.cursor {
+            r.cursor = c;
         }
         r.next_run = if r.enabled { next_fire(&r.trigger, now) } else { None };
         let r = r.clone();
@@ -586,6 +616,14 @@ impl Routines {
         }
         self.save();
         Some(run)
+    }
+
+    /// A run left a cursor for the next one.
+    pub fn set_cursor(&mut self, id: &str, cursor: String) {
+        if let Some(r) = self.get_mut(id) {
+            r.cursor = Some(cursor);
+            self.save();
+        }
     }
 
     /// A poll is starting: the routine's next poll is scheduled, and its command returned.
@@ -698,6 +736,21 @@ impl Routines {
 mod tests {
     use super::*;
     use crate::automation::sign;
+
+    #[test]
+    fn cursors() {
+        assert_eq!(take_cursor("All quiet.\n\n[cursor] 1733600000.0012"), ("All quiet.".to_string(), Some("1733600000.0012".to_string())));
+        assert_eq!(take_cursor("[CURSOR] `a`\nmiddle\n  [cursor] b  "), ("middle".to_string(), Some("b".to_string())), "the last one wins");
+        assert_eq!(take_cursor("no cursor here"), ("no cursor here".to_string(), None));
+        assert_eq!(take_cursor("x\n[cursor]   "), ("x".to_string(), None));
+        let t = tempfile::tempdir().unwrap();
+        let mut rs = Routines::open(t.path());
+        let (r, _) = rs.create("a1", None, Spec { prompt: Some("p".into()), trigger: Some(Trigger::Webhook {}), ..Spec::default() }).unwrap();
+        rs.set_cursor(&r.id, "m-42".into());
+        assert_eq!(Routines::open(t.path()).get(&r.id).unwrap().cursor.as_deref(), Some("m-42"));
+        rs.update(&r.id, Spec { cursor: Some(None), ..Spec::default() }).unwrap();
+        assert_eq!(rs.get(&r.id).unwrap().cursor, None);
+    }
 
     #[test]
     fn poll_events() {

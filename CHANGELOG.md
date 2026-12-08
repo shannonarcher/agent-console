@@ -3,6 +3,15 @@
 All notable changes to Agent Console. Nightly builds are tagged `nightly-v<version>`
 on the `nightly` branch.
 
+## [0.1.11] - 2026-12-07 (nightly)
+
+### Added
+- Routine cursors: a run can end its final message with `[cursor] <value>`. The line is left
+  out of the report, saved on the routine, and handed to the next run so it resumes after
+  it. This lets a cron routine read a chat channel through an engine connector and handle each
+  message once. Clear it with `cursor: null` (#3).
+- Docs: a poll-trigger example for new messages in a Slack channel (#3).
+
 ## [0.1.10] - 2026-12-07 (nightly)
 
 ### Added
