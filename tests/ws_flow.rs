@@ -807,3 +807,39 @@ async fn history_compaction_and_search() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     drop(server2);
 }
+
+#[tokio::test]
+async fn scripted_ops_reply_with_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_server(dir.path()).await;
+    let mut c = Client::connect(&server.base).await;
+    c.wait("hello", |m| is(m, "hello")).await;
+
+    // spawn answers with the new agent's id, echoing the script's request id
+    c.send(json!({"op": "spawn", "engine": "mock", "title": "Scripted", "request_id": "s1"})).await;
+    let made = c.wait("created agent", |m| is(m, "created") && m["request_id"] == "s1").await;
+    assert_eq!(made["kind"], "agent");
+    let id = made["id"].as_str().unwrap().to_string();
+    let t = c.wait("tree", |m| node_titled(m, "Scripted").is_some()).await;
+    assert_eq!(node_titled(&t, "Scripted").unwrap()["id"], id.as_str());
+
+    // routine_save: created with the new id, then saved on an update; numbers work as ids too
+    c.send(json!({"op": "routine_save", "request_id": 7, "routine": {"owner": id, "name": "Nightly", "schedule": "0 3 * * *", "prompt": "x"}})).await;
+    let r = c.wait("created routine", |m| is(m, "created") && m["request_id"] == 7).await;
+    assert_eq!(r["kind"], "routine");
+    let rid = r["id"].as_str().unwrap().to_string();
+    c.send(json!({"op": "routine_save", "id": rid, "request_id": "u", "routine": {"prompt": "y"}})).await;
+    let s = c.wait("saved routine", |m| is(m, "saved") && m["request_id"] == "u").await;
+    assert_eq!(s["id"], rid.as_str());
+
+    // other ops are acknowledged, and failures name the request
+    c.send(json!({"op": "rename", "node": id, "title": "Renamed", "request_id": "r1"})).await;
+    c.wait("ok", |m| is(m, "ok") && m["request_id"] == "r1").await;
+    c.send(json!({"op": "rename", "node": "nope", "title": "x", "request_id": "r2"})).await;
+    let e = c.wait("error", |m| is(m, "error") && m["request_id"] == "r2").await;
+    assert!(e["text"].as_str().is_some_and(|t| !t.is_empty()), "{e}");
+    c.send(json!({"op": "no_such_op", "request_id": "r3"})).await;
+    c.wait("bad op", |m| is(m, "error") && m["request_id"] == "r3").await;
+    c.send(json!({"op": "spawn", "engine": "nope", "request_id": "r4"})).await;
+    c.wait("bad spawn", |m| is(m, "error") && m["request_id"] == "r4").await;
+}

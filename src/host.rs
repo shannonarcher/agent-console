@@ -115,11 +115,23 @@ async fn connection(sock: TcpStream, mgr: mpsc::UnboundedSender<ManagerMsg>, add
             }
             ipc::K_OP => {
                 let Some(c) = clients.get(&f.client).cloned() else { continue };
+                // A script may tag an op with `request_id`; replies to it echo the id. Looked
+                // for only when present, so the browser's ops parse once as before.
+                let request_id = if f.payload.windows(10).any(|w| w == b"request_id") {
+                    serde_json::from_slice::<Value>(&f.payload).ok().and_then(|v| v.get("request_id").cloned()).filter(|v| !v.is_null())
+                } else {
+                    None
+                };
                 match serde_json::from_slice::<ClientOp>(&f.payload) {
                     Ok(op) => {
-                        let _ = mgr.send(ManagerMsg::Op { client: c, op });
+                        let _ = mgr.send(ManagerMsg::Op { client: c, op, request_id });
                     }
-                    Err(e) => c.send(&json!({"type": "toast", "level": "error", "text": format!("bad op: {e}")})),
+                    Err(e) => {
+                        c.send(&json!({"type": "toast", "level": "error", "text": format!("bad op: {e}")}));
+                        if let Some(rid) = request_id {
+                            c.send(&json!({"type": "error", "request_id": rid, "text": format!("bad op: {e}")}));
+                        }
+                    }
                 }
             }
             ipc::K_ATTACH => {

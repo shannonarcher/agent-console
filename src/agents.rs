@@ -37,7 +37,9 @@ pub enum ManagerMsg {
     Hello(Client),
     /// A browser reconnected: replay the broadcast frames after `since` to it.
     Attach { client: Client, since: u64 },
-    Op { client: Client, op: ClientOp },
+    /// `request_id`: a script's tag for the op, echoed in the `created` / `saved` / `ok` /
+    /// `error` reply (see PROGRESS.md, "Websocket ops for scripts").
+    Op { client: Client, op: ClientOp, request_id: Option<Value> },
     Metrics(oneshot::Sender<Value>),
     Shutdown(oneshot::Sender<()>),
     /// The HTTP front learned its address; agents started from now on get the console MCP server.
@@ -226,9 +228,18 @@ impl Manager {
                         // server releases buffered live frames after it.
                         client.send_bytes(bytes::Bytes::from(format!("{{\"type\":\"attached\",\"s\":{}}}", self.bus.seq())));
                     }
-                    Some(ManagerMsg::Op { client, op }) => {
-                        if let Err(e) = self.on_op(&client, op) {
-                            client.send(&json!({"type": "toast", "level": "error", "text": e}));
+                    Some(ManagerMsg::Op { client, op, request_id }) => {
+                        // spawn and routine_save answer with the new id themselves
+                        let ack = request_id.is_some() && !matches!(op, ClientOp::Spawn { .. } | ClientOp::RoutineSave { .. });
+                        match self.on_op(&client, op, request_id.clone()) {
+                            Err(e) => {
+                                client.send(&json!({"type": "toast", "level": "error", "text": e}));
+                                if let Some(rid) = request_id {
+                                    client.send(&json!({"type": "error", "request_id": rid, "text": e}));
+                                }
+                            }
+                            Ok(()) if ack => client.send(&json!({"type": "ok", "request_id": request_id})),
+                            Ok(()) => {}
                         }
                     }
                     Some(ManagerMsg::Metrics(reply)) => { let _ = reply.send(self.metrics.to_json()); }
@@ -334,7 +345,7 @@ impl Manager {
     }
 
     // ---- client ops ----
-    fn on_op(&mut self, client: &Client, op: ClientOp) -> Result<(), String> {
+    fn on_op(&mut self, client: &Client, op: ClientOp, request_id: Option<Value>) -> Result<(), String> {
         match op {
             ClientOp::Spawn { parent, engine, model, effort, title, cwd, mode, prompt, profile, main, git_init } => {
                 if let Some(p) = &profile {
@@ -343,7 +354,7 @@ impl Manager {
                 if main && parent.is_some() {
                     return Err("only a top-level agent can be the main bot".into());
                 }
-                let reply = spawn::SpawnReply::Ui { client: client.clone(), prompt, main };
+                let reply = spawn::SpawnReply::Ui { client: client.clone(), prompt, main, request_id };
                 self.begin_spawn(parent, &engine, model, effort, title, cwd, git_init.unwrap_or(true), mode, None, profile, reply);
             }
             ClientOp::HistorySearch { node, query } => {
@@ -369,7 +380,7 @@ impl Manager {
             op @ (ClientOp::ProfileSave { .. }
             | ClientOp::MemoryGet { .. }
             | ClientOp::MemorySave { .. }) => self.profile_op(client, op)?,
-            op @ (ClientOp::RoutineSave { .. } | ClientOp::RoutineToggle { .. } | ClientOp::RoutineDelete { .. } | ClientOp::RoutineRun { .. }) => self.routine_op(client, op)?,
+            op @ (ClientOp::RoutineSave { .. } | ClientOp::RoutineToggle { .. } | ClientOp::RoutineDelete { .. } | ClientOp::RoutineRun { .. }) => self.routine_op(client, op, request_id)?,
             ClientOp::Send { node, text } => {
                 self.send(&node, text.clone())?;
                 self.note_step_in(&node, &format!("wrote: \"{}\"", excerpt(&text)));

@@ -110,6 +110,87 @@ their own logins. `POST /admin/shutdown` with header `x-console-admin: 1` stops 
 server; add `x-console-scope: all` to end every agent and the host too (scripts only; a
 browser page cannot call it).
 
+## Websocket ops for scripts
+
+Agents, profiles, memory and routines can be set up from a script over the same websocket
+the browser uses: `ws://127.0.0.1:4810/ws`. Send no `Origin` header (or the console's own);
+other browser origins are refused. Every message is one JSON object with an `op`. The
+server first sends `hello` (the tree, theme, engines, routines). An op that fails is
+answered with a `toast` of level `error`.
+
+**Request ids.** Any op may carry `request_id` (a string or a number). The reply echoes it:
+
+- `spawn`: `{"type":"created","kind":"agent","id":"a7","request_id":...}` once the agent exists
+  (its folder is prepared first, so this can take a moment).
+- `routine_save` without `id`: `{"type":"created","kind":"routine","id":"r3","request_id":...}`;
+  with `id`: `{"type":"saved","kind":"routine","id":...,"request_id":...}`. A webhook
+  routine's secret arrives once, just before, as `routine_secret`.
+- any other op: `{"type":"ok","request_id":...}` once it was applied.
+- a failure (bad JSON, unknown op, invalid fields): `{"type":"error","request_id":...,"text":"..."}`.
+
+Ops (fields marked `?` are optional):
+
+| op | fields | does |
+|---|---|---|
+| `spawn` | `engine` (`claude`, `grok`, `mock`), `title?`, `parent?`, `model?`, `effort?` (`low`/`medium`/`high`), `mode?` (`auto`/`ask`), `cwd?`, `git_init?` (default true), `prompt?`, `profile?`, `main?` | start an agent (see "Own folder per agent" for `cwd`) |
+| `send` | `node`, `text` | send a message (queued while a turn runs) |
+| `send_now` | `node` | interrupt and send the queued messages now |
+| `unqueue` | `node`, `index` | drop a queued message |
+| `interrupt` / `end` / `resume` | `node` | stop the turn / end the process / start it again |
+| `archive` / `restore` / `delete` | `node` | archive or restore a subtree; delete the console record |
+| `rename` | `node`, `title` | |
+| `mode` | `node`, `mode` (`auto`/`ask`) | approval mode |
+| `model` | `node`, `model?`, `effort?` | |
+| `cwd` | `node`, `cwd` | change the agent's working folder (an existing directory) |
+| `set_main` | `node`, `main` | make (or unmake) the main bot |
+| `approve` | `node`, `id`, `decision` (`allow`, `always`, `deny`), `message?` | answer an approval card |
+| `answer` | `node`, `id`, `answers` (question → label, labels or text) | answer a question card |
+| `profile_save` | `node`, `profile` (`persona`, `instructions`, `rules` [list], `avatar` {`shape`, `color`}) | |
+| `memory_get` | `node` | answered with `memory` |
+| `memory_save` | `node`, `text` | replace the agent's `memory.md` |
+| `routine_save` | `id?`, `routine` (below) | create (no `id`; `routine.owner` names the owner) or change |
+| `routine_toggle` | `id`, `enabled` | |
+| `routine_run` | `id` | fire now |
+| `routine_delete` | `id` | |
+| `task_close` | `id` | close a task by hand |
+| `open` | `node`, `before?`, `after?`, `from?` | a history page, answered with `history` |
+| `history_search` | `node`, `query` | answered with `history_hits` |
+| `compact` | `node` | compact the working context |
+| `theme` | `settings` (`theme`, `accent`, `stripe`, `default_engine`, `default_model`, `default_effort`) | |
+| `end_idle` | | end every idle agent |
+
+A `routine` object: `owner` (create only), `name?`, `prompt`, one trigger (`schedule`
+"0 8 * * 1-5" with `timezone?` and `flexible_minutes?`; `at` "2026-12-08 08:00"; `in_minutes`;
+`webhook: true`; or a full `trigger` object), `mode?` (`child`/`direct`), `quiet?`, `model?`,
+`project?`, `enabled?`, `expires?` or `expires_in_days?`. The same fields are accepted by
+the MCP `routine_create` tool.
+
+A minimal Bun script:
+
+```ts
+const ws = new WebSocket("ws://127.0.0.1:4810/ws");
+const pending = new Map<string, (m: any) => void>();
+ws.onmessage = (e) => {
+  const m = JSON.parse(e.data);
+  if (m.request_id != null) pending.get(String(m.request_id))?.(m);
+};
+let n = 0;
+const call = (op: object) =>
+  new Promise<any>((ok, fail) => {
+    const request_id = `r${++n}`;
+    pending.set(request_id, (m) => (m.type === "error" ? fail(new Error(m.text)) : ok(m)));
+    ws.send(JSON.stringify({ ...op, request_id }));
+  });
+await new Promise((r) => (ws.onopen = r));
+const { id } = await call({ op: "spawn", engine: "claude", title: "Ops bot", cwd: "/path/to/project" });
+await call({ op: "memory_save", node: id, text: "# Notes\n" });
+const r = await call({ op: "routine_save", routine: { owner: id, name: "Morning", schedule: "0 8 * * 1-5", prompt: "Check CI" } });
+console.log("agent", id, "routine", r.id);
+ws.close();
+```
+
+Bots inside the console use the MCP tools instead (below), which return ids directly.
+
 ## Latency (release build, Windows 11, mock engine, measured from a websocket client)
 
 Engine host + web server (the current layout; the web process can restart at any time):

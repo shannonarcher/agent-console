@@ -3,6 +3,17 @@
 All notable changes to Agent Console. Nightly builds are tagged `nightly-v<version>`
 on the `nightly` branch.
 
+## [0.1.4] - 2026-12-07 (nightly)
+
+### Added
+- Websocket ops accept an optional `request_id`. `spawn` replies `{"type":"created","kind":"agent","id",...}`,
+  `routine_save` replies `created` (new routine) or `saved` with the routine id, other ops
+  reply `ok`, and failures reply `error`, all echoing the request id (#8).
+
+### Docs
+- PROGRESS.md documents every websocket op for scripted setup, the routine fields and the
+  replies, with a short Bun example (#8).
+
 ## [0.1.3] - 2026-12-07 (nightly)
 
 ### Changed

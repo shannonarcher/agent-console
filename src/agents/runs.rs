@@ -484,10 +484,11 @@ push, merge or change a project's main checkout unless the routine says to. The 
     }
 
     /// The routine ops from the browser.
-    pub(super) fn routine_op(&mut self, client: &Client, op: ClientOp) -> Result<(), String> {
+    pub(super) fn routine_op(&mut self, client: &Client, op: ClientOp, request_id: Option<Value>) -> Result<(), String> {
         match op {
             ClientOp::RoutineSave { id, routine } => {
                 let spec = self.resolve_spec(spec_from(&routine)?)?;
+                let created = id.is_none();
                 let (r, secret) = match id {
                     Some(id) => self.routines.update(&id, spec)?,
                     None => {
@@ -504,6 +505,9 @@ push, merge or change a project's main checkout unless the routine says to. The 
                     let url = format!("{}/hooks/{}", self.hooks_base(), r.id);
                     client.send(&json!({"type": "routine_secret", "id": r.id, "secret": secret, "url": url}));
                 }
+                // the new (or saved) id, for scripts; the browser ignores it
+                let kind = if created { "created" } else { "saved" };
+                client.send(&json!({"type": kind, "kind": "routine", "id": r.id, "request_id": request_id}));
                 self.emit_routines();
             }
             ClientOp::RoutineToggle { id, enabled } => {

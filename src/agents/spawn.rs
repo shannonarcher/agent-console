@@ -16,7 +16,8 @@ use crate::workdir::{self, Workdir};
 /// Who to answer once the agent exists.
 pub(crate) enum SpawnReply {
     /// The browser: a toast, then the first prompt. `main`: it becomes the main bot.
-    Ui { client: Client, prompt: Option<String>, main: bool },
+    /// `request_id`: a script's tag, echoed in the `created` (or `error`) reply.
+    Ui { client: Client, prompt: Option<String>, main: bool, request_id: Option<Value> },
     /// An MCP `spawn_agent` call: the first prompt, then the node as the tool result.
     Mcp { prompt: Option<String>, reply: oneshot::Sender<Result<Value, String>> },
     /// An MCP `delegate` call: a reporting child gets the brief; the parent's chat gets a
@@ -237,8 +238,9 @@ impl Manager {
         self.emit_tree();
         self.start(&id, false);
         match req.reply {
-            SpawnReply::Ui { client, prompt, .. } => {
+            SpawnReply::Ui { client, prompt, request_id, .. } => {
                 client.send(&json!({"type": "toast", "level": "info", "text": format!("started {}", n.title)}));
+                client.send(&json!({"type": "created", "kind": "agent", "id": id, "request_id": request_id}));
                 if let Some(p) = prompt.filter(|p| !p.trim().is_empty()) {
                     if let Err(e) = self.send(&id, p.trim().to_string()) {
                         client.send(&json!({"type": "toast", "level": "error", "text": e}));
@@ -262,7 +264,12 @@ impl Manager {
 
 fn answer_err(reply: SpawnReply, e: String) {
     match reply {
-        SpawnReply::Ui { client, .. } => client.send(&json!({"type": "toast", "level": "error", "text": e})),
+        SpawnReply::Ui { client, request_id, .. } => {
+            client.send(&json!({"type": "toast", "level": "error", "text": e}));
+            if let Some(rid) = request_id {
+                client.send(&json!({"type": "error", "request_id": rid, "text": e}));
+            }
+        }
         SpawnReply::Mcp { reply, .. } | SpawnReply::Delegate { reply, .. } => {
             let _ = reply.send(Err(e));
         }
