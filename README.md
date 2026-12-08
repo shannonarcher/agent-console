@@ -28,7 +28,9 @@ processes with their own logins.
 
 ## Requirements
 
-- [Rust](https://rustup.rs) (stable, edition 2024)
+- [Rust](https://rustup.rs) 1.95 or newer (edition 2024). `rust-toolchain.toml` pins 1.95,
+  so rustup installs it automatically on the first build even if your default stable is
+  older; `cargo +stable build` uses your own toolchain instead
 - [Bun](https://bun.sh)
 - The [Claude Code](https://docs.claude.com/en/docs/claude-code) CLI, logged in, for real
   agents (the mock engine works without it)
