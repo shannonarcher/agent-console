@@ -248,6 +248,9 @@ pub struct EngineInfo {
     pub available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Provider credentials found in the console's environment (removed or in use).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// Client -> server operations.

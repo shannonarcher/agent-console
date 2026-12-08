@@ -3,6 +3,19 @@
 All notable changes to Agent Console. Nightly builds are tagged `nightly-v<version>`
 on the `nightly` branch.
 
+## [0.1.5] - 2026-12-07 (nightly)
+
+### Fixed
+- Engine processes no longer inherit provider credential or endpoint variables from the
+  shell that started the console. `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
+  `ANTHROPIC_BASE_URL`, the Bedrock/Vertex switches, `XAI_API_KEY` and similar are removed
+  from Claude and Grok sessions and from summary calls, so the CLI's own login is used (#5).
+
+### Added
+- `ENGINE_ENV_UNSET` sets which variables are removed (`default`, `none`, or names).
+- Engine info carries a `warning` when such a variable is set (removed, or still in use),
+  shown in the New dialog (#5).
+
 ## [0.1.4] - 2026-12-07 (nightly)
 
 ### Added

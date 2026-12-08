@@ -163,6 +163,99 @@ impl Handle {
     }
 }
 
+/// Provider credential and endpoint variables that would make an engine CLI bypass its own
+/// login (another account, billing or endpoint). Removed from engine processes by default.
+pub fn default_env_unset(engine: &str) -> &'static [&'static str] {
+    match engine {
+        "claude" => &[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_BEDROCK_BASE_URL",
+            "ANTHROPIC_VERTEX_BASE_URL",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+        ],
+        "grok" => &["XAI_API_KEY", "XAI_BASE_URL", "GROK_API_KEY", "GROK_BASE_URL"],
+        _ => &[],
+    }
+}
+
+/// Variables that change which credentials an engine uses but are kept by default (a
+/// long-lived token set up on purpose for headless use). Only reported, never removed
+/// unless ENGINE_ENV_UNSET names them.
+fn watched_env(engine: &str) -> &'static [&'static str] {
+    match engine {
+        "claude" => &["CLAUDE_CODE_OAUTH_TOKEN"],
+        _ => &[],
+    }
+}
+
+/// The variables removed from `engine`'s processes. `setting` is ENGINE_ENV_UNSET: unset
+/// means the engine's defaults; otherwise a comma or space separated list of names, where
+/// `default` stands for the defaults and `none` (or an empty value) removes nothing.
+pub fn env_unset(engine: &str, setting: Option<&str>) -> Vec<String> {
+    let Some(s) = setting else {
+        return default_env_unset(engine).iter().map(|v| v.to_string()).collect();
+    };
+    let mut out: Vec<String> = vec![];
+    for name in s.split([',', ' ', ';']).map(str::trim).filter(|n| !n.is_empty()) {
+        let names: Vec<String> = match name.to_ascii_lowercase().as_str() {
+            "none" => vec![],
+            "default" => default_env_unset(engine).iter().map(|v| v.to_string()).collect(),
+            _ => vec![name.to_string()],
+        };
+        for n in names {
+            if !out.iter().any(|o| o.eq_ignore_ascii_case(&n)) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+fn env_setting() -> Option<String> {
+    std::env::var("ENGINE_ENV_UNSET").ok()
+}
+
+fn env_present(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty())
+}
+
+/// Remove the credential variables (ENGINE_ENV_UNSET) from an engine process about to start.
+pub fn scrub_env(cmd: &mut tokio::process::Command, engine: &str) {
+    for v in env_unset(engine, env_setting().as_deref()) {
+        cmd.env_remove(v);
+    }
+}
+
+/// A plain-words warning for the engine list when the console's environment holds
+/// provider credentials: which ones are removed from sessions, and which ones sessions use.
+pub fn env_warning(engine: &str, setting: Option<&str>, present: impl Fn(&str) -> bool) -> Option<String> {
+    let unset = env_unset(engine, setting);
+    let removed: Vec<&str> = unset.iter().map(String::as_str).filter(|v| present(v)).collect();
+    let used: Vec<&str> = default_env_unset(engine)
+        .iter()
+        .chain(watched_env(engine))
+        .copied()
+        .filter(|v| present(v) && !unset.iter().any(|u| u.eq_ignore_ascii_case(v)))
+        .collect();
+    let label = Registry::label(engine);
+    let mut parts = vec![];
+    if !used.is_empty() {
+        parts.push(format!(
+            "{label} sessions use {} from the console's environment instead of the CLI login (add {} to ENGINE_ENV_UNSET to remove {}).",
+            used.join(", "),
+            if used.len() == 1 { "it" } else { "them" },
+            if used.len() == 1 { "it" } else { "them" }
+        ));
+    }
+    if !removed.is_empty() {
+        parts.push(format!("{} {} set where the console started; removed from {label} sessions, which use the CLI login (ENGINE_ENV_UNSET).", removed.join(", "), if removed.len() == 1 { "is" } else { "are" }));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
 /// Which engines are enabled and where their binaries are.
 #[derive(Clone, Debug)]
 pub struct Registry {
@@ -225,6 +318,7 @@ impl Registry {
                 default_model: Self::default_model(name).into(),
                 available,
                 note,
+                warning: env_warning(name, env_setting().as_deref(), env_present),
             });
         }
         out
@@ -344,5 +438,58 @@ pub fn content_text(c: &Value) -> String {
             .join("\n"),
         Value::Null => String::new(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_env_unset() {
+        assert!(env_unset("claude", None).contains(&"ANTHROPIC_API_KEY".to_string()));
+        assert!(env_unset("grok", None).contains(&"XAI_API_KEY".to_string()));
+        assert!(env_unset("mock", None).is_empty());
+        assert!(env_unset("claude", Some("")).is_empty());
+        assert!(env_unset("claude", Some("none")).is_empty());
+        assert_eq!(env_unset("claude", Some("FOO, BAR")), vec!["FOO", "BAR"]);
+        let d = env_unset("claude", Some("default,CLAUDE_CODE_OAUTH_TOKEN,anthropic_api_key"));
+        assert_eq!(d.len(), default_env_unset("claude").len() + 1, "{d:?}");
+        assert!(d.contains(&"CLAUDE_CODE_OAUTH_TOKEN".to_string()));
+    }
+
+    #[test]
+    fn engine_env_warnings() {
+        let set = |names: &'static [&'static str]| move |v: &str| names.contains(&v);
+        assert_eq!(env_warning("claude", None, set(&[])), None);
+        assert_eq!(env_warning("claude", None, set(&["OPENAI_API_KEY"])), None);
+        let w = env_warning("claude", None, set(&["ANTHROPIC_API_KEY"])).unwrap();
+        assert!(w.contains("ANTHROPIC_API_KEY is set") && w.contains("removed from Claude Code sessions"), "{w}");
+        // kept on purpose: reported as in use
+        let w = env_warning("claude", Some("none"), set(&["ANTHROPIC_BASE_URL"])).unwrap();
+        assert!(w.contains("use ANTHROPIC_BASE_URL") && !w.contains("removed"), "{w}");
+        let w = env_warning("claude", None, set(&["CLAUDE_CODE_OAUTH_TOKEN"])).unwrap();
+        assert!(w.contains("use CLAUDE_CODE_OAUTH_TOKEN"), "{w}");
+        let w = env_warning("grok", None, set(&["XAI_API_KEY", "XAI_BASE_URL"])).unwrap();
+        assert!(w.contains("XAI_API_KEY, XAI_BASE_URL are set"), "{w}");
+    }
+
+    #[tokio::test]
+    async fn scrubbed_from_processes() {
+        // the variable set for the console is gone in the child, others stay
+        let mut cmd = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", "echo [%XAI_API_KEY%] [%KEEP_ME%]"]);
+            c
+        } else {
+            let mut c = tokio::process::Command::new("sh");
+            c.args(["-c", "echo [${XAI_API_KEY:-%XAI_API_KEY%}] [$KEEP_ME]"]);
+            c
+        };
+        cmd.env("XAI_API_KEY", "secret").env("KEEP_ME", "yes");
+        scrub_env(&mut cmd, "grok");
+        let out = cmd.output().await.unwrap();
+        let s = String::from_utf8_lossy(&out.stdout);
+        assert!(s.contains("[%XAI_API_KEY%]") && s.contains("[yes]"), "{s}");
     }
 }

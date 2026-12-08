@@ -100,6 +100,8 @@ pub fn start(override_bin: Option<&str>, em: Emitter, opts: StartOpts) -> Handle
     }
     // Do not let a console that itself runs inside Claude Code confuse the child.
     cmd.env_remove("CLAUDECODE").env_remove("CLAUDE_CODE_ENTRYPOINT");
+    // Its own login, not provider keys from the shell that started the console.
+    super::scrub_env(&mut cmd, "claude");
     cmd.current_dir(&opts.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]
     {

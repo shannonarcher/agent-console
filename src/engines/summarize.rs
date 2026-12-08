@@ -57,6 +57,7 @@ impl Registry {
             }
             _ => return mock_summary(self.mock_step_ms, &job).await,
         };
+        super::scrub_env(&mut cmd, &job.engine);
         let _ = std::fs::create_dir_all(&job.cwd);
         cmd.current_dir(&job.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         #[cfg(windows)]

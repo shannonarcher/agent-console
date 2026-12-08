@@ -133,6 +133,8 @@ export interface EngineInfo {
   defaultModel: string;
   available: boolean;
   note?: string;
+  /** Provider credentials in the console environment: removed from sessions, or in use. */
+  warning?: string;
 }
 
 export interface ThemeSettings {

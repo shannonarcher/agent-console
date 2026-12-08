@@ -121,7 +121,7 @@ class GrokSession implements EngineSession {
     await this.request("initialize", {
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-      clientInfo: { name: "agent-console", version: "0.1.4" },
+      clientInfo: { name: "agent-console", version: "0.1.5" },
     });
     const base = { cwd: this.opts.cwd, mcpServers: [] };
     if (this.opts.resumeSessionId) {

@@ -106,7 +106,15 @@ side, default 4811; 0 picks a free port), `HOST_BIN`, `HOST_IDLE_EXIT_SECS` (hos
 after that long with no web server attached; 0 = never).
 
 No API keys are used or stored: the Claude and Grok CLIs run as child processes with
-their own logins. `POST /admin/shutdown` with header `x-console-admin: 1` stops the web
+their own logins. Provider credential and endpoint variables are removed from every engine
+process (sessions and summary calls), so a key or base URL exported in the launching shell
+cannot switch the account, billing or endpoint. Defaults: Claude `ANTHROPIC_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_BEDROCK_BASE_URL`,
+`ANTHROPIC_VERTEX_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`; Grok
+`XAI_API_KEY`, `XAI_BASE_URL`, `GROK_API_KEY`, `GROK_BASE_URL`. `ENGINE_ENV_UNSET` replaces
+the list (comma separated; `default` stands for the defaults, `none` removes nothing), e.g.
+`ENGINE_ENV_UNSET=default,CLAUDE_CODE_OAUTH_TOKEN`. The engine info (`hello.engines[].warning`,
+shown in the New dialog) says which of these are set and whether sessions use them. `POST /admin/shutdown` with header `x-console-admin: 1` stops the web
 server; add `x-console-scope: all` to end every agent and the host too (scripts only; a
 browser page cannot call it).
 

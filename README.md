@@ -24,7 +24,10 @@ chat. Children report up the tree, you can step into any of them, and a **routin
 - Backend in Rust (tokio + axum); UI in Solid + TypeScript.
 
 No API keys are used or stored by the console. The Claude and Grok CLIs run as child
-processes with their own logins.
+processes with their own logins: provider key and endpoint variables in the shell that
+starts the console (`ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `XAI_API_KEY`, ...) are removed
+from engine processes, and the New dialog warns when one is set. `ENGINE_ENV_UNSET` changes
+the list.
 
 ## Requirements
 
@@ -84,7 +87,8 @@ bun run e2e        # Playwright suite, only ever inside a locked-down Docker con
 
 Environment variables: `PORT` (4810), `HOST` (127.0.0.1), `STATE_DIR` (`state/`),
 `STATIC_DIR`, `AGENT_CWD` (default working directory for new agents), `ENGINES`
-(`claude,grok,mock`), `CLAUDE_BIN`, `GROK_BIN`, `IDLE_MINUTES`, `RUST_LOG`. See
+(`claude,grok,mock`), `CLAUDE_BIN`, `GROK_BIN`, `ENGINE_ENV_UNSET` (variables removed from engine processes; see
+below), `IDLE_MINUTES`, `RUST_LOG`. See
 [PROGRESS.md](PROGRESS.md) for the full list and for design notes on the engine host,
 reconnect protocol, routines and context compaction.
 

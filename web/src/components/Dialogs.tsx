@@ -282,6 +282,11 @@ export function Dialogs() {
           <div id="new-engine-note" class="hint">
             {note()}
           </div>
+          <Show when={eng()?.warning}>
+            <div id="new-engine-warning" class="hint warn">
+              {eng()?.warning}
+            </div>
+          </Show>
           <div class="dlg-actions">
             <button type="button" class="btn" data-close onClick={close}>
               Cancel
