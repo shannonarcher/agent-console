@@ -23,6 +23,7 @@ pub mod metrics;
 pub mod notify;
 pub mod protocol;
 pub mod routines;
+pub mod sections;
 pub mod server;
 pub mod skills;
 pub mod store;

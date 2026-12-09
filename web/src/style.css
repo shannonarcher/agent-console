@@ -247,6 +247,50 @@ html:not(.stripe) .node:not(.active):hover .avatar { filter: grayscale(0.3) opac
 .node .actions .restore { height: 20px; font-size: 11px; padding: 0 6px; }
 .node .actions .restore:hover { background: var(--bg-active); }
 
+/* ---------- sections: the user's groups between Pinned and Projects ---------- */
+#tree-sections { padding-top: 0; }
+.section { padding-top: 8px; }
+.sec-head {
+  position: relative; height: var(--row-h); display: flex; align-items: center; gap: 4px; padding: 0 10px 0 4px;
+  font-size: 12px; color: var(--text-muted); cursor: pointer; user-select: none; outline: none; white-space: nowrap;
+}
+.sec-head:hover { color: var(--text); }
+.sec-head:focus-visible { box-shadow: inset 0 0 0 1px var(--accent); }
+.sec-head .chev { width: 16px; height: 16px; flex: none; display: grid; place-items: center; color: var(--icon-muted); }
+.sec-head .chev svg { width: 10px; height: 10px; transition: transform var(--t-fast) var(--ease); }
+.sec-head .chev.open svg { transform: rotate(90deg); }
+.sec-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sec-count { flex: none; font-size: 11px; color: var(--text-placeholder); padding-right: 2px; }
+.sec-head .actions {
+  position: absolute; right: 0; top: 0; bottom: 0; display: flex; align-items: center; padding: 0 6px 0 12px;
+  opacity: 0; pointer-events: none; background: linear-gradient(to right, transparent, var(--bg-panel) 10px);
+}
+.sec-head:hover .actions, .sec-head:focus-within .actions { opacity: 1; pointer-events: auto; }
+.sec-head.editing .actions, .sec-head.editing .sec-count { display: none; }
+.sec-head .actions .icon-btn { width: 20px; height: 20px; }
+.sec-head .actions .icon-btn:hover { background: var(--bg-active); }
+.sec-input {
+  flex: 1; min-width: 0; height: 20px; padding: 0 4px; margin-left: -4px; font: inherit; font-size: 12px; color: var(--text);
+  background: var(--bg-block); border: 1px solid var(--accent); border-radius: var(--radius-sm); outline: none;
+}
+.sec-empty { user-select: none; height: var(--row-h); display: flex; align-items: center; padding: 0 12px 0 26px; font-size: 12px; color: var(--text-placeholder); }
+/* drag and drop: the dragged row or section dims, a 2px accent line marks the drop */
+body.dragging, body.dragging * { cursor: grabbing !important; user-select: none; }
+body.dragging #tree .node:hover, body.dragging #tree .folder-row:hover { background: transparent; }
+body.dragging #tree .node.active { background: var(--bg-selected); }
+.tl.dragging, .section.dragging { opacity: 0.4; }
+.section.drop-into > .sec-head { color: var(--text); }
+.section.drop-into > .sec-body > .sec-empty { color: var(--text-muted); }
+.drop-line { position: fixed; height: 2px; margin-top: -1px; background: var(--accent); border-radius: 1px; pointer-events: none; z-index: 40; }
+/* menus: a flyout to the right of "Move to section", the current choice ticked */
+.menu .item .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.menu .item .sub-chev { display: inline-grid; place-items: center; color: var(--icon-muted); }
+.menu .item .sub-chev svg { width: 11px; height: 11px; }
+.menu .item.has-sub[aria-expanded="true"] { background: var(--bg-hover); }
+.menu .item.current, .menu .item.current svg { color: var(--text-muted); }
+.menu.submenu { position: absolute; left: calc(100% - 4px); min-width: 180px; max-width: 280px; }
+.menu.submenu.left { left: auto; right: calc(100% - 4px); }
+
 .side-foot { padding: 0 8px 0 12px; gap: 6px; border-top: 1px solid var(--line); font-size: 12.5px; }
 .side-foot .user-av { width: 16px; height: 16px; font-size: 9px; }
 .user-name { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

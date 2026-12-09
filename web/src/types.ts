@@ -264,8 +264,14 @@ export interface Ev {
   [k: string]: unknown;
 }
 
+/** A sidebar section (src/sections.rs): top-level agent ids in the user's order. */
+export interface Section { id: string; name: string; collapsed: boolean; agents: string[] }
+/** Sections in order, and the order of the top-level agents in no section. */
+export interface Layout { sections: Section[]; order: string[]; next?: number }
+
 export type ServerMsg = { s?: number } & (
-  | { type: "hello"; tree: TreeNode[]; engines: EngineInfo[]; cwd: string; theme: ThemeSettings; routines?: Routine[]; tasks?: Task[]; notify?: NotifySettings; health?: EngineHealth[]; skills?: Skill[] }
+  | { type: "hello"; tree: TreeNode[]; engines: EngineInfo[]; cwd: string; theme: ThemeSettings; routines?: Routine[]; tasks?: Task[]; notify?: NotifySettings; health?: EngineHealth[]; skills?: Skill[]; layout?: Layout }
+  | { type: "layout"; layout: Layout }
   | { type: "skills"; skills: Skill[] }
   | { type: "cleanup_preview"; items: CleanupItem[] }
   | ({ type: "update_status" } & UpdateStatus)

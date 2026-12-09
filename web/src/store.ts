@@ -11,11 +11,20 @@
 //   only moves the cached element into #log and asks the server for newer events.
 import { batch, createSignal, type Accessor, type Setter } from "solid-js";
 import { createStore, reconcile, type SetStoreFunction } from "solid-js/store";
-import type { CleanupItem, EngineHealth, EngineInfo, Ev, NotifySettings, Routine, SearchHit, ServerMsg, Skill, Task, ThemeSettings, TreeNode, UpdateStatus } from "./types";
+import type { CleanupItem, EngineHealth, EngineInfo, Ev, Layout, NotifySettings, Routine, SearchHit, ServerMsg, Skill, Task, ThemeSettings, TreeNode, UpdateStatus } from "./types";
 import { contrast, luminance, parseColor, themeId } from "./themes";
 
 // ---------- tree, engines, settings ----------
 export const [tree, setTree] = createStore<{ nodes: Record<string, TreeNode>; order: string[] }>({ nodes: {}, order: [] });
+/** Sidebar sections and the manual agent order (host state; `layout` frames keep every tab in step). */
+export const [layout, setLayoutStore] = createStore<Layout>({ sections: [], order: [] });
+const setLayout = (l: Layout | undefined) => {
+  if (!l) return;
+  batch(() => {
+    setLayoutStore("sections", reconcile(l.sections, { key: "id" }));
+    setLayoutStore("order", reconcile(l.order));
+  });
+};
 export const [engines, setEngines] = createSignal<EngineInfo[]>([]);
 export const [cwd, setCwd] = createSignal("");
 export const [theme, setThemeState] = createSignal<ThemeSettings>({ theme: "system", accent: null, stripe: false });
@@ -384,6 +393,9 @@ function applyNow(msg: ServerMsg) {
     case "health":
       setHealth(msg.engines);
       break;
+    case "layout":
+      setLayout(msg.layout);
+      break;
     case "tasks":
       setTasks(msg.tasks);
       break;
@@ -419,6 +431,7 @@ function applyNow(msg: ServerMsg) {
         setTasks(msg.tasks ?? []);
         setSkills(msg.skills ?? []);
         setTreeFrom(msg.tree);
+        setLayout(msg.layout);
         setEngines(msg.engines);
         setCwd(msg.cwd);
         if (msg.notify) setNotifySettings(msg.notify);

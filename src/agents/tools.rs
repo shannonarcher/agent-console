@@ -242,6 +242,7 @@ impl Manager {
             "message_child" | "stop_child" | "resume_child" | "list_projects" => self.child_call(caller, tool, args),
             "task_create" | "task_update" | "task_list" | "inspect_child" | "redirect_child" => self.task_call(caller, tool, args),
             "list_skills" | "load_skill" | "save_skill" | "delete_skill" => self.skill_call(caller, tool, args),
+            "list_sections" | "section_create" | "section_rename" | "section_delete" | "move_to_section" | "reorder_sections" => self.layout_call(tool, args),
             "open_draft_pr" => Err("open_draft_pr is answered when the close-out is done".into()),
             "archive_finished" => Err("archive_finished is answered when its checks are done".into()),
             "history_read" => {

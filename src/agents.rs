@@ -22,6 +22,7 @@ mod cleanup;
 mod compact;
 mod delegate;
 mod prflow;
+mod layout;
 mod profile;
 mod runs;
 mod skillflow;
@@ -383,6 +384,7 @@ impl Manager {
             "notify": self.notify.public_json(),
             "health": self.health,
             "skills": self.skills_json(),
+            "layout": self.store.tree.layout,
         })
     }
 
@@ -477,8 +479,13 @@ impl Manager {
         self.notify("needs_you", format!("\"{title}\" needs you"), what.to_string(), Some(id));
     }
 
+    /// The whole tree; the sidebar layout follows when the change moved, added or removed
+    /// a top-level agent.
     fn emit_tree(&mut self) {
         self.emit(json!({"type": "tree", "tree": self.store.tree.nodes}));
+        if self.store.normalize_layout() {
+            self.emit_layout();
+        }
     }
 
     fn emit_node(&mut self, id: &str) {
@@ -528,14 +535,15 @@ impl Manager {
     // ---- client ops ----
     fn on_op(&mut self, client: &Client, op: ClientOp, request_id: Option<Value>) -> Result<(), String> {
         match op {
-            ClientOp::Spawn { parent, engine, model, effort, title, cwd, mode, prompt, profile, main, git_init } => {
+            ClientOp::Spawn { parent, engine, model, effort, title, cwd, mode, prompt, profile, main, git_init, section } => {
                 if let Some(p) = &profile {
                     Self::valid_profile(p)?;
                 }
                 if main && parent.is_some() {
                     return Err("only a top-level agent can be the main bot".into());
                 }
-                let reply = spawn::SpawnReply::Ui { client: client.clone(), prompt, main, request_id };
+                let section = section.filter(|_| parent.is_none() && !main);
+                let reply = spawn::SpawnReply::Ui { client: client.clone(), prompt, main, request_id, section };
                 self.begin_spawn(parent, &engine, model, effort, title, cwd, git_init.unwrap_or(true), mode, None, profile, reply);
             }
             ClientOp::HistorySearch { node, query } => {
@@ -565,6 +573,12 @@ impl Manager {
             op @ (ClientOp::SkillGet { .. } | ClientOp::SkillSave { .. } | ClientOp::SkillDelete { .. }) => self.skill_op(client, op)?,
             op @ (ClientOp::UpdateGet | ClientOp::UpdateSettings { .. } | ClientOp::UpdateCheck | ClientOp::UpdateInstall) => self.update_op(client, op)?,
             op @ (ClientOp::CleanupPreview | ClientOp::CleanupApply { .. } | ClientOp::ArchiveDone { .. }) => self.cleanup_op(client, op)?,
+            op @ (ClientOp::SectionCreate { .. }
+            | ClientOp::SectionRename { .. }
+            | ClientOp::SectionCollapse { .. }
+            | ClientOp::SectionDelete { .. }
+            | ClientOp::SectionMove { .. }
+            | ClientOp::AgentMove { .. }) => self.layout_op(op)?,
             ClientOp::Redirect { node, brief } => {
                 let brief = brief.trim().to_string();
                 if brief.is_empty() {

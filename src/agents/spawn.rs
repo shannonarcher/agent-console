@@ -17,7 +17,8 @@ use crate::workdir::{self, Workdir};
 pub(crate) enum SpawnReply {
     /// The browser: a toast, then the first prompt. `main`: it becomes the main bot.
     /// `request_id`: a script's tag, echoed in the `created` (or `error`) reply.
-    Ui { client: Client, prompt: Option<String>, main: bool, request_id: Option<Value> },
+    /// `section`: the sidebar section a new top-level agent goes into.
+    Ui { client: Client, prompt: Option<String>, main: bool, request_id: Option<Value>, section: Option<String> },
     /// An MCP `spawn_agent` call: the first prompt, then the node as the tool result.
     Mcp { prompt: Option<String>, reply: oneshot::Sender<Result<Value, String>> },
     /// An MCP `delegate` call: a reporting child gets the brief; the parent's chat gets a
@@ -237,7 +238,18 @@ impl Manager {
         }
         self.store.add(n.clone());
         self.agent_count.store(self.store.tree.nodes.len(), Ordering::Relaxed);
+        let mut placed = false;
+        if let SpawnReply::Ui { section: Some(s), .. } = &req.reply {
+            if crate::sections::placeable(&n) {
+                // a section deleted meanwhile: the agent just lands unsectioned
+                placed = self.store.tree.layout.place(&id, Some(s), crate::sections::Pos::End).is_ok();
+            }
+        }
         self.emit_tree();
+        if placed {
+            self.store.mark_dirty();
+            self.emit_layout();
+        }
         self.start(&id, false);
         match req.reply {
             SpawnReply::Ui { client, prompt, request_id, .. } => {

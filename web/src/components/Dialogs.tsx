@@ -70,6 +70,8 @@ const [engineName, setEngineName] = createSignal("");
 const [confirm, setConfirm] = createSignal({ title: "Are you sure?", text: "" });
 let confirmOk: () => void = () => {};
 const [newParent, setNewParent] = createSignal<string | null>(null);
+/** A new top-level agent started from a section header goes into that section. */
+const [newSection, setNewSection] = createSignal<string | null>(null);
 /** The avatar picked in the New dialog (null: the agent's default one). */
 const [newAvatar, setNewAvatar] = createSignal<Avatar | null>(null);
 let newProfile!: HTMLDetailsElement;
@@ -99,10 +101,11 @@ function syncEngine(parentId: string | null) {
     parent && parent.engine === e?.name ? parent.model : e && e.name === t.default_engine && t.default_model ? t.default_model : e?.defaultModel || "";
 }
 
-export function openNewDialog(parentId: string | null) {
+export function openNewDialog(parentId: string | null, section?: { id: string; name: string }) {
   const parent = parentId ? tree.nodes[parentId] : null;
   setNewParent(parentId);
-  setNewTitle(parent ? `New child of "${parent.title}"` : "New agent");
+  setNewSection(parent ? null : section?.id ?? null);
+  setNewTitle(parent ? `New child of "${parent.title}"` : section ? `New agent in "${section.name}"` : "New agent");
   const t = theme();
   const preferred =
     parent?.engine ||
@@ -119,7 +122,7 @@ export function openNewDialog(parentId: string | null) {
   setIsChild(!!parent);
   // a top-level agent is the main bot by default only while there is none
   const main = formNew.elements.namedItem("main") as HTMLInputElement | null;
-  if (main) main.checked = !tree.order.some((id) => tree.nodes[id]?.main);
+  if (main) main.checked = !section && !tree.order.some((id) => tree.nodes[id]?.main);
   el("cwd").value = parent ? "" : lastProject();
   const gitInit = formNew.elements.namedItem("git_init") as HTMLInputElement | null;
   if (gitInit) gitInit.checked = true;
@@ -337,6 +340,7 @@ export function Dialogs() {
               prompt: el("prompt").value.trim(),
               main: !newParent() && !!el("main")?.checked,
               git_init: !!el("git_init")?.checked,
+              ...(newSection() ? { section: newSection() } : {}),
             });
             if (!newParent() && el("cwd").value.trim()) {
               try {

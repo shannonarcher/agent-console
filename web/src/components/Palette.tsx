@@ -1,10 +1,10 @@
 // Ctrl+K: a Delta-style palette over the agents (open one) and a few console commands.
 // Fuzzy subsequence match; matched characters are shown in full text colour.
 import { createSignal, For, Show } from "solid-js";
-import { openNode, send, tree } from "../store";
+import { current, layout, openNode, send, tree } from "../store";
 import { openNewDialog, openSettings } from "./Dialogs";
 import { openCleanup } from "./Cleanup";
-import { setSideOpen, sideOpen } from "./Sidebar";
+import { deleteSection, setSideOpen, sideOpen, startNewSection, startRenameSection, view } from "./Sidebar";
 import { Icon, type IconName } from "./icons";
 import { AgentAvatar, avatarOf } from "./Profile";
 
@@ -47,7 +47,27 @@ function commands(): Item[] {
     { key: "c:cleanup", group: "Commands", label: "Clean up finished", icon: "sweep", run: openCleanup },
     { key: "c:idle", group: "Commands", label: "End all idle agents", icon: "broom", run: () => send({ op: "end_idle" }) },
     { key: "c:side", group: "Commands", label: sideOpen() ? "Hide the agent list" : "Show the agent list", icon: "sidebar", run: () => setSideOpen(!sideOpen()) },
+    { key: "c:section", group: "Commands", label: "New section", icon: "folder-plus", run: () => startNewSection() },
   ];
+}
+
+/** Section commands, offered once something is typed: move the open agent, rename, delete. */
+function sectionCommands(): Item[] {
+  const out: Item[] = [];
+  const n = current() ? tree.nodes[current()!] : undefined;
+  if (n && !n.parent && !n.main && !n.readonly && !n.archived) {
+    const here = view().inSection.get(n.id) ?? null;
+    for (const s of layout.sections)
+      if (s.id !== here)
+        out.push({ key: "m:" + s.id, group: "Commands", label: `Move to section: ${s.name}`, sub: n.title, icon: "folder", run: () => send({ op: "agent_move", node: n.id, section: s.id }) });
+    if (here) out.push({ key: "m:none", group: "Commands", label: "Move to section: No section", sub: n.title, icon: "x", run: () => send({ op: "agent_move", node: n.id, section: null }) });
+    out.push({ key: "m:new", group: "Commands", label: "Move to a new section…", sub: n.title, icon: "folder-plus", run: () => startNewSection(n.id) });
+  }
+  for (const s of layout.sections) {
+    out.push({ key: "r:" + s.id, group: "Commands", label: `Rename section: ${s.name}`, icon: "pencil", run: () => startRenameSection(s.id) });
+    out.push({ key: "d:" + s.id, group: "Commands", label: `Delete section: ${s.name}`, icon: "trash", run: () => deleteSection(s) });
+  }
+  return out;
 }
 
 function items(): Item[] {
@@ -55,10 +75,9 @@ function items(): Item[] {
     .map((id) => tree.nodes[id])
     .filter((n) => n && !n.archived)
     .map((n) => ({ key: "a:" + n.id, group: "Agents" as const, label: n.title, sub: base(n.project || n.cwd || ""), agent: n.id, run: () => openNode(n.id) }));
-  const all = [...agents, ...commands()];
   const query = q().trim();
-  if (!query) return all.slice(0, 40);
-  return all.filter((i) => fuzzy(i.label, query)).slice(0, 40);
+  if (!query) return [...agents, ...commands()].slice(0, 40);
+  return [...agents, ...commands(), ...sectionCommands()].filter((i) => fuzzy(i.label, query)).slice(0, 40);
 }
 
 function Label(p: { text: string }) {

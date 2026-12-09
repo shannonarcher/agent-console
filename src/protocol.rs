@@ -192,11 +192,14 @@ pub struct TreeFile {
     pub next_agent: u64,
     #[serde(rename = "nextSub", default = "one")]
     pub next_sub: u64,
+    /// Sidebar sections and the manual order of top-level agents (sections.rs).
+    #[serde(default)]
+    pub layout: crate::sections::Layout,
 }
 
 impl Default for TreeFile {
     fn default() -> Self {
-        TreeFile { nodes: vec![], next_agent: 1, next_sub: 1 }
+        TreeFile { nodes: vec![], next_agent: 1, next_sub: 1, layout: Default::default() }
     }
 }
 
@@ -298,6 +301,9 @@ pub enum ClientOp {
         /// as a plain folder.
         #[serde(default)]
         git_init: Option<bool>,
+        /// Put the new top-level agent in this sidebar section.
+        #[serde(default)]
+        section: Option<String>,
     },
     /// Mark (or unmark) a top-level agent as the main bot.
     SetMain { node: String, main: bool },
@@ -362,6 +368,15 @@ pub enum ClientOp {
     /// Stop a child and give it a replacement brief (a PR card's "ask to revise").
     Redirect { node: String, brief: String },
     EndIdle,
+    /// Sidebar sections (sections.rs). `node`: move that agent into the new section.
+    SectionCreate { name: String, #[serde(default)] node: Option<String>, #[serde(default)] index: Option<usize> },
+    SectionRename { id: String, name: String },
+    SectionCollapse { id: String, collapsed: bool },
+    SectionDelete { id: String },
+    SectionMove { id: String, index: usize },
+    /// Move a top-level agent into a section (None: no section), before `before` (an agent
+    /// id in that list), else at `index`, else at the end.
+    AgentMove { node: String, #[serde(default)] section: Option<String>, #[serde(default)] before: Option<String>, #[serde(default)] index: Option<usize> },
     /// A client-side timing sample (tab switch etc.) for /metrics.
     Perf { name: String, ms: f64 },
 }

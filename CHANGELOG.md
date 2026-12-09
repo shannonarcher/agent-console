@@ -3,6 +3,18 @@
 All notable changes to Agent Console. Nightly builds are tagged `nightly-v<version>`
 on the `nightly` branch.
 
+## [0.1.16] - 2026-12-09 (nightly)
+
+### Added
+- **Sidebar sections.** Organise top-level agents into named sections in the sidebar. Create,
+  rename, collapse, reorder and delete sections; deleting a section never deletes its agents,
+  which fall back to the ungrouped list. Move an agent with drag and drop, the right-click
+  "Move to section" menu, or the Ctrl+K palette, and choose a section in the New agent dialog.
+  Child agents stay with their parent (there are no nested sections or grandchildren). The
+  layout is saved by the engine host, so it survives restarts and browser reloads, and Main
+  can organise agents into sections through MCP tools. The `spawn` websocket op takes an
+  optional `section`.
+
 ## [0.1.15] - 2026-12-09 (nightly)
 
 ### Changed

@@ -79,6 +79,10 @@ impl Store {
             n.status = "ended".into();
             dirty |= n.ensure_profile();
         }
+        // a section may name an agent deleted while the console was down
+        let nodes = std::mem::take(&mut tree.nodes);
+        dirty |= tree.layout.normalize(&nodes);
+        tree.nodes = nodes;
         let mut gone = HashMap::new();
         if let Ok(rd) = fs::read_dir(dir.join("archived")) {
             for e in rd.flatten() {
@@ -102,6 +106,18 @@ impl Store {
     pub fn get_mut(&mut self, id: &str) -> Option<&mut TreeNode> {
         self.dirty = true;
         self.tree.nodes.iter_mut().find(|n| n.id == id)
+    }
+
+    /// Brings the sidebar layout in line with the tree (sections.rs). True if it changed.
+    pub fn normalize_layout(&mut self) -> bool {
+        let changed = self.tree.layout.normalize(&self.tree.nodes);
+        self.dirty |= changed;
+        changed
+    }
+
+    /// Marks the tree (and its layout) as needing a save.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
     }
 
     pub fn new_id(&mut self, sub: bool) -> String {

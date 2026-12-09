@@ -584,9 +584,11 @@ test("ui pass: long answer, composer draft, rail, context menu, model select", a
   await row.click({ button: "right" });
   const menu = page.locator(".menu[role=menu]");
   await expect(menu).toBeVisible();
-  // a top-level agent also offers the main bot role
-  await expect(menu.getByRole("menuitem")).toHaveCount(7);
+  // a top-level agent also offers the main bot role and Move to section (alone in its
+  // folder, so no Move up / Move down)
+  await expect(menu.getByRole("menuitem")).toHaveCount(8);
   await expect(menu.getByRole("menuitem", { name: /main bot/ })).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: "Move to section" })).toBeVisible();
   await page.screenshot({ path: `${SHOT}/17-context-menu.png`, animations: "disabled" });
   await page.keyboard.press("Escape");
   await expect(menu).toBeHidden();
