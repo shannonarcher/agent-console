@@ -2,19 +2,21 @@
 // order that matters (needs you first), and recently closed ones. Pure, so bun tests it.
 import type { Task, TreeNode } from "./types";
 
-export const OPEN = new Set(["queued", "working", "needs_you"]);
+/** Not closed: at work, waiting on the user, or a draft PR waiting for review. */
+export const OPEN = new Set(["queued", "working", "needs_you", "review"]);
 export const isOpen = (t: Task) => OPEN.has(t.status);
 
 export const STATUS_LABEL: Record<string, string> = {
   queued: "queued",
   working: "working",
   needs_you: "needs you",
+  review: "in review",
   done: "done",
   failed: "failed",
   stopped: "stopped",
 };
 
-const RANK: Record<string, number> = { needs_you: 0, working: 1, queued: 2 };
+const RANK: Record<string, number> = { needs_you: 0, working: 1, queued: 2, review: 3 };
 /** How long closed tasks stay in the panel's "recently closed" list. */
 export const RECENT_MS = 24 * 3600 * 1000;
 
@@ -37,11 +39,16 @@ export function tasksOf(all: Task[], nodes: Record<string, TreeNode | undefined>
   return { open, closed };
 }
 
-/** "3 open · 1 needs you" for the status line; empty when nothing is open. */
+/** "3 open · 1 needs you · 1 in review" for the status line; empty when nothing is open. */
 export function statusLine(open: Task[]): string {
   if (!open.length) return "";
   const needs = open.filter((t) => t.status === "needs_you").length;
-  return `${open.length} open` + (needs ? ` · ${needs} need${needs === 1 ? "s" : ""} you` : "");
+  const review = open.filter((t) => t.status === "review").length;
+  const active = open.length - review;
+  const parts = active ? [`${active} open`] : [];
+  if (needs) parts.push(`${needs} need${needs === 1 ? "s" : ""} you`);
+  if (review) parts.push(`${review} in review`);
+  return parts.join(" · ");
 }
 
 /** "45s", "12m", "3h", "2d" since `ms`. */

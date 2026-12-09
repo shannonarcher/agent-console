@@ -1,11 +1,38 @@
 // Native <dialog> elements, as in the vanilla app (showModal gives focus trapping,
 // Escape to close and inert background for free).
 import { createSignal, For, Show } from "solid-js";
-import { accentWarn, engines, expectNewAgent, health, notifySettings, send, setTheme, theme, tree } from "../store";
+import { accentWarn, appliedTheme, engines, expectNewAgent, health, notifySettings, send, setTheme, setUserName, theme, tree, userName } from "../store";
 import { ago } from "../routines";
-import { swatchColor, themeId, THEMES } from "../themes";
+import { swatchColor, THEMES } from "../themes";
 import type { Avatar } from "../types";
 import { AvatarPicker, rulesOf } from "./Profile";
+import { UpdatesSection } from "./Updates";
+import { Icon } from "./icons";
+
+const SECTIONS: [string, string][] = [
+  ["set-general", "General"],
+  ["set-appearance", "Appearance"],
+  ["set-agents", "New agents"],
+  ["set-finished", "Finished children"],
+  ["set-engines", "Engines"],
+  ["set-notify", "Notifications"],
+  ["set-updates", "Updates"],
+];
+
+/** The settings search: rows whose text does not match are hidden (sections with none left too). */
+function filterSettings(q: string) {
+  const needle = q.trim().toLowerCase();
+  for (const sec of dlgSettings.querySelectorAll<HTMLElement>(".set-sec")) {
+    let any = false;
+    const title = sec.querySelector("h3")?.textContent?.toLowerCase() ?? "";
+    for (const row of sec.querySelectorAll<HTMLElement>(".set-row")) {
+      const hit = !needle || title.includes(needle) || (row.textContent ?? "").toLowerCase().includes(needle);
+      row.hidden = !hit;
+      any ||= hit;
+    }
+    sec.hidden = !any && !!needle && !title.includes(needle) && !(sec.textContent ?? "").toLowerCase().includes(needle);
+  }
+}
 
 let dlgNew!: HTMLDialogElement;
 let formNew!: HTMLFormElement;
@@ -115,6 +142,7 @@ export function openSettings() {
   const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim();
   const input = dlgSettings.querySelector<HTMLInputElement>("#set-accent")!;
   if (/^#[0-9a-f]{6}$/i.test(accent)) input.value = accent;
+  send({ op: "update_get" });
   dlgSettings.showModal();
 }
 
@@ -149,50 +177,49 @@ function EngineHealthList() {
     return !!h && (h.logged_in === false || !!h.error || (!!h.expires && h.expires - Date.now() < 3 * 86_400_000));
   };
   return (
-    <Show when={list().length}>
-      <div id="engine-health">
-        <div class="sec">Engines</div>
-        <For each={list()}>
-          {(e) => (
-            <div class="eng-health" data-engine={e.name}>
-              <div class="eng-line">
-                <b>{e.label}</b>
-                <span class={"hint" + (bad(e.name) ? " warn" : "")}>{e.available ? login(e.name) : "CLI not found"}</span>
-              </div>
-              <Show when={expiry(of(e.name))}>
-                <div class={"hint" + (bad(e.name) ? " warn" : "")}>{expiry(of(e.name))}</div>
-              </Show>
-              <Show when={of(e.name)?.connectors?.length}>
-                <div class="eng-conns">
-                  <For each={of(e.name)!.connectors!}>
-                    {(c) => (
-                      <span class={"pill " + (c.state === "ok" ? "done" : c.state === "needs_auth" || c.state === "failed" ? "failed" : "")} title={c.status}>
-                        {c.name}
-                        {c.state === "ok" ? "" : ` · ${c.status}`}
-                      </span>
-                    )}
-                  </For>
-                </div>
-              </Show>
-              <Show when={of(e.name)?.note}>
-                <div class="hint">{of(e.name)!.note}</div>
-              </Show>
-              <Show when={e.warning}>
-                <div class="hint warn">{e.warning}</div>
-              </Show>
-              <Show when={of(e.name)}>
-                <div class="hint">{`checked ${ago(of(e.name)!.checked)}`}</div>
-              </Show>
+    <div id="engine-health">
+      <For each={list()} fallback={<p class="hint">No engine CLIs configured.</p>}>
+        {(e) => (
+          <div class="eng-health" data-engine={e.name}>
+            <div class="eng-line">
+              <b>{e.label}</b>
+              <span class={"hint" + (bad(e.name) ? " warn" : "")}>{e.available ? login(e.name) : "CLI not found"}</span>
             </div>
-          )}
-        </For>
-        <div class="dlg-actions">
-          <button type="button" class="btn small" id="btn-health-check" onClick={() => send({ op: "health_check" })}>
-            Check now
-          </button>
-        </div>
+            <Show when={expiry(of(e.name))}>
+              <div class={"hint" + (bad(e.name) ? " warn" : "")}>{expiry(of(e.name))}</div>
+            </Show>
+            <Show when={of(e.name)?.connectors?.length}>
+              <div class="eng-conns">
+                <For each={of(e.name)!.connectors!}>
+                  {(c) => (
+                    <span class={"pill " + (c.state === "ok" ? "done" : c.state === "needs_auth" || c.state === "failed" ? "failed" : "")} title={c.status}>
+                      {c.name}
+                      {c.state === "ok" ? "" : ` · ${c.status}`}
+                    </span>
+                  )}
+                </For>
+              </div>
+            </Show>
+            <Show when={of(e.name)?.note}>
+              <div class="hint">{of(e.name)!.note}</div>
+            </Show>
+            <Show when={e.warning}>
+              <div class="hint warn">{e.warning}</div>
+            </Show>
+            <Show when={of(e.name)}>
+              <div class="hint">{`checked ${ago(of(e.name)!.checked)}`}</div>
+            </Show>
+          </div>
+        )}
+      </For>
+      <div class="set-acts">
+        <span class="hint">Login and connectors are checked on start and every hour.</span>
+        <span class="grow" />
+        <button type="button" class="btn small" id="btn-health-check" onClick={() => send({ op: "health_check" })}>
+          Check now
+        </button>
       </div>
-    </Show>
+    </div>
   );
 }
 
@@ -204,55 +231,66 @@ function Notifications() {
   const save = (s: Record<string, unknown>) => send({ op: "notify_save", settings: s });
   return (
     <div id="notify-settings">
-      <div class="sec">Notifications</div>
-      <label class="check">
-        <input type="checkbox" id="notify-desktop" checked={n().desktop} onChange={(e) => save({ desktop: e.currentTarget.checked })} /> Desktop notification
+      <label class="set-row">
+        <span class="set-text">
+          <span class="set-label">Desktop notification</span>
+          <span class="set-desc">An OS notification on the machine running the console.</span>
+        </span>
+        <input type="checkbox" class="switch-input" id="notify-desktop" checked={n().desktop} onChange={(e) => save({ desktop: e.currentTarget.checked })} />
       </label>
-      <div class="row2">
-        <label>
-          Webhook URL{" "}
-          <input
-            ref={url}
-            id="notify-webhook"
-            type="text"
-            inputmode="url"
-            autocomplete="off"
-            spellcheck={false}
-            placeholder={n().webhook ? `saved: ${n().webhook}` : "https://hooks.slack.com/services/..."}
-          />
+      <div class="set-row col">
+        <label class="set-text" for="notify-webhook">
+          <span class="set-label">Webhook URL</span>
+          <span class="set-desc">
+            Gets a JSON POST with a one-line summary and a link to the chat (Slack and Discord read it as is). Kept on this machine and not shown again.
+          </span>
         </label>
-      </div>
-      <div class="dlg-actions notify-acts">
-        <button
-          type="button"
-          class="btn small"
-          id="btn-notify-save"
-          onClick={() => {
-            if (url.value.trim()) save({ webhook: url.value.trim() });
-            url.value = "";
-          }}
-        >
-          Save URL
-        </button>
-        <Show when={n().webhook}>
-          <button type="button" class="btn small ghost" onClick={() => save({ webhook: "" })}>
-            Remove URL
+        <input
+          ref={url}
+          id="notify-webhook"
+          type="text"
+          inputmode="url"
+          autocomplete="off"
+          spellcheck={false}
+          placeholder={n().webhook ? `saved: ${n().webhook}` : "https://hooks.slack.com/services/..."}
+        />
+        <div class="set-acts notify-acts">
+          <button
+            type="button"
+            class="btn small"
+            id="btn-notify-save"
+            onClick={() => {
+              if (url.value.trim()) save({ webhook: url.value.trim() });
+              url.value = "";
+            }}
+          >
+            Save URL
           </button>
-        </Show>
-        <span class="grow" />
-        <button type="button" class="btn small" id="btn-notify-test" disabled={!n().desktop && !n().webhook} onClick={() => send({ op: "notify_test" })}>
-          Send a test
-        </button>
+          <Show when={n().webhook}>
+            <button type="button" class="btn small ghost" onClick={() => save({ webhook: "" })}>
+              Remove URL
+            </button>
+          </Show>
+          <span class="grow" />
+          <button type="button" class="btn small" id="btn-notify-test" disabled={!n().desktop && !n().webhook} onClick={() => send({ op: "notify_test" })}>
+            Send a test
+          </button>
+        </div>
       </div>
-      <div class="row2">
-        <label class="check">
-          <input type="checkbox" checked={n().reports} onChange={(e) => save({ reports: e.currentTarget.checked })} /> Routine reports
-        </label>
-        <label class="check">
-          <input type="checkbox" checked={n().needs_you} onChange={(e) => save({ needs_you: e.currentTarget.checked })} /> An agent needs you
-        </label>
-      </div>
-      <p class="hint">Off unless one is on. The webhook gets a JSON POST with a one-line summary and a link to the chat (Slack and Discord read it as is). The URL is kept on this machine and not shown again.</p>
+      <label class="set-row">
+        <span class="set-text">
+          <span class="set-label">Routine reports</span>
+          <span class="set-desc">When a routine run reports back.</span>
+        </span>
+        <input type="checkbox" class="switch-input" id="notify-reports" checked={n().reports} onChange={(e) => save({ reports: e.currentTarget.checked })} />
+      </label>
+      <label class="set-row">
+        <span class="set-text">
+          <span class="set-label">An agent needs you</span>
+          <span class="set-desc">When an agent is waiting on an approval or a question. Nothing is sent unless desktop or a webhook is on.</span>
+        </span>
+        <input type="checkbox" class="switch-input" id="notify-needs-you" checked={n().needs_you} onChange={(e) => save({ needs_you: e.currentTarget.checked })} />
+      </label>
     </div>
   );
 }
@@ -430,86 +468,186 @@ export function Dialogs() {
         </form>
       </dialog>
 
-      <dialog id="dlg-settings" ref={dlgSettings}>
+      <dialog id="dlg-settings" class="settings" ref={dlgSettings}>
         <form method="dialog" id="form-settings">
-          <h2>Settings</h2>
-          <div class="sec">Theme</div>
-          <div id="theme-grid" class="theme-grid">
-            <For each={THEMES}>
-              {(g) => (
-                <>
-                  <div class="grp">{g.grp}</div>
-                  <For each={g.items}>
-                    {([id, label]) => (
-                      <div class={"swatch" + (id === themeId(theme().theme) ? " sel" : "")} data-theme-id={id} onClick={() => setTheme({ theme: id })}>
-                        <i style={{ background: swatches()?.[id] ?? "#888" }} />
-                        {label}
-                      </div>
-                    )}
-                  </For>
-                </>
+          <nav class="set-nav" aria-label="Settings sections">
+            <input
+              type="search"
+              class="set-search"
+              placeholder="Search settings"
+              aria-label="Search settings"
+              autocomplete="off"
+              onInput={(e) => filterSettings(e.currentTarget.value)}
+            />
+            <For each={SECTIONS}>
+              {([id, label]) => (
+                <button type="button" class="set-nav-item" data-sec={id} onClick={() => dlgSettings.querySelector(`#${id}`)?.scrollIntoView({ block: "start" })}>
+                  <Icon name="chevron" />
+                  {label}
+                </button>
               )}
             </For>
-          </div>
-          <div class="sec">Accent</div>
-          <div class="row2">
-            <label>
-              Custom accent{" "}
-              <span class="inline">
-                <input type="color" name="accent" id="set-accent" onInput={(e) => setTheme({ accent: e.currentTarget.value })} />{" "}
-                <button type="button" class="btn small" id="set-accent-reset" onClick={() => setTheme({ accent: null })}>
-                  Reset
-                </button>
-              </span>
-            </label>
-            <label class="check">
-              <input type="checkbox" name="stripe" id="set-stripe" checked={theme().stripe} onChange={(e) => setTheme({ stripe: e.currentTarget.checked })} /> Agent colours in
-              the list
-            </label>
-          </div>
-          <div class="sec">New agents</div>
-          <div class="row2" id="new-agent-defaults">
-            <label>
-              Engine{" "}
-              <span class="select">
-                <select
-                  id="set-default-engine"
-                  value={theme().default_engine}
-                  onChange={(e) => {
-                    const eng = engines().find((x) => x.name === e.currentTarget.value);
-                    setTheme({ default_engine: e.currentTarget.value, default_model: eng?.defaultModel });
-                  }}
-                >
-                  <For each={engines()}>{(e) => <option value={e.name} selected={e.name === theme().default_engine}>{e.label}</option>}</For>
-                </select>
-              </span>
-            </label>
-            <label>
-              Model{" "}
-              <span class="select">
-                <select id="set-default-model" onChange={(e) => setTheme({ default_model: e.currentTarget.value })}>
-                  <For each={defaultModels()}>{(m) => <option value={m} selected={m === theme().default_model}>{m}</option>}</For>
-                </select>
-              </span>
-            </label>
-            <label>
-              Effort{" "}
-              <span class="select">
-                <select id="set-default-effort" onChange={(e) => setTheme({ default_effort: e.currentTarget.value })}>
-                  <For each={["low", "medium", "high"]}>{(x) => <option value={x} selected={x === theme().default_effort}>{x}</option>}</For>
-                </select>
-              </span>
-            </label>
-          </div>
-          <div id="accent-warn" class={"hint" + (accentWarn().warn ? " warn" : "")}>
-            {accentWarn().text}
-          </div>
-          <EngineHealthList />
-          <Notifications />
-          <div class="dlg-actions">
-            <button type="submit" class="btn primary">
-              Done
-            </button>
+          </nav>
+          <div class="set-main">
+            <div class="set-top">
+              <h2>Settings</h2>
+              <span class="grow" />
+              <button type="submit" class="btn primary small">
+                Done
+              </button>
+            </div>
+            <div class="set-body">
+              <section class="set-sec" id="set-general">
+                <h3>General</h3>
+                <label class="set-row">
+                  <span class="set-text">
+                    <span class="set-label">Your name</span>
+                    <span class="set-desc">Next to your avatar in the agent list and on your messages. Kept in this browser.</span>
+                  </span>
+                  <input id="set-user-name" value={userName()} autocomplete="off" spellcheck={false} onChange={(e) => setUserName(e.currentTarget.value)} />
+                </label>
+              </section>
+              <section class="set-sec" id="set-appearance">
+                <h3>Appearance</h3>
+                <div class="set-row col">
+                  <span class="set-text">
+                    <span class="set-label">Theme</span>
+                    <span class="set-desc">System follows the OS between Delta Dark and Delta Light.</span>
+                  </span>
+                  <div id="theme-grid" class="theme-grid">
+                    <For each={THEMES}>
+                      {(g) => (
+                        <>
+                          <div class="grp">{g.grp}</div>
+                          <For each={g.items}>
+                            {([id, label]) => (
+                              <div
+                                class={"swatch" + (id === appliedTheme() ? " sel" : "")}
+                                data-theme-id={id}
+                                role="radio"
+                                aria-checked={id === appliedTheme()}
+                                tabindex={0}
+                                onClick={() => setTheme({ theme: id })}
+                                onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), setTheme({ theme: id }))}
+                              >
+                                <i style={{ background: swatches()?.[id] ?? "#888" }} />
+                                {label}
+                              </div>
+                            )}
+                          </For>
+                        </>
+                      )}
+                    </For>
+                  </div>
+                </div>
+                <label class="set-row">
+                  <span class="set-text">
+                    <span class="set-label">Accent</span>
+                    <span class="set-desc">Focus rings, running terminals and the brand colour.</span>
+                  </span>
+                  <span class="inline">
+                    <input type="color" name="accent" id="set-accent" onInput={(e) => setTheme({ accent: e.currentTarget.value })} />
+                    <button type="button" class="btn small" id="set-accent-reset" onClick={() => setTheme({ accent: null })}>
+                      Reset
+                    </button>
+                  </span>
+                </label>
+                <div id="accent-warn" class={"hint set-warn" + (accentWarn().warn ? " warn" : "")}>
+                  {accentWarn().text}
+                </div>
+                <label class="set-row">
+                  <span class="set-text">
+                    <span class="set-label">Agent colours in the list</span>
+                    <span class="set-desc">Tint each agent's avatar in the sidebar with its own colour.</span>
+                  </span>
+                  <input type="checkbox" class="switch-input" name="stripe" id="set-stripe" checked={theme().stripe} onChange={(e) => setTheme({ stripe: e.currentTarget.checked })} />
+                </label>
+              </section>
+              <section class="set-sec" id="set-agents">
+                <h3>New agents</h3>
+                <div id="new-agent-defaults">
+                  <label class="set-row">
+                    <span class="set-text">
+                      <span class="set-label">Engine</span>
+                      <span class="set-desc">What a new agent runs on unless the New dialog says otherwise.</span>
+                    </span>
+                    <span class="select">
+                      <select
+                        id="set-default-engine"
+                        value={theme().default_engine}
+                        onChange={(e) => {
+                          const eng = engines().find((x) => x.name === e.currentTarget.value);
+                          setTheme({ default_engine: e.currentTarget.value, default_model: eng?.defaultModel });
+                        }}
+                      >
+                        <For each={engines()}>{(e) => <option value={e.name} selected={e.name === theme().default_engine}>{e.label}</option>}</For>
+                      </select>
+                    </span>
+                  </label>
+                  <label class="set-row">
+                    <span class="set-text">
+                      <span class="set-label">Model</span>
+                    </span>
+                    <span class="select">
+                      <select id="set-default-model" onChange={(e) => setTheme({ default_model: e.currentTarget.value })}>
+                        <For each={defaultModels()}>{(m) => <option value={m} selected={m === theme().default_model}>{m}</option>}</For>
+                      </select>
+                    </span>
+                  </label>
+                  <label class="set-row">
+                    <span class="set-text">
+                      <span class="set-label">Effort</span>
+                    </span>
+                    <span class="select">
+                      <select id="set-default-effort" onChange={(e) => setTheme({ default_effort: e.currentTarget.value })}>
+                        <For each={["low", "medium", "high"]}>{(x) => <option value={x} selected={x === theme().default_effort}>{x}</option>}</For>
+                      </select>
+                    </span>
+                  </label>
+                </div>
+              </section>
+              <section class="set-sec" id="set-finished">
+                <h3>Finished children</h3>
+                <div id="archive-settings">
+                  <label class="set-row">
+                    <span class="set-text">
+                      <span class="set-label">Archive children automatically</span>
+                      <span class="set-desc">
+                        Once their job is done: the report was delivered or the draft PR was pushed. Never one that is working, waiting on you, or has unpushed changes. Archived children
+                        keep their branch, transcript and memory and can be restored.
+                      </span>
+                    </span>
+                    <input type="checkbox" class="switch-input" id="set-auto-archive" checked={theme().auto_archive ?? true} onChange={(e) => setTheme({ auto_archive: e.currentTarget.checked })} />
+                  </label>
+                  <label class="set-row">
+                    <span class="set-text">
+                      <span class="set-label">After (minutes)</span>
+                    </span>
+                    <input
+                      type="number"
+                      id="set-archive-after"
+                      min="0"
+                      max="1440"
+                      value={theme().archive_after_min ?? 10}
+                      disabled={!(theme().auto_archive ?? true)}
+                      onChange={(e) => setTheme({ archive_after_min: Math.max(0, Math.round(Number(e.currentTarget.value) || 0)) })}
+                    />
+                  </label>
+                </div>
+              </section>
+              <section class="set-sec" id="set-engines">
+                <h3>Engines</h3>
+                <EngineHealthList />
+              </section>
+              <section class="set-sec" id="set-notify">
+                <h3>Notifications</h3>
+                <Notifications />
+              </section>
+              <section class="set-sec" id="set-updates">
+                <h3>Updates</h3>
+                <UpdatesSection />
+              </section>
+            </div>
           </div>
         </form>
       </dialog>

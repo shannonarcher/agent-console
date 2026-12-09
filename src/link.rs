@@ -304,7 +304,9 @@ impl HostLink {
 
     pub async fn mcp(&self, caller: Option<String>, tool: &str, args: Value) -> Result<Value, String> {
         let payload = json!({ "caller": caller, "tool": tool, "args": args }).to_string();
-        let b = self.request(ipc::K_MCP, payload.as_bytes(), Duration::from_secs(60)).await?;
+        // a draft-PR close-out runs the project's checks before it answers
+        let wait = if tool == "open_draft_pr" { 30 * 60 } else { 60 };
+        let b = self.request(ipc::K_MCP, payload.as_bytes(), Duration::from_secs(wait)).await?;
         let v: Value = serde_json::from_slice(&b).map_err(|e| e.to_string())?;
         if let Some(err) = v.get("err").and_then(|e| e.as_str()) {
             return Err(err.to_string());

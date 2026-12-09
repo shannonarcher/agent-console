@@ -6,11 +6,13 @@ import { asking, jumpTo, openNode, openTools, send, setOpenTools, tasks, tree, t
 import { STATUS_LABEL as TASK_LABEL } from "../tasks";
 import type { Ev } from "../types";
 import { QuestionCard } from "./QuestionCard";
+import { AgentAvatar, avatarOf, showSkill, UserAvatar } from "./Profile";
 import { RoutineReportCard } from "./Routines";
+import { DoneArchive } from "./Cleanup";
+import { PrCard, SkillChangeCard } from "./Skills";
+import { UpdateCard } from "./Updates";
 import { Icon, type IconName } from "./icons";
 
-// tool kind (src/approvals.rs) -> row icon
-const KIND_ICON: Record<string, IconName> = { read: "file", search: "search", edit: "pencil", execute: "terminal", delegate: "branch", web: "globe", fetch: "globe" };
 
 export type RowProps = { ev: Ev; node: string };
 
@@ -35,7 +37,16 @@ export const renderers: Record<string, Component<RowProps>> = {
   tool_call: (p) => <ToolRow t={p.ev} />,
   approval: (p) => <ApprovalCard a={p.ev} node={p.node} />,
   question: (p) => <QuestionCard q={p.ev} node={p.node} />,
-  subagent: (p) => <div class="row subagent" data-seq={p.ev.seq}>{`Subagent: ${p.ev.title}`}</div>,
+  subagent: (p) => (
+    <div class="row slim subagent" data-seq={p.ev.seq}>
+      <span class="slim-ic">
+        <Icon name="eye" />
+      </span>
+      <span class="what">
+        <span class="lbl">Started subagent:</span> {String(p.ev.title ?? "")}
+      </span>
+    </div>
+  ),
   status: (p) => <div class="row status" data-seq={p.ev.seq}>{p.ev.text}</div>,
   error: (p) => <div class="row error" data-seq={p.ev.seq}>{p.ev.text}</div>,
   compaction: (p) => <CompactionRow ev={p.ev} node={p.node} />,
@@ -43,6 +54,9 @@ export const renderers: Record<string, Component<RowProps>> = {
   child_report: (p) => <ReportCard ev={p.ev} node={p.node} />,
   progress: (p) => <ProgressRow ev={p.ev} node={p.node} />,
   routine_report: (p) => <RoutineReportCard ev={p.ev} node={p.node} />,
+  skill_change: (p) => <SkillChangeCard ev={p.ev} showSkill={showSkill} />,
+  pr: (p) => <PrCard ev={p.ev} />,
+  update: (p) => <UpdateCard ev={p.ev} />,
   redirect: (p) => <RedirectRow ev={p.ev} node={p.node} />,
   child_note: (p) => (
     <div class="row slim child-note" data-seq={p.ev.seq}>
@@ -247,6 +261,7 @@ function ReportCard(p: RowProps) {
         </a>
         <span class="facts">{facts()}</span>
         <span class="grow" />
+        <DoneArchive child={id} />
         <Show when={tree.nodes[id]}>
           <a class="btn small open" href={"?chat=" + id} onClick={openChild(id)}>
             Open <Icon name="open" />
@@ -294,7 +309,7 @@ export function RowView(p: { row: Row; node: string }) {
   // A row's kind never changes, so the component is picked once, without a reactive switch.
   const r = p.row;
   if (r.kind === "tools")
-    // a run of >= 3 consecutive tool calls collapses into one line
+    // a run of >= 3 consecutive tool calls collapses into one summary line
     return (
       <Show when={r.items().length >= 3} fallback={<For each={r.items()}>{(t) => <ToolRow t={t} />}</For>}>
         <ToolGroup items={r.items()} />
@@ -305,32 +320,166 @@ export function RowView(p: { row: Row; node: string }) {
   return <C ev={r.items()[0]} node={p.node} />;
 }
 
+// ---------- the gutter: who speaks, at x = 12px, as in Delta ----------
+export type Side = "user" | "agent" | "stop";
+/** Whose row this is: the user's message, the agent's turn, or the end-of-turn line. */
+export const sideOf = (r: Row): Side => (r.kind === "stops" ? "stop" : r.kind === "tools" ? "agent" : r.items()[0].kind === "user" ? "user" : "agent");
+const NO_AVATAR = { shape: "round", color: "#808486" };
+
+/** The avatar in the gutter: the user's on their messages (the parent agent's on a message it
+ * sent), the agent's once at the start of each turn. */
+export function Gutter(p: { row?: Row; node: string }) {
+  const user = () => !!p.row && sideOf(p.row) === "user";
+  const parent = () => {
+    if (!user()) return undefined;
+    const m = /^\[from ([^\]]+)\] /.exec(p.row!.items()[0].text ?? "");
+    const par = tree.nodes[p.node]?.parent;
+    return m && par ? tree.nodes[par] : undefined;
+  };
+  const me = () => tree.nodes[p.node];
+  return (
+    <span class={"gutter " + (user() ? "user" : "agent")} aria-hidden="true">
+      <Show when={user()} fallback={<AgentAvatar avatar={me() ? avatarOf(me()!) : NO_AVATAR} />}>
+        <Show when={parent()} fallback={<UserAvatar />}>
+          {(n) => <AgentAvatar avatar={avatarOf(n())} />}
+        </Show>
+      </Show>
+    </span>
+  );
+}
+
+// ---------- tool calls ----------
+/** Delta's summary phrases per tool kind: [one, many]. */
+const KIND_PHRASE: Record<string, [string, string]> = {
+  read: ["read a file", "read # files"],
+  edit: ["edited a file", "edited # files"],
+  execute: ["ran a command", "ran # commands"],
+  search: ["ran a search", "ran # searches"],
+  web: ["searched the web", "searched the web # times"],
+  fetch: ["fetched a page", "fetched # pages"],
+  delegate: ["started a subagent", "started # subagents"],
+};
+/** "Read 2 files, ran 3 commands": what a run of tool calls did, in order of first use. */
+export function toolSummary(items: { toolKind?: string }[]): string {
+  const counts = new Map<string, number>();
+  for (const t of items) {
+    const k = t.toolKind && KIND_PHRASE[t.toolKind] ? t.toolKind : "other";
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+  const parts = [...counts].map(([k, n]) => {
+    const [one, many] = KIND_PHRASE[k] ?? ["called a tool", "called # tools"];
+    return n === 1 ? one : many.replace("#", String(n));
+  });
+  const s = parts.join(", ");
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+const lines = (s: string) => s.replace(/\n+$/, "").split("\n");
+const TAIL = 12;
+
+/** A Bash-like tool as a terminal block: the command, then its output (the last lines; the
+ * rest behind "Show N more lines"). Running: accent border. Failed: error border. */
+function TermRow(p: { t: Ev }) {
+  const shut = () => !!openTools["x" + p.t.seq];
+  const full = () => !!openTools["f" + p.t.seq];
+  const cmd = () => String((p.t.input as Record<string, unknown> | null | undefined)?.command ?? p.t.title ?? p.t.name ?? "");
+  const out = () => (p.t.output ? lines(String(p.t.output)) : []);
+  const hidden = () => (full() ? 0 : Math.max(0, out().length - TAIL));
+  const shown = () => (shut() ? "" : out().slice(hidden()).join("\n"));
+  const st = () => (p.t.status === "running" ? "running…" : p.t.status === "failed" ? "failed" : "");
+  return (
+    <div class={"row tool term " + p.t.status + (shut() ? "" : " open")} data-seq={p.t.seq}>
+      <div class="term-box">
+        <button type="button" class="term-head" aria-expanded={!shut()} title={cmd()} onClick={() => toggleOpen("x" + p.t.seq)}>
+          <span class="name" hidden>
+            {p.t.name}
+          </span>
+          <code class="cmd">{cmd()}</code>
+          <span class="chev">
+            <Icon name="chevron-down" />
+          </span>
+          <span class="grow" />
+          <span class="st">{st()}</span>
+        </button>
+        <Show when={!shut() && hidden() > 0}>
+          <button type="button" class="more-lines" onClick={() => toggleOpen("f" + p.t.seq)}>
+            {`Show ${hidden()} more line${hidden() === 1 ? "" : "s"}`}
+            <Icon name="chevron" />
+          </button>
+        </Show>
+        <Show when={!shut() && out().length}>
+          <pre class="out term-out">{shown()}</pre>
+        </Show>
+      </div>
+    </div>
+  );
+}
+
+/** An edit's change as Delta's diff block: removed lines red, added lines green. */
+function Diff(p: { input: Record<string, unknown> }) {
+  const edits = () => {
+    const i = p.input;
+    const list = Array.isArray(i.edits) ? (i.edits as Record<string, unknown>[]) : [i];
+    return list.map((e) => ({ old: String(e.old_string ?? ""), add: String(e.new_string ?? e.content ?? "") }));
+  };
+  return (
+    <div class="diff">
+      <For each={edits()}>
+        {(e) => (
+          <>
+            <For each={e.old ? lines(e.old) : []}>{(l) => <div class="del">{"- " + l}</div>}</For>
+            <For each={e.add ? lines(e.add) : []}>{(l) => <div class="add">{"+ " + l}</div>}</For>
+          </>
+        )}
+      </For>
+    </div>
+  );
+}
+
 function ToolRow(p: { t: Ev }) {
+  if (p.t.toolKind === "execute") return <TermRow t={p.t} />;
   const key = () => "t" + p.t.seq;
   const open = () => !!openTools[key()];
   const title = () => (p.t.toolKind === "read" || p.t.toolKind === "edit" ? shortPath(p.t.title) : p.t.title);
   const st = () => (p.t.status === "running" ? "running…" : p.t.status === "failed" ? "failed" : "");
+  const input = () => (p.t.input && typeof p.t.input === "object" ? p.t.input : null);
+  const isDiff = () => p.t.toolKind === "edit" && !!input() && ("old_string" in input()! || "new_string" in input()! || Array.isArray(input()!.edits));
   // The output box is hidden until the row is opened, so its text is only built then.
   const out = () =>
-    (p.t.input && Object.keys(p.t.input).length ? "input: " + JSON.stringify(p.t.input, null, 1).slice(0, 2000) + "\n\n" : "") + (p.t.output ?? "");
+    (input() && Object.keys(input()!).length && !isDiff() ? "input: " + JSON.stringify(input(), null, 1).slice(0, 2000) + "\n\n" : "") + (p.t.output ?? "");
   return (
     <div
-      class={"row tool " + p.t.status + (open() ? " open" : "")}
+      class={"row tool " + p.t.status + (open() ? " open" : "") + (p.t.toolKind ? " k-" + p.t.toolKind : "")}
       data-seq={p.t.seq}
       onClick={(e) => {
         if ((e.target as HTMLElement).closest(".out")) return;
         toggleOpen(key());
       }}
     >
-      <span class="ic">
-        <Icon name={KIND_ICON[p.t.toolKind ?? ""] ?? "tool"} />
-      </span>
-      <span class="name">{p.t.name}</span>
-      <span class="t" title={p.t.title}>
-        {title()}
-      </span>
-      <span class="st">{st()}</span>
-      <div class="out">{open() ? out() : ""}</div>
+      <div class="tool-line">
+        <span class="name">{p.t.name}</span>
+        <span class={"t" + (p.t.toolKind === "read" || p.t.toolKind === "edit" ? " file" : "")} title={p.t.title}>
+          {title()}
+        </span>
+        <span class="chev">
+          <Icon name="chevron" />
+        </span>
+        <span class="st">{st()}</span>
+      </div>
+      <div class="out">
+        <Show when={open()}>
+          <Show when={isDiff()} fallback={out()}>
+            <div class="diff-file">
+              {shortPath(p.t.title)}
+              <Icon name="chevron-down" />
+            </div>
+            <Diff input={input()!} />
+            <Show when={p.t.output}>
+              <div class="diff-note">{p.t.output}</div>
+            </Show>
+          </Show>
+        </Show>
+      </div>
     </div>
   );
 }
@@ -340,11 +489,19 @@ function ToolGroup(p: { items: Ev[] }) {
   const open = () => !!openTools[key()];
   const running = () => p.items.some((t) => t.status === "running");
   const failed = () => p.items.filter((t) => t.status === "failed").length;
-  const names = () => [...new Set(p.items.map((t) => t.name))].slice(0, 4).join(", ");
   return (
     <div class={"row toolgroup" + (running() ? " running" : "") + (open() ? " open" : "")} data-seq={p.items[0].seq}>
-      <div class="sum" onClick={() => toggleOpen(key())}>
-        {`${p.items.length} tool calls · ${names()}` + (failed() ? ` · ${failed()} failed` : "") + (running() ? " · running" : "")}
+      <div class="sum" role="button" tabindex={0} aria-expanded={open()} title={`${p.items.length} tool calls`} onClick={() => toggleOpen(key())} onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), toggleOpen(key()))}>
+        {toolSummary(p.items)}
+        <Show when={failed()}>
+          <span class="bad">{` · ${failed()} failed`}</span>
+        </Show>
+        <Show when={running()}>
+          <span class="run">{" · running"}</span>
+        </Show>
+        <span class="chev">
+          <Icon name="chevron" />
+        </span>
       </div>
       <div class="items">
         <Show when={open()}>
@@ -375,6 +532,8 @@ function StopRow(p: { items: Ev[] }) {
 
 const BY_LABEL: Record<string, string> = { auto: "auto mode", rule: "allow list", always: "don't-ask-again rule", user: "you", memory: "own notes", shared: "shared notes folder" };
 
+/** Delta's approval block: tool and kind, the command, Allow / Always / Deny. Decided: one
+ * line, "Allowed by you: bun test". A hard-deny ("always asks") card has the error border. */
 function ApprovalCard(p: { a: Ev; node: string }) {
   const decided = () => p.a.status !== "pending";
   const input = () => (p.a.input && typeof p.a.input === "object" ? p.a.input : {}) as Record<string, unknown>;
@@ -382,39 +541,46 @@ function ApprovalCard(p: { a: Ev; node: string }) {
     const i = input();
     return i.command ?? i.file_path ?? i.path ?? i.url ?? i.pattern ?? "";
   };
+  const text = () => (detail() ? String(detail()) : JSON.stringify(input(), null, 1).slice(0, 1500));
   const byLabel = () => BY_LABEL[p.a.by ?? ""] || p.a.by || "";
+  const ok = () => p.a.status === "allowed";
   const decide = (decision: string) => send({ op: "approve", node: p.node, id: p.a.id, decision });
   return (
-    <div class={"row card" + (decided() ? " decided" : "")} data-seq={p.a.seq}>
-      <div class="head">
-        <span class="kind">{p.a.name}</span>
-        <span class="badge">{p.a.toolKind}</span>
-        <Show when={p.a.reason}>
-          <span class="why" title={p.a.rule ? String(p.a.rule) : undefined}>{p.a.rule ? `ask rule: ${String(p.a.rule)}` : `always asks: ${p.a.reason}`}</span>
-        </Show>
-      </div>
-      <pre>{detail() ? String(detail()) : JSON.stringify(input(), null, 1).slice(0, 1500)}</pre>
-      <Show
-        when={decided()}
-        fallback={
+    <Show
+      when={decided()}
+      fallback={
+        <div class={"row card approval" + (p.a.reason ? " hard" : "")} data-seq={p.a.seq}>
+          <div class="head">
+            <span class="pending-dot" />
+            <span class="kind">{p.a.name}</span>
+            <span class="badge">{p.a.toolKind}</span>
+            <Show when={p.a.reason}>
+              <span class="why" title={p.a.rule ? String(p.a.rule) : undefined}>{p.a.rule ? `ask rule: ${String(p.a.rule)}` : `always asks: ${p.a.reason}`}</span>
+            </Show>
+          </div>
+          <pre>{text()}</pre>
           <div class="acts">
             <button class="btn primary" onClick={() => decide("allow")}>
               Allow
             </button>
-            <button class="btn" title={`Allow every ${p.a.toolKind} tool for this agent and its children, now and after restart`} onClick={() => decide("always")}>
+            <button class="btn ghost" title={`Allow every ${p.a.toolKind} tool for this agent and its children, now and after restart`} onClick={() => decide("always")}>
               {`Yes, and don't ask again for ${p.a.toolKind}`}
             </button>
-            <button class="btn danger" onClick={() => decide("deny")}>
+            <button class="btn ghost danger" onClick={() => decide("deny")}>
               Deny
             </button>
           </div>
-        }
-      >
-        <div class="outcome">
-          {(p.a.status === "allowed" ? "Allowed" : "Denied") + (byLabel() ? " by " + byLabel() : "")}
         </div>
-      </Show>
-    </div>
+      }
+    >
+      <div class={"row card approval decided" + (ok() ? " ok" : " no")} data-seq={p.a.seq} title={text()}>
+        <span class="outcome">
+          <span class="verdict">{ok() ? "Allowed" : "Denied"}</span>
+          {byLabel() ? " by " + byLabel() : ""}
+        </span>
+        <span class="detail">{text()}</span>
+      </div>
+    </Show>
   );
 }
 
@@ -438,8 +604,17 @@ function LiveMd(p: { text: string }) {
 
 export function Live(p: { log: NodeLog }) {
   const working = () => !p.log.s.live.length && turn[p.log.id] && tree.nodes[p.log.id]?.status !== "waiting";
+  // the agent's avatar when its turn starts here (nothing of it in the rows yet)
+  const startsTurn = () => {
+    const rows = p.log.rows();
+    const last = rows[rows.length - 1];
+    return (p.log.s.live.length > 0 || working()) && (!last || sideOf(last) !== "agent");
+  };
   return (
     <div id="live">
+      <Show when={startsTurn()}>
+        <Gutter node={p.log.id} />
+      </Show>
       <For each={p.log.s.live}>
         {(b) =>
           b.block === "thinking" ? (
@@ -461,7 +636,10 @@ export function Live(p: { log: NodeLog }) {
         }
       </For>
       <Show when={working()}>
-        <div class="row status">working…</div>
+        <div class="row status working">
+          <span class="spin" />
+          Working…
+        </div>
       </Show>
     </div>
   );

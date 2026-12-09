@@ -19,6 +19,10 @@ Configuration comes from environment variables (PORT, HOST, STATE_DIR, ...); see
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
+    // the self-updater: swap the install, restart, health-check, roll back (updater.rs)
+    if args.first().map(String::as_str) == Some("--apply-update") {
+        std::process::exit(agent_console::updater::apply_main(args.get(1).map(String::as_str).unwrap_or("")));
+    }
     if has("--help") || has("-h") {
         println!("{USAGE}");
         return Ok(());

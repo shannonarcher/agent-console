@@ -610,6 +610,176 @@ Tests:
 - `tests/routines.test.ts` (Bun).
 - `e2e/routines.spec.ts`, plus the rail section of `e2e/parity.spec.ts`.
 
+## Skills, draft PRs and update channels (milestone 4)
+
+### Skills library
+
+- **Store** (`src/skills.rs`): one folder per skill under `state/skills/<kebab-slug>/`, holding
+  `SKILL.md` (frontmatter `name`, `description`, optional `when_to_use`, then the steps) and
+  any helper files. The folder is read on every call, so a SKILL.md edited by hand shows up
+  at once. `state/skills/.log.json` keeps each skill's last change (who, why) and its recent
+  loads (which agents, when).
+- **Seeds:** three skills are written on first start, and never again, so a deleted seed
+  stays deleted (`src/skills-seed/`):
+  - `draft-pr-closeout`;
+  - `repo-status-check`;
+  - `write-a-delegation-brief`.
+- **Catalog:** every agent's system prompt gets one line per skill (slug, description,
+  "Use when"), never the bodies.
+- **MCP tools** (`src/agents/skillflow.rs`), all auto-approved:
+  - `list_skills` (optional query);
+  - `load_skill`: the body, the folder and the helper files; recorded as a use;
+  - `save_skill`: create or rewrite, with optional helper files and a `why`;
+  - `delete_skill`.
+- **Cards:** any save or delete, by an agent or by the user in the Skills view, puts a
+  `skill_change` card in the main chat: who, why, and what changed ("+3 −1 lines,
+  description changed"). A child's change also reaches the main bot's engine as a note.
+- **UI:** the rail's **Skills** tab: search, each skill's description, when to use it, who
+  used it lately and its last change. Opening one shows its steps rendered, with Edit (the
+  whole SKILL.md, plus a "why") and Delete.
+
+### Draft-PR close-out
+
+- **The tool:** `open_draft_pr` (`src/closeout.rs`, `src/agents/prflow.rs`), for an agent
+  working in its own git worktree. Agents still cannot `git push`; this is the one
+  controlled path. In order:
+  1. Refuses a title that is not readable: a bare number, a branch name, under three words.
+  2. Commits uncommitted work, with the title as the message.
+  3. Runs the package's checks. By default the nearest `package.json`'s `check` script,
+     else its `lint`/`typecheck`/`test`, else `cargo test`; `bun install` first when
+     `node_modules` is missing. `checks` overrides them.
+  4. Pushes only the agent's own `agent/*` branch, to the same name.
+  5. `gh pr create --draft` against the branch the worktree started from, or `gh pr edit`
+     on the branch's open PR.
+- **Never:** it never pushes `main`/`master`/the base, never marks a PR ready, never merges.
+- **Failures:**
+  - Failing checks: nothing is pushed, and the child gets the failure tails to fix
+    (`allow_failing` opens the draft anyway).
+  - No remote, a failed push, or `gh` missing or signed out: reported plainly; the branch is
+    kept; no token workarounds.
+- **Timing:** the tool answers when it is done (the MCP link waits up to 30 minutes for it).
+- **PR card:** in the parent's chat, and also the main chat for a deeper child. It shows:
+  - title with number, repo, branch → base, summary;
+  - files, +/−, commit, each check with its time;
+  - actions: Open PR, Ask to revise (a `redirect` with a revise brief; calling
+    `open_draft_pr` again updates the same PR), Close child.
+- **Tasks:** the task gets `pr` and the status `review`.
+  - A later turn of the child goes back to review instead of closing it.
+  - Every 5 minutes (`PR_POLL_SECS`) `gh pr view` checks the PR: merged → done, closed →
+    stopped, marked ready → noted.
+  - The task panel shows "in review" and a PR link.
+- **Prompts:** the main bot is told that coding work in a repo with a GitHub remote ends as
+  a draft PR. A delegated child is told to close out with `open_draft_pr` (and to load the
+  close-out skill first).
+
+### Update channels and daily self-update
+
+- **Releases:** `.github/workflows/release.yml`, for the public repo.
+  - Every push to `nightly` replaces a rolling `nightly` prerelease.
+  - Every `v*` tag makes a normal, "latest" release: the stable channel.
+  - Builds: Windows x86_64, macOS arm64, Linux x86_64. Each archive
+    (`agent-console-<target>.tar.gz`) holds both binaries, `static/` and `version.json`.
+  - `tools/release-manifest.ts` writes `manifest.json`: build, changes since the previous
+    release of the channel, and each archive's sha256.
+- **Build stamp:** `build.rs` stamps the commit, channel (`dev` for local builds) and commit
+  date. A `version.json` next to the executable wins over the stamp. `/healthz` reports it.
+- **Updater** (`src/updater.rs`, manager side `src/agents/updates.rs`):
+  - **Settings:** saved in `state/update.json`: channel (stable by default), daily
+    auto-update (on) and its local time (04:00).
+  - **Check:** fetches the channel's manifest with curl. "Newer" means another commit with a
+    later commit date, so a local build never downgrades.
+  - **Stage:** downloads this platform's archive, verifies the sha256, unpacks it with
+    `tar` into `state/updates/staged/`.
+  - **No archive for this platform** (or no release at all): the channel's branch (stable:
+    the latest `v*` tag) is fetched into the console's own clone (`state/updates/src`) and
+    built with `bun install`, `bun run build` and `cargo build --release`.
+  - **Waiting:** a staged update installs when no agent is in a turn and no close-out is
+    running. After 3 hours of waiting (`UPDATE_MAX_WAIT_MINS`) it posts a note in the main
+    chat and tries again at the next daily check.
+- **Apply:** a copy of the running server binary runs detached as
+  `agent-console --apply-update state/updates/plan.json`.
+  1. It stops the console (`/admin/shutdown`, scope all).
+  2. It moves the old binaries, `version.json` and `static/` (when the static folder is
+     inside the install folder) to `state/updates/backup/`, and installs the new ones.
+  3. It starts the server with the same port and working folder and a random engine-host
+     port.
+  4. It health-checks for 90 seconds (`UPDATE_HEALTH_SECS`): the new commit, attached to
+     its engine host. On failure it stops the new build, puts the old files back and
+     starts them.
+  5. It writes the outcome to `state/updates/last.json`. The host posts an `update` card in
+     the main chat ("Updated to nightly 2026-12-08, 3 changes", "… rolled back").
+  The state folder is never touched.
+- **UI:** Settings > Updates shows:
+  - the running build;
+  - the Stable/Nightly picker;
+  - "Update automatically every day" with the time;
+  - Check now and Update now;
+  - the status, and the change list of an available build.
+- **Config:** `UPDATE_REPO` (default `shannonarcher/agent-console`), `UPDATE_BASE_URL` (another
+  URL or a local release folder, for tests), `UPDATE_HEALTH_SECS`, `UPDATE_MAX_WAIT_MINS`,
+  `GH_BIN`.
+
+Tests:
+- **Rust unit tests:**
+  - `skills.rs`: seeds once, catalog, save/parse/diff, files, uses.
+  - `closeout.rs`: against a local bare "origin" and a stand-in gh; commit, push, draft,
+    update, checks failing, gh signed out, no remote, guards, check detection.
+  - `updater.rs`: newer, labels, schedule, sources, staging with checksum, tampered archive,
+    no archive.
+- `tests/skills_flow.rs`: the library, cards, uses and the Skills view ops; then a real
+  close-out to a local bare origin with a fake gh, and the task going review, back to review,
+  then done when "GitHub" says merged.
+- `tests/update_flow.rs`, with real processes:
+  - a console in its own install folder updates from a local release folder;
+  - agents, chats, routines, skills and update settings survive;
+  - a broken build fails its health check and is rolled back;
+  - cards for both.
+- `tests/skills.test.ts` and `tests/updates.test.ts` (Bun).
+- `e2e/skills.spec.ts` (fake gh in `e2e/fake-gh.sh`): skill card, Skills view, PR card,
+  Settings > Updates.
+- `e2e/sidebar-archive.spec.ts`: archived rows (an archived agent and archived routine runs)
+  are normal one-line rows, muted, with Restore inside the row. They used to pick up the
+  Routines view's `.routine` card styles; those are now scoped to `.routine-list`.
+
+## Cleaning up finished children
+
+The rules and the git side are in `src/cleanup.rs`; the manager side is in
+`src/agents/cleanup.rs`.
+
+- **Finished** (`judge`) means all of these:
+  - the child's task is `done` (its report was delivered) or in `review` with a pushed draft
+    PR;
+  - it is not in a turn, waiting on the user, or holding queued messages, and none of its
+    descendants is busy;
+  - its worktree has no uncommitted changes and no commits that exist only there (not on a
+    remote, not on another local branch). Its descendants' worktrees are checked the same
+    way.
+- **Archiving** uses the usual archive. It stops the process, and the subtree goes too. The
+  branch, transcript and memory stay.
+- **Worktrees:** a worktree is removed (`git worktree remove`, never forced) only when HEAD
+  is on a remote and the tree is clean. The node keeps its folder in `parked`, and Restore
+  re-adds the worktree on its branch.
+- **Auto pass:** every `AUTO_ARCHIVE_TICK_SECS` (60) seconds it archives children that have
+  been finished for `archive_after_min`. That setting (default 10) and `auto_archive`
+  (default on) are in Settings > Finished children. The grace period counts from the task's
+  last move or the agent's last change, so a restored child gets a fresh one.
+- **Ways to trigger it:**
+  - "Clean up finished" (the sweep icon at the top of the agent list) previews which children
+    go, what happens to each worktree, and which stay and why; then it archives the ticked
+    ones, checking each again first.
+  - "Done, archive" on a report or PR card archives that child, or explains why it is kept.
+  - The main bot's `archive_finished` tool (`node`, `dry_run`) works on its own descendants.
+- **Notes:** each archive leaves a status line in the child's chat and in its parent's.
+- **Tests:**
+  - unit tests in `cleanup.rs` (the rules; git states against a bare origin; remove and
+    restore a worktree);
+  - `tests/cleanup_flow.rs`: dry run, preview and apply, Done archive refused and then
+    allowed, restore, the auto pass; working, waiting, dirty and unpushed children are kept;
+  - `e2e/sidebar-cleanup.spec.ts`, screenshot `41-cleanup-preview.png`.
+- **Tests no longer reach GitHub:** test consoles now point the update check at an empty
+  local folder (`UPDATE_BASE_URL`). A fresh state is due its daily check at once, so they had
+  been calling GitHub.
+
 ## Layout
 
 - `src/`: the Rust crate. `bin/host.rs` is the engine host; `main.rs` the web server.
@@ -620,8 +790,9 @@ Tests:
 - `web/`: the Solid frontend source; `static/`: its build, served by both servers (same
   JSON protocol). `src/workdir.rs` worktrees and project folders; `src/automation.rs`
   cron, timezones and webhook signatures; `src/routines.rs` the routine store; `src/tasks.rs` tasks;
-  `src/agents/{spawn,profile,compact,tools,delegate,taskflow,runs}.rs` spawning, profiles,
-  compaction, MCP tools, delegation, tasks and routine runs; `src/context.rs` working context and summaries; `src/history.rs`
+  `src/agents/{spawn,profile,compact,tools,delegate,taskflow,runs,skillflow,prflow,updates,cleanup}.rs` spawning, profiles,
+  compaction, MCP tools, delegation, tasks, routine runs, skills, draft PRs and updates;
+  `src/skills.rs` the skills store; `src/cleanup.rs` what counts as finished, and worktree removal; `src/closeout.rs` the draft-PR close-out; `src/updater.rs` releases, staging and the applier; `src/context.rs` working context and summaries; `src/history.rs`
   the FTS5 index.
 - `server/`: the Bun reference implementation (to be removed).
 - `tests/`: websocket suite (Bun) that runs against either server; `tools/bench.ts`.
@@ -631,7 +802,8 @@ Tests:
 
 - Warm spare processes per model@effort (new agent ready in 0 to 2 ms, spec section 3).
 - Grok side of MCP (see above).
-- Spec and to-dos in the right rail (the rail has profile, memory and routines).
+- Spec and to-dos in the right rail (the rail has profile, memory, routines and skills).
+- Signed release archives (today: sha256 in the manifest, over HTTPS from GitHub).
 - Image paste.
 - A contrast checker for the presets (`tools/contrast.py` in the spec).
 - Removing the Bun reference server once the Rust server has been used for a while.

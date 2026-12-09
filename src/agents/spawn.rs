@@ -226,6 +226,7 @@ impl Manager {
                 SpawnReply::Routine { run, .. } => Some(run.clone()),
                 _ => None,
             },
+            parked: None,
         };
         let id = n.id.clone();
         if n.main {

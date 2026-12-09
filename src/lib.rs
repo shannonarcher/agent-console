@@ -8,6 +8,8 @@ pub mod agents;
 pub mod approvals;
 pub mod automation;
 pub mod bus;
+pub mod cleanup;
+pub mod closeout;
 pub mod config;
 pub mod context;
 pub mod engines;
@@ -22,8 +24,10 @@ pub mod notify;
 pub mod protocol;
 pub mod routines;
 pub mod server;
+pub mod skills;
 pub mod store;
 pub mod tasks;
+pub mod updater;
 pub mod workdir;
 
 /// Builds the tokio runtime both binaries use: one thread by default (tightest

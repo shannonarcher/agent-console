@@ -24,7 +24,8 @@ impl NoWindow for Command {
 }
 
 pub struct Server {
-    pub _child: Child,
+    /// None: a console this test did not start itself (see update_flow.rs).
+    pub _child: Option<Child>,
     pub base: String,
     pub token: String,
 }
@@ -33,10 +34,17 @@ pub async fn start_server(state_dir: &std::path::Path, step_ms: &str) -> Server 
     start_server_with(state_dir, step_ms, &[]).await
 }
 
+/// `start_server_with` under its other name.
+pub async fn start_server_env(state_dir: &std::path::Path, step_ms: &str, env: &[(&str, &str)]) -> Server {
+    start_server_with(state_dir, step_ms, env).await
+}
+
 /// A console with extra environment variables (e.g. a feature's setting).
 pub async fn start_server_with(state_dir: &std::path::Path, step_ms: &str, env: &[(&str, &str)]) -> Server {
     let exe = env!("CARGO_BIN_EXE_agent-console");
     let mut cmd = Command::new(exe);
+    // the daily update check is due on a fresh state: never against GitHub from a test
+    cmd.env("UPDATE_BASE_URL", state_dir.join("no-releases"));
     cmd.env("PORT", "0")
         .env("HOST_PORT", "0")
         .env("STATE_DIR", state_dir)
@@ -74,7 +82,7 @@ pub async fn start_server_with(state_dir: &std::path::Path, step_ms: &str, env: 
     .expect("server start timeout");
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
     let token = std::fs::read_to_string(state_dir.join("mcp-token")).expect("token file").trim().to_string();
-    Server { _child: child, base, token }
+    Server { _child: Some(child), base, token }
 }
 
 pub async fn call(srv: &Server, node: Option<&str>, tool: &str, args: Value) -> Result<Value, String> {

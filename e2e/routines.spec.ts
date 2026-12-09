@@ -24,7 +24,7 @@ async function mcp(caller: string, tool: string, args: Record<string, unknown>) 
 async function openMain(page: Page): Promise<string> {
   await page.goto("/");
   if (!(await page.locator(".main-chip").isVisible().catch(() => false))) {
-    await page.getByRole("button", { name: "+ New", exact: true }).click();
+    await page.locator("#btn-new").click();
     const dlg = page.locator("#dlg-new");
     await dlg.locator('[name="title"]').fill("Main bot");
     await dlg.locator('[name="engine"]').selectOption("mock");
@@ -32,7 +32,7 @@ async function openMain(page: Page): Promise<string> {
     await dlg.getByRole("button", { name: "Start" }).click();
   }
   await expect(page.locator(".main-chip")).toBeVisible();
-  await page.evaluate(() => document.documentElement.setAttribute("data-theme", "console-dark"));
+  await page.evaluate(() => document.documentElement.setAttribute("data-theme", "delta-dark"));
   return new URL(page.url()).searchParams.get("chat")!;
 }
 

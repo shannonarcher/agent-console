@@ -11,7 +11,7 @@
 //   only moves the cached element into #log and asks the server for newer events.
 import { batch, createSignal, type Accessor, type Setter } from "solid-js";
 import { createStore, reconcile, type SetStoreFunction } from "solid-js/store";
-import type { EngineHealth, EngineInfo, Ev, NotifySettings, Routine, SearchHit, ServerMsg, Task, ThemeSettings, TreeNode } from "./types";
+import type { CleanupItem, EngineHealth, EngineInfo, Ev, NotifySettings, Routine, SearchHit, ServerMsg, Skill, Task, ThemeSettings, TreeNode, UpdateStatus } from "./types";
 import { contrast, luminance, parseColor, themeId } from "./themes";
 
 // ---------- tree, engines, settings ----------
@@ -22,11 +22,38 @@ export const [theme, setThemeState] = createSignal<ThemeSettings>({ theme: "syst
 export const [accentWarn, setAccentWarn] = createSignal({ text: "", warn: false });
 export const [health, setHealth] = createSignal<EngineHealth[]>([]);
 export const [notifySettings, setNotifySettings] = createSignal<NotifySettings>({ desktop: false, webhook: null, reports: true, needs_you: true });
+/** The preset actually on <html> (data-theme), which the settings radio shows as selected.
+ *  Watched rather than derived from theme(), so anything that sets the attribute is reflected. */
+export const [appliedTheme, setAppliedTheme] = createSignal(themeId(document.documentElement.getAttribute("data-theme") ?? undefined));
+new MutationObserver(() => setAppliedTheme(themeId(document.documentElement.getAttribute("data-theme") ?? undefined))).observe(document.documentElement, {
+  attributes: true,
+  attributeFilter: ["data-theme"],
+});
 export const [current, setCurrent] = createSignal<string | null>(null);
 export const [connected, setConnected] = createSignal(false);
 export const [turn, setTurn] = createStore<Record<string, boolean>>({});
 export const [openTools, setOpenTools] = createStore<Record<string, boolean>>({});
 export const [archivedOpen, setArchivedOpen] = createSignal(false);
+/** Agents that finished a turn while another chat was open (a blue dot in the list until opened). */
+export const [unread, setUnread] = createStore<Record<string, boolean>>({});
+/** The name shown next to the user's avatar (per browser; Settings > General). */
+const USER_KEY = "ac.userName";
+export const [userName, setUserNameState] = createSignal(
+  (() => {
+    try {
+      return localStorage.getItem(USER_KEY) || "You";
+    } catch {
+      return "You";
+    }
+  })(),
+);
+export function setUserName(v: string) {
+  const name = v.trim() || "You";
+  setUserNameState(name);
+  try {
+    localStorage.setItem(USER_KEY, name);
+  } catch {}
+}
 /** History search results for the open agent's search box (null: none asked). */
 export const [searchHits, setSearchHits] = createSignal<{ node: string; query: string; hits: SearchHit[] } | null>(null);
 /** Routines (all agents, reconciled by id), an agent's memory file per agent, and the
@@ -41,6 +68,18 @@ export const [routineSecret, setRoutineSecret] = createSignal<{ id: string; secr
 const [taskStore, setTaskStore] = createStore<{ list: Task[] }>({ list: [] });
 export const tasks = () => taskStore.list;
 const setTasks = (list: Task[]) => setTaskStore("list", reconcile(list, { key: "id" }));
+/** The skills library (reconciled by slug), and the full SKILL.md of skills opened in the
+ * Skills view. */
+const [skillStore, setSkillStore] = createStore<{ list: Skill[] }>({ list: [] });
+export const skills = () => skillStore.list;
+const setSkills = (list: Skill[]) => setSkillStore("list", reconcile(list, { key: "slug" }));
+export const [skillText, setSkillText] = createStore<Record<string, { text: string; files: string[]; dir: string }>>({});
+/** The slug of a skill this browser just saved (the view opens it). */
+export const [savedSkill, setSavedSkill] = createSignal<string | null>(null);
+/** The "Clean up finished" preview (null while it is being checked). */
+export const [cleanupPreview, setCleanupPreview] = createSignal<CleanupItem[] | null>(null);
+/** Settings > Updates, as the server last reported it. */
+export const [updateStatus, setUpdateStatus] = createSignal<UpdateStatus | null>(null);
 /** Agents with an open question card (seqs of pending "question" events per agent). */
 export const [asking, setAsking] = createStore<Record<string, boolean>>({});
 const openQuestions = new Map<string, Set<number>>();
@@ -63,6 +102,14 @@ export function createMainBot() {
   send({ op: "spawn", engine: eng?.name ?? "claude", title: "Main", main: true });
   expectNewAgent();
 }
+/** In a turn: working, or waiting on the user mid-turn. */
+export const inTurnOf = (x: TreeNode | undefined) => !!x && (!!turn[x.id] || x.status === "working" || x.status === "waiting");
+/** The models offered for an agent: its engine's list plus its current one. */
+export const modelsOf = (x: TreeNode | undefined) => {
+  if (!x) return [];
+  const eng = engines().find((e) => e.name === x.engine);
+  return [...new Set([...(eng?.models ?? []), x.model])];
+};
 export const engineLabel = (name: string) => engines().find((e) => e.name === name)?.label ?? name;
 
 // ---------- toasts ----------
@@ -340,6 +387,23 @@ function applyNow(msg: ServerMsg) {
     case "tasks":
       setTasks(msg.tasks);
       break;
+    case "skills":
+      setSkills(msg.skills);
+      break;
+    case "cleanup_preview":
+      setCleanupPreview(msg.items);
+      break;
+    case "update_status": {
+      const { type: _t, s: _s, ...st } = msg;
+      setUpdateStatus(st as UpdateStatus);
+      break;
+    }
+    case "skill":
+      setSkillText(msg.slug, { text: msg.text, files: msg.files, dir: msg.dir });
+      break;
+    case "skill_saved":
+      setSavedSkill(msg.slug);
+      break;
     case "memory":
       setMemory(msg.node, { text: msg.text, path: msg.path });
       break;
@@ -353,6 +417,7 @@ function applyNow(msg: ServerMsg) {
       batch(() => {
         setRoutines(msg.routines ?? []);
         setTasks(msg.tasks ?? []);
+        setSkills(msg.skills ?? []);
         setTreeFrom(msg.tree);
         setEngines(msg.engines);
         setCwd(msg.cwd);
@@ -439,6 +504,7 @@ function applyNow(msg: ServerMsg) {
       const keep = msg.node === current() && scroll.atBottom();
       batch(() => {
         setTurn(msg.node, msg.state === "start");
+        if (msg.state !== "start" && msg.node !== current()) setUnread(msg.node, true);
         if (msg.state !== "start") liveBuf.delete(msg.node);
         if (msg.node === current()) syncLive(msg.node);
       });
@@ -522,6 +588,7 @@ function notePerf(id: string, name: string) {
 
 export function openNode(id: string, keep?: boolean) {
   if (!tree.nodes[id]) return showEmpty();
+  if (unread[id]) setUnread(id, false);
   const t0 = performance.now();
   const url = new URL(location.href);
   url.searchParams.set("chat", id);

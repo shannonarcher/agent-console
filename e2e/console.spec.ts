@@ -9,7 +9,7 @@ async function agentMenu(page: Page) {
 }
 
 async function newAgent(page: Page, o: { title: string; prompt?: string; mode?: "auto" | "ask" }) {
-  await page.getByRole("button", { name: "+ New", exact: true }).click();
+  await page.locator("#btn-new").click();
   const dlg = page.locator("#dlg-new");
   await expect(dlg).toBeVisible();
   await dlg.locator('[name="title"]').fill(o.title);
@@ -34,10 +34,10 @@ test("main flow: new agent, streaming, approval card, subagent, final answer", a
   await expect(page.locator("#live .row.live")).toBeVisible();
   await page.screenshot({ path: `${SHOT}/02-streaming.png`, animations: "disabled" });
 
-  // a run of >= 3 tool calls collapses into one line
+  // a run of >= 3 tool calls collapses into one summary line, in Delta's words
   const group = page.locator(".row.toolgroup");
   await expect(group).toBeVisible();
-  await expect(group.locator(".sum")).toContainText("4 tool calls");
+  await expect(group.locator(".sum")).toContainText("Read 2 files, ran 2 searches");
   await group.locator(".sum").click();
   await expect(group).toHaveClass(/open/);
   await expect(group.locator(".row.tool")).toHaveCount(4);
@@ -110,13 +110,13 @@ test("settings: theme switch persists across reload", async ({ page }) => {
   await expect(page.locator("#dlg-settings")).toBeVisible();
   await page.locator('.swatch[data-theme-id="tokyo-night"]').click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "tokyo-night");
-  await page.getByRole("button", { name: "Done" }).click();
+  await page.getByRole("button", { name: "Done", exact: true }).click();
   await page.screenshot({ path: `${SHOT}/08-tokyo-night.png`, animations: "disabled" });
   await page.reload();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "tokyo-night");
   await page.locator("#btn-settings").click();
   await page.locator('.swatch[data-theme-id="github-light"]').click();
-  await page.getByRole("button", { name: "Done" }).click();
+  await page.getByRole("button", { name: "Done", exact: true }).click();
   await page.screenshot({ path: `${SHOT}/09-github-light.png`, animations: "disabled" });
 });
 

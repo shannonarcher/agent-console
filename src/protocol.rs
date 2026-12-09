@@ -93,6 +93,10 @@ pub struct TreeNode {
     /// the routine's report in its parent's chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routine: Option<String>,
+    /// Archived as finished with its worktree removed (everything was on a remote): the
+    /// worktree's folder, re-added on its branch when the agent is restored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -214,6 +218,18 @@ pub struct ThemeSettings {
     pub default_model: String,
     #[serde(default = "default_effort")]
     pub default_effort: String,
+    /// Archive children a while after they finish their job (agents/cleanup.rs).
+    #[serde(default = "yes")]
+    pub auto_archive: bool,
+    #[serde(default = "default_archive_after")]
+    pub archive_after_min: u64,
+}
+
+fn yes() -> bool {
+    true
+}
+fn default_archive_after() -> u64 {
+    10
 }
 
 fn default_theme() -> String {
@@ -238,6 +254,8 @@ impl Default for ThemeSettings {
             default_engine: default_engine(),
             default_model: default_model(),
             default_effort: default_effort(),
+            auto_archive: true,
+            archive_after_min: default_archive_after(),
         }
     }
 }
@@ -326,6 +344,23 @@ pub enum ClientOp {
     RoutineToggle { id: String, enabled: bool },
     RoutineDelete { id: String },
     RoutineRun { id: String },
+    /// The skills library (agents/skillflow.rs): read one, save its whole SKILL.md (no slug:
+    /// a new skill named by its frontmatter), delete.
+    SkillGet { slug: String },
+    SkillSave { slug: Option<String>, text: String, #[serde(default)] why: Option<String> },
+    SkillDelete { slug: String },
+    /// Settings > Updates (agents/updates.rs).
+    UpdateGet,
+    UpdateSettings { channel: Option<String>, auto: Option<bool>, time: Option<String> },
+    UpdateCheck,
+    UpdateInstall,
+    /// Cleaning up finished children (agents/cleanup.rs): what would be archived, archive
+    /// these (each checked again), archive one from its report or PR card.
+    CleanupPreview,
+    CleanupApply { ids: Vec<String> },
+    ArchiveDone { node: String },
+    /// Stop a child and give it a replacement brief (a PR card's "ask to revise").
+    Redirect { node: String, brief: String },
     EndIdle,
     /// A client-side timing sample (tab switch etc.) for /metrics.
     Perf { name: String, ms: f64 },

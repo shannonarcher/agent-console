@@ -3,6 +3,44 @@
 All notable changes to Agent Console. Nightly builds are tagged `nightly-v<version>`
 on the `nightly` branch.
 
+## [0.1.15] - 2026-12-09 (nightly)
+
+### Changed
+- **Delta-style interface.** The console is restyled after Delta: a dense, quiet, readable
+  layout where a thread reads like a document instead of a chat. Messages sit in a gutter with
+  avatars, tool calls are compact one-line rows that fold (runs of three or more collapse into
+  a summary), the sidebar lists agents grouped by project, and the title bar, composer line and
+  status bar are slimmer. Settings is now a Delta-style settings editor with a search box and
+  sections (General, Engines, Notifications and more), and there is a Ctrl+K command palette
+  for jumping to an agent. Two new themes, Delta Dark (the default) and Delta Light, are
+  followed by "System". IBM Plex Sans and Lilex are bundled (SIL Open Font License, licence
+  files included). Your display name in the bottom-left corner is set in Settings > General.
+  The notification, engine health, ask-rule and routine settings from 0.1.1-0.1.14 are all
+  kept, restyled.
+- The theme picker shows the theme that is actually applied.
+
+### Added
+- **Skills library.** A shared library of `SKILL.md` skills that every agent can list, load,
+  save and delete through MCP tools, with a Skills tab in the right rail and a change card in
+  the main chat when a skill is saved or deleted. Three starter skills are written on first start.
+- **Draft-PR close-out.** An agent working in its own worktree can open a draft pull request
+  with `open_draft_pr`: it runs the project's checks, pushes only its own `agent/*` branch,
+  and opens or updates a draft PR. It never pushes the base branch, never marks a PR ready and
+  never merges. Finished tasks wait in a "review" state until the PR is merged or closed.
+- **Update channels.** Settings > Updates picks the `stable` or `nightly` channel. The
+  console checks daily, downloads a checksum-verified build, waits for agents to finish their
+  turns, restarts, health-checks the new build and rolls back on failure (`--apply-update`).
+  A release workflow builds archives and a manifest on every push to `nightly` and every
+  `v*` tag.
+- **Child cleanup.** Finished child agents are archived automatically after a grace period.
+  "Clean up finished" shows a preview first, a Done archive button sits on finished cards,
+  Main can archive finished children, and worktrees are removed only when their branch is
+  pushed and clean. Restoring an archived agent re-adds a missing worktree.
+
+### Fixed
+- The Archived section lists each agent once, routine-run rows no longer take the Routines
+  card styles, and archived rows are muted with Restore on hover.
+
 ## [0.1.14] - 2026-12-08 (nightly)
 
 ### Fixed

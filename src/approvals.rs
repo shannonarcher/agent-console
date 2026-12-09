@@ -298,7 +298,7 @@ const CONSOLE_READ_TOOLS: [&str; 5] = ["list_agents", "get_agent", "read_transcr
 
 /// Console MCP tools that only touch the caller's own subtree and notes: delegating and
 /// steering its own children never asks (each child asks for its own tools in ask mode).
-const CONSOLE_OWN_TOOLS: [&str; 20] = [
+const CONSOLE_OWN_TOOLS: [&str; 26] = [
     "delegate",
     "message_child",
     "stop_child",
@@ -319,6 +319,14 @@ const CONSOLE_OWN_TOOLS: [&str; 20] = [
     "routine_delete",
     "routine_list",
     "routine_run",
+    "list_skills",
+    "load_skill",
+    "save_skill",
+    "delete_skill",
+    // pushes only the caller's own agent/* branch and opens a draft PR (closeout.rs)
+    "open_draft_pr",
+    // archives only the caller's own finished descendants (restorable)
+    "archive_finished",
 ];
 
 fn console_tool_allowed(r: &ToolRequest) -> bool {

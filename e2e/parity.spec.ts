@@ -15,7 +15,7 @@ async function newAgent(page: Page, o: { title: string; prompt?: string; mode?: 
     await agentMenu(page);
     await page.locator("#btn-child").click();
   }
-  else await page.getByRole("button", { name: "+ New", exact: true }).click();
+  else await page.locator("#btn-new").click();
   const dlg = page.locator("#dlg-new");
   await expect(dlg).toBeVisible();
   await dlg.locator('[name="title"]').fill(o.title);
@@ -37,7 +37,7 @@ test("header: rename, effort and model selects, child dialog", async ({ page }) 
   await expect(treeNode(page, "Renamed agent")).toBeVisible();
   await agentMenu(page);
   await page.locator("#head-effort").selectOption("high");
-  await expect(treeNode(page, "Renamed agent").locator(".badge")).toHaveText("high");
+  await expect(treeNode(page, "Renamed agent")).toHaveAttribute("title", /@high\b/);
   const models = await page.locator("#head-model option").allTextContents();
   expect(models.length).toBeGreaterThan(0);
   await expect(page.locator("#head-engine")).toHaveText("Mock (no keys)");
@@ -65,7 +65,7 @@ test("slash commands", async ({ page }) => {
   await expect(input).toHaveValue("/effort ");
   await input.pressSequentially("medium");
   await input.press("Enter");
-  await expect(treeNode(page, "Slash test").locator(".badge")).toHaveText("medium");
+  await expect(treeNode(page, "Slash test")).toHaveAttribute("title", /@medium\b/);
   await input.fill("/mode ask");
   await input.press("Enter");
   await expect(page.locator("#btn-mode")).toContainText("ask");
@@ -80,7 +80,7 @@ test("slash commands", async ({ page }) => {
   await expect(page.locator("html")).toHaveAttribute("data-theme", "nord");
   await input.fill("/theme dark");
   await input.press("Enter");
-  await expect(page.locator("html")).toHaveAttribute("data-theme", "console-dark");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "delta-dark");
   // arrow keys move the selection in the menu
   await input.fill("/");
   await input.press("ArrowDown");
@@ -220,7 +220,7 @@ test("deep link, load earlier, reconnect", async ({ page }) => {
 test("settings: accent, contrast note, stripe", async ({ page }) => {
   await page.goto("/");
   await page.locator("#btn-settings").click();
-  await expect(page.locator("#theme-grid .swatch")).toHaveCount(20);
+  await expect(page.locator("#theme-grid .swatch")).toHaveCount(22);
   await page.locator('.swatch[data-theme-id="github-light"]').click();
   await page.locator("#set-accent").fill("#ffff00");
   await expect(page.locator("html")).toHaveAttribute("style", /--accent: #ffff00/);
@@ -233,7 +233,7 @@ test("settings: accent, contrast note, stripe", async ({ page }) => {
   await stripe.click();
   expect(await page.evaluate(() => document.documentElement.classList.contains("stripe"))).toBe(!had);
   await stripe.click();
-  await page.getByRole("button", { name: "Done" }).click();
+  await page.getByRole("button", { name: "Done", exact: true }).click();
   await expect(page.locator("#dlg-settings")).toBeHidden();
 });
 
@@ -359,7 +359,7 @@ test("agents: profile and avatar from the New dialog, rail, memory, routines", a
   // no separate bot type any more
   await expect(page.locator("#btn-new-bot")).toHaveCount(0);
   await expect(page.locator("#bots-empty, #dlg-bot, #btn-create-bot, #btn-empty-create-bot")).toHaveCount(0);
-  await page.getByRole("button", { name: "+ New", exact: true }).click();
+  await page.locator("#btn-new").click();
   const dlg = page.locator("#dlg-new");
   await expect(dlg).toBeVisible();
   await dlg.locator('[name="title"]').fill("Pixel");
@@ -372,12 +372,12 @@ test("agents: profile and avatar from the New dialog, rail, memory, routines", a
   await dlg.getByRole("button", { name: "Start" }).click();
   await expect(page.locator("#head-title")).toHaveValue("Pixel");
   await expect(page.locator("#tree .node", { hasText: "Pixel" }).locator(".avatar.face.antenna")).toBeVisible();
-  await expect(page.locator("#chat-head .avatar.face.antenna")).toBeVisible();
 
-  // the rail: profile
+  // the rail: profile (Delta's title bar has no avatar; the profile shows the chosen one)
   if (!(await page.locator("#rail").isVisible())) await page.locator("#btn-rail").click();
   await expect(page.locator("#rail")).toBeVisible();
   await page.locator("#rail-tab-profile").click();
+  await expect(page.locator("#rail .avatar-picker .pick.sel .avatar.face.antenna")).toBeVisible();
   await expect(page.locator('#rail [name="persona"]')).toHaveValue("Cheerful and brief");
   await expect(page.locator('#rail [name="rules"]')).toHaveValue("Never push\nKeep diffs small");
 
@@ -439,12 +439,11 @@ test("agents: profile and avatar from the New dialog, rail, memory, routines", a
   expect(status).toEqual([401, 202]);
   await expect(card("CI")).toBeVisible({ timeout: 30_000 });
   await expect(card("CI").locator(".facts")).toContainText("webhook");
-  await page.locator("#routine-secret").getByRole("button", { name: "Done" }).click();
+  await page.locator("#routine-secret").getByRole("button", { name: "Done", exact: true }).click();
   await expect(page.locator("#routine-secret")).toHaveCount(0);
 
   // a child with a blank profile: its own default avatar, profile, memory and routines
   await newAgent(page, { title: "Pixel helper", child: true });
-  await expect(page.locator("#chat-head .avatar.face")).toBeVisible();
   await expect(treeNode(page, "Pixel helper").locator(".avatar.face")).toBeVisible();
   await expect(page.locator("#rail-tab-profile")).toBeVisible();
   await expect(page.locator("#rail-tab-memory")).toBeVisible();
@@ -532,33 +531,33 @@ test("history: search and jump, visible compaction divider", async ({ page }) =>
 test("agent folders: new project, worktrees, last project, one owner", async ({ page }) => {
   await page.goto("/");
   await newAgent(page, { title: "Folder test" });
-  await expect(page.locator("#head-cwd")).toHaveText("/tmp/projects/folder-test");
+  await expect(page.locator("#head-cwd")).toHaveAttribute("data-path", "/tmp/projects/folder-test");
   await expect(page.locator("#head-branch")).toBeVisible();
 
   // a child: a worktree of the parent's folder on its own branch
   await newAgent(page, { title: "Child folder", child: true });
-  await expect(page.locator("#head-cwd")).toHaveText(/^\/tmp\/projects\/folder-test-worktrees\/a\d+-child-folder$/);
+  await expect(page.locator("#head-cwd")).toHaveAttribute("data-path", /^\/tmp\/projects\/folder-test-worktrees\/a\d+-child-folder$/);
   await expect(page.locator("#head-branch")).toHaveText(/^agent\/a\d+-child-folder$/);
 
   // a top-level agent on an existing project gets its own worktree; the folder is remembered
-  await page.getByRole("button", { name: "+ New", exact: true }).click();
+  await page.locator("#btn-new").click();
   const dlg = page.locator("#dlg-new");
   await dlg.locator('[name="title"]').fill("On project");
   await dlg.locator('[name="engine"]').selectOption("mock");
   await dlg.locator('[name="cwd"]').fill("/tmp/projects/folder-test");
   await dlg.getByRole("button", { name: "Start" }).click();
   await expect(page.locator("#head-title")).toHaveValue("On project");
-  await expect(page.locator("#head-cwd")).toHaveText(/^\/tmp\/projects\/folder-test-worktrees\/a\d+-on-project$/);
+  await expect(page.locator("#head-cwd")).toHaveAttribute("data-path", /^\/tmp\/projects\/folder-test-worktrees\/a\d+-on-project$/);
 
   // the dialog remembers the project; a second agent on it gets another worktree, never the folder itself
-  await page.getByRole("button", { name: "+ New", exact: true }).click();
+  await page.locator("#btn-new").click();
   await expect(dlg.locator('[name="cwd"]')).toHaveValue("/tmp/projects/folder-test");
   await expect(dlg.locator('[name="worktree"]')).toHaveCount(0);
   await dlg.locator('[name="title"]').fill("Second on project");
   await dlg.locator('[name="engine"]').selectOption("mock");
   await dlg.getByRole("button", { name: "Start" }).click();
   await expect(page.locator("#head-title")).toHaveValue("Second on project");
-  await expect(page.locator("#head-cwd")).toHaveText(/^\/tmp\/projects\/folder-test-worktrees\/a\d+-second-on-project$/);
+  await expect(page.locator("#head-cwd")).toHaveAttribute("data-path", /^\/tmp\/projects\/folder-test-worktrees\/a\d+-second-on-project$/);
 });
 
 // UI pass: a long markdown answer, a multi-line draft, the rail, the tree context menu
@@ -644,7 +643,7 @@ test("settings: new agent defaults", async ({ page }) => {
   await page.locator("#set-default-engine").selectOption("mock");
   await page.locator("#set-default-model").selectOption("mock-fast");
   await page.locator("#set-default-effort").selectOption("low");
-  await page.getByRole("button", { name: "Done" }).click();
+  await page.getByRole("button", { name: "Done", exact: true }).click();
   await page.reload();
   await page.keyboard.press("Control+n");
   const dlg = page.locator("#dlg-new");
@@ -657,5 +656,5 @@ test("settings: new agent defaults", async ({ page }) => {
   await expect(page.locator("#head-effort")).toHaveValue("low");
   await page.locator("#btn-settings").click();
   await page.locator("#set-default-effort").selectOption("high");
-  await page.getByRole("button", { name: "Done" }).click();
+  await page.getByRole("button", { name: "Done", exact: true }).click();
 });

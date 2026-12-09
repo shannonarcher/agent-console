@@ -18,13 +18,17 @@ use crate::metrics::Metrics;
 use crate::protocol::{now_ms, now_ms_f64, ClientOp, ThemeSettings, TreeNode, Usage};
 use crate::store::Store;
 
+mod cleanup;
 mod compact;
 mod delegate;
+mod prflow;
 mod profile;
 mod runs;
+mod skillflow;
 mod spawn;
 mod taskflow;
 mod tools;
+mod updates;
 
 pub use crate::bus::Client;
 use crate::bus::Bus;
@@ -101,6 +105,9 @@ struct Runtime {
     memory_seen: Option<u64>,
 }
 
+/// Work done off the actor, applied on it (see `job_tx`).
+type Job = Box<dyn FnOnce(&mut Manager) + Send>;
+
 pub struct Manager {
     store: Store,
     rt: HashMap<String, Runtime>,
@@ -120,6 +127,24 @@ pub struct Manager {
     routine_check: Instant,
     routines_ready: bool,
     started: Instant,
+    /// The shared skills library (skills.rs, agents/skillflow.rs).
+    skills: crate::skills::Skills,
+    /// Draft-PR close-outs (closeout.rs, agents/prflow.rs): the gh binary, agents with one
+    /// running, and when review tasks were last checked against GitHub.
+    gh_bin: String,
+    closing: HashSet<String>,
+    pr_check: u64,
+    pr_poll_ms: u64,
+    /// Work finished off the actor (a close-out, a PR check), applied on it.
+    job_tx: mpsc::UnboundedSender<Job>,
+    job_rx: mpsc::UnboundedReceiver<Job>,
+    /// Update channels and self-update (updater.rs, agents/updates.rs).
+    upd: updates::UpdState,
+    /// Cleaning up finished children (agents/cleanup.rs): an auto pass in flight, when the
+    /// last one ran, and how often.
+    cleanup_busy: bool,
+    cleanup_tick: Instant,
+    cleanup_every: u64,
     registry: Registry,
     theme: ThemeSettings,
     default_cwd: String,
@@ -172,6 +197,7 @@ impl Manager {
         let (compact_tx, compact_rx) = mpsc::unbounded_channel();
         let (poll_tx, poll_rx) = mpsc::unbounded_channel();
         let (health_tx, health_rx) = mpsc::unbounded_channel();
+        let (job_tx, job_rx) = mpsc::unbounded_channel();
         agent_count.store(store.tree.nodes.len(), Ordering::Relaxed);
         Manager {
             store,
@@ -193,6 +219,18 @@ impl Manager {
             routine_check: Instant::now(),
             routines_ready: false,
             started: Instant::now(),
+            skills: crate::skills::Skills::open(&cfg.state_dir),
+            gh_bin: cfg.gh_bin.clone(),
+            closing: HashSet::new(),
+            // the first look at open PRs comes a minute after start (sooner with a short poll)
+            pr_check: now_ms().saturating_sub(cfg.pr_poll_secs.saturating_sub(60).max(cfg.pr_poll_secs / 2) * 1000),
+            pr_poll_ms: cfg.pr_poll_secs * 1000,
+            job_tx,
+            job_rx,
+            upd: updates::UpdState::new(cfg),
+            cleanup_busy: false,
+            cleanup_tick: Instant::now(),
+            cleanup_every: cfg.auto_archive_tick_secs,
             registry: Registry {
                 enabled: cfg.engines.clone(),
                 claude_bin: cfg.claude_bin.clone(),
@@ -251,6 +289,7 @@ impl Manager {
                     self.metrics.event.add(t.elapsed().as_secs_f64() * 1000.0);
                 }
                 Some(done) = self.spawn_rx.recv() => self.finish_spawn(done),
+                Some(job) = self.job_rx.recv() => job(&mut self),
                 Some(done) = self.compact_rx.recv() => self.finish_compact(done),
                 Some(done) = self.poll_rx.recv() => self.finish_poll(done),
                 Some(h) = self.health_rx.recv() => self.finish_health(h),
@@ -294,6 +333,12 @@ impl Manager {
                             self.mcp_spawn(caller.as_deref(), &args, reply);
                         } else if tool == "delegate" {
                             self.mcp_delegate(caller.as_deref(), &args, reply);
+                        } else if tool == "archive_finished" {
+                            // answered when the git checks are done
+                            self.mcp_archive_finished(caller.as_deref(), &args, reply);
+                        } else if tool == "open_draft_pr" {
+                            // answered when the close-out is done
+                            self.mcp_open_draft_pr(caller.as_deref(), &args, reply);
                         } else if tool == "history_search" {
                             // answered by the index thread
                             self.mcp_history_search(caller.as_deref(), &args, reply);
@@ -313,6 +358,9 @@ impl Manager {
                     self.idle_sweep();
                     self.tick_routines();
                     self.tick_health();
+                    self.tick_prs();
+                    self.tick_updates();
+                    self.tick_cleanup();
                 }
             }
         }
@@ -334,6 +382,7 @@ impl Manager {
             "tasks": self.tasks_json(),
             "notify": self.notify.public_json(),
             "health": self.health,
+            "skills": self.skills_json(),
         })
     }
 
@@ -513,6 +562,16 @@ impl Manager {
             | ClientOp::MemoryGet { .. }
             | ClientOp::MemorySave { .. }) => self.profile_op(client, op)?,
             op @ (ClientOp::RoutineSave { .. } | ClientOp::RoutineToggle { .. } | ClientOp::RoutineDelete { .. } | ClientOp::RoutineRun { .. }) => self.routine_op(client, op, request_id)?,
+            op @ (ClientOp::SkillGet { .. } | ClientOp::SkillSave { .. } | ClientOp::SkillDelete { .. }) => self.skill_op(client, op)?,
+            op @ (ClientOp::UpdateGet | ClientOp::UpdateSettings { .. } | ClientOp::UpdateCheck | ClientOp::UpdateInstall) => self.update_op(client, op)?,
+            op @ (ClientOp::CleanupPreview | ClientOp::CleanupApply { .. } | ClientOp::ArchiveDone { .. }) => self.cleanup_op(client, op)?,
+            ClientOp::Redirect { node, brief } => {
+                let brief = brief.trim().to_string();
+                if brief.is_empty() {
+                    return Err("say what to change".into());
+                }
+                self.redirect(None, &node, &brief)?;
+            }
             ClientOp::Send { node, text } => {
                 self.send(&node, text.clone())?;
                 self.note_step_in(&node, &format!("wrote: \"{}\"", excerpt(&text)));
@@ -556,7 +615,7 @@ impl Manager {
             }
             ClientOp::TaskClose { id } => {
                 let t = self.tasks.get(&id).cloned().ok_or("no such task")?;
-                if crate::tasks::is_open(&t.status) {
+                if crate::tasks::is_live(&t.status) {
                     self.move_task(&id, "stopped", "closed by the user");
                 }
             }
@@ -603,6 +662,15 @@ impl Manager {
                         return Err(format!("effort must be low, medium or high, not {e}"));
                     }
                     self.theme.default_effort = e.to_string();
+                }
+                if let Some(a) = settings.get("auto_archive").and_then(|v| v.as_bool()) {
+                    self.theme.auto_archive = a;
+                }
+                if let Some(m) = settings.get("archive_after_min").and_then(|v| v.as_u64()) {
+                    if m > 24 * 60 {
+                        return Err("archive after at most 1440 minutes".into());
+                    }
+                    self.theme.archive_after_min = m;
                 }
                 self.store.save_theme(&self.theme);
                 let hello = self.hello();
@@ -677,6 +745,10 @@ impl Manager {
         }
         if let Some(c) = self.routine_prompt(&n) {
             profile.push_str(&format!("\n\n{c}"));
+        }
+        let catalog = self.skill_catalog();
+        if !catalog.is_empty() {
+            profile.push_str(&format!("\n\n{catalog}"));
         }
         profile.push_str(&format!("\n\n{memory}"));
         let resume = resume && n.session_id.is_some();
@@ -905,6 +977,9 @@ impl Manager {
             if let Some(n) = self.store.get_mut(m) {
                 n.archived = archived;
                 n.updated = now_ms();
+            }
+            if !archived {
+                self.unpark(m);
             }
         }
         self.emit_tree();
@@ -1531,6 +1606,7 @@ impl Manager {
             delegated: false,
             inbox: vec![],
             routine: None,
+            parked: None,
         };
         self.store.add(s);
         self.agent_count.store(self.store.tree.nodes.len(), Ordering::Relaxed);

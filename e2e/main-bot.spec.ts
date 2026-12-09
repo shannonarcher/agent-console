@@ -27,8 +27,8 @@ test("main bot: default chat, child cards, open a child, step in, report", async
   writeFileSync(`${PROJECTS}/demo/README.md`, "# demo\n");
 
   await page.goto("/");
-  await page.evaluate(() => document.documentElement.setAttribute("data-theme", "console-dark"));
-  await page.getByRole("button", { name: "+ New", exact: true }).click();
+  await page.evaluate(() => document.documentElement.setAttribute("data-theme", "delta-dark"));
+  await page.locator("#btn-new").click();
   const dlg = page.locator("#dlg-new");
   await dlg.locator('[name="title"]').fill("Main bot");
   await dlg.locator('[name="engine"]').selectOption("mock");
@@ -36,7 +36,8 @@ test("main bot: default chat, child cards, open a child, step in, report", async
   await dlg.getByRole("button", { name: "Start" }).click();
   await expect(page.locator("#head-title")).toHaveValue("Main bot");
   await expect(page.locator(".main-chip")).toBeVisible();
-  await expect(page.locator("#tree .node", { hasText: "Main bot" }).locator(".main-mark")).toBeVisible();
+  // the main bot is pinned at the top of the list
+  await expect(page.locator("#tree-pinned .node", { hasText: "Main bot" })).toBeVisible();
   const mainId = new URL(page.url()).searchParams.get("chat")!;
 
   // the bot delegates: a card with the child's live status

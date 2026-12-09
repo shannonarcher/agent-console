@@ -1,11 +1,12 @@
 // Every agent has a profile: an animated avatar, persona, instructions and rules, plus a
-// notes file (memory). Top-level agents also have schedules and webhooks. All of it is
-// edited in the right rail; the New dialog can set the profile at spawn.
+// notes file (memory). The rail also has the agent's routines and the shared skills
+// library. All of it is edited in the right rail; the New dialog can set the profile at spawn.
 import { createEffect, createSignal, For, on, Show } from "solid-js";
-import { current, memory, node, send, tree } from "../store";
+import { current, memory, node, send, tree, userName } from "../store";
 import type { Avatar, Profile, TreeNode } from "../types";
-import { stripeColor } from "./icons";
+import { Icon, stripeColor } from "./icons";
 import { RoutinesTab } from "./Routines";
+import { setOpenSkill, SkillsTab } from "./Skills";
 
 export const SHAPES = ["round", "square", "antenna", "visor"] as const;
 export const COLORS = ["#7c5cff", "#ff8800", "#22aa66", "#e0457b", "#2f80ed", "#c9a227"];
@@ -19,6 +20,15 @@ export function AgentAvatar(p: { avatar: Avatar; id?: string; class?: string; ti
     <span id={p.id} class={`avatar face ${p.avatar.shape} ${p.class ?? ""}`} style={{ "--face": p.avatar.color }} aria-hidden="true" title={p.title}>
       <i class="eye l" />
       <i class="eye r" />
+    </span>
+  );
+}
+
+/** The user's round avatar: the first letter of their name (Settings > General). */
+export function UserAvatar(p: { class?: string }) {
+  return (
+    <span class={"avatar user-av " + (p.class ?? "")} aria-hidden="true">
+      {(userName().trim()[0] ?? "Y").toUpperCase()}
     </span>
   );
 }
@@ -80,8 +90,14 @@ export function setRailOpen(v: boolean) {
     localStorage.setItem(RAIL_KEY, v ? "1" : "0");
   } catch {}
 }
-type Tab = "profile" | "memory" | "routines";
+type Tab = "profile" | "memory" | "routines" | "skills";
 const [tab, setTab] = createSignal<Tab>("profile");
+/** Opens the rail on the Skills tab with one skill open (a skill card's Open). */
+export function showSkill(slug: string) {
+  setOpenSkill(slug);
+  setTab("skills");
+  setRailOpen(true);
+}
 
 function ProfileTab(p: { n: TreeNode }) {
   const [avatar, setAvatar] = createSignal<Avatar>(avatarOf(p.n));
@@ -208,19 +224,26 @@ export function Rail() {
     ["profile", "Profile"],
     ["memory", "Memory"],
     ["routines", "Routines"],
+    ["skills", "Skills"],
   ];
   const shown = () => (tabs().some(([id]) => id === tab()) ? tab() : "profile");
   return (
     <aside id="rail" hidden={!railOpen() || !n() || !!n()?.readonly} aria-label="Agent details">
       <Show when={n()}>
-        <div class="rail-tabs" role="tablist">
-          <For each={tabs()}>
-            {([id, label]) => (
-              <button type="button" role="tab" id={`rail-tab-${id}`} aria-selected={shown() === id} class={"tab" + (shown() === id ? " sel" : "")} onClick={() => setTab(id)}>
-                {label}
-              </button>
-            )}
-          </For>
+        <div class="rail-bar">
+          <div class="rail-tabs" role="tablist">
+            <For each={tabs()}>
+              {([id, label]) => (
+                <button type="button" role="tab" id={`rail-tab-${id}`} aria-selected={shown() === id} class={"tab" + (shown() === id ? " sel" : "")} onClick={() => setTab(id)}>
+                  {label}
+                </button>
+              )}
+            </For>
+          </div>
+          <span class="grow" />
+          <button type="button" class="icon-btn" id="rail-close" title="Close the right pane" aria-label="Close the right pane" onClick={() => setRailOpen(false)}>
+            <Icon name="panel" />
+          </button>
         </div>
         <div class="rail-body" role="tabpanel" aria-labelledby={`rail-tab-${shown()}`}>
           <Show when={shown() === "profile"}>
@@ -231,6 +254,9 @@ export function Rail() {
           </Show>
           <Show when={shown() === "routines"}>
             <RoutinesTab n={n()!} />
+          </Show>
+          <Show when={shown() === "skills"}>
+            <SkillsTab />
           </Show>
         </div>
       </Show>

@@ -130,6 +130,15 @@ below), `IDLE_MINUTES`, `RUST_LOG`. See
 [PROGRESS.md](PROGRESS.md) for the full list and for design notes on the engine host,
 reconnect protocol, routines and context compaction.
 
+### Updates and skills
+
+Settings > Updates switches between the `stable` and `nightly` channels and checks once a
+day for a newer build; a downloaded build is checksum-verified, installed once agents are
+between turns, health-checked after the restart, and rolled back if it does not come up.
+Skills live as `SKILL.md` folders under `state/skills/` and are shared by every agent (the
+Skills tab in the right rail). See [PROGRESS.md](PROGRESS.md) for the details and the
+`UPDATE_*` settings.
+
 ## Security notes
 
 The server listens on `127.0.0.1` only. It is not hardened for exposure to a network or the

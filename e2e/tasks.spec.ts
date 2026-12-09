@@ -27,7 +27,7 @@ async function mcp(caller: string, tool: string, args: Record<string, unknown>) 
 async function openMain(page: Page): Promise<string> {
   await page.goto("/");
   if (!(await page.locator(".main-chip").isVisible().catch(() => false))) {
-    await page.getByRole("button", { name: "+ New", exact: true }).click();
+    await page.locator("#btn-new").click();
     const dlg = page.locator("#dlg-new");
     await dlg.locator('[name="title"]').fill("Main bot");
     await dlg.locator('[name="engine"]').selectOption("mock");
@@ -35,7 +35,7 @@ async function openMain(page: Page): Promise<string> {
     await dlg.getByRole("button", { name: "Start" }).click();
   }
   await expect(page.locator(".main-chip")).toBeVisible();
-  await page.evaluate(() => document.documentElement.setAttribute("data-theme", "console-dark"));
+  await page.evaluate(() => document.documentElement.setAttribute("data-theme", "delta-dark"));
   return new URL(page.url()).searchParams.get("chat")!;
 }
 
@@ -72,7 +72,7 @@ test("tasks: panel, needs you, open the agent, redirect, recently closed", async
   await page.evaluate(() => document.documentElement.setAttribute("data-theme", "console-light"));
   await page.mouse.move(640, 400);
   await page.screenshot({ path: `${SHOT}/33-light-main.png`, animations: "disabled" });
-  await page.evaluate(() => document.documentElement.setAttribute("data-theme", "console-dark"));
+  await page.evaluate(() => document.documentElement.setAttribute("data-theme", "delta-dark"));
 
   // click the task: the agent's own chat, where the approval waits
   await askRow.locator(".task-title").click();

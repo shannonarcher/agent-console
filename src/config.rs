@@ -42,6 +42,20 @@ pub struct Config {
     /// Check engine logins and connectors on start and this often (HEALTH_CHECK_MINUTES,
     /// default 60; 0 turns the checks off).
     pub health_check_mins: u64,
+    /// The GitHub CLI used for draft-PR close-outs (GH_BIN, default `gh`).
+    pub gh_bin: String,
+    /// How often tasks in review are checked against their PR on GitHub (PR_POLL_SECS, default 300).
+    pub pr_poll_secs: u64,
+    /// Self-update: the GitHub repo releases come from (UPDATE_REPO), another base URL or a
+    /// local release folder instead (UPDATE_BASE_URL, for tests), how long a restarted
+    /// console has to pass its health check (UPDATE_HEALTH_SECS, default 90), and how long a
+    /// downloaded update waits for agents to finish their turns (UPDATE_MAX_WAIT_MINS, default 180).
+    pub update_repo: String,
+    pub update_base: Option<String>,
+    pub update_health_secs: u64,
+    pub update_max_wait_mins: u64,
+    /// How often the auto-archive pass looks for finished children (AUTO_ARCHIVE_TICK_SECS, default 60).
+    pub auto_archive_tick_secs: u64,
 }
 
 impl Config {
@@ -86,6 +100,13 @@ impl Config {
             watch_static: env::var("WATCH_STATIC").map(|v| v != "0" && v != "false").unwrap_or(true),
             health_check_mins: env::var("HEALTH_CHECK_MINUTES").ok().and_then(|p| p.parse().ok()).unwrap_or(60),
             routine_card_timeout_mins: env::var("ROUTINE_CARD_TIMEOUT_MINUTES").ok().and_then(|p| p.parse().ok()).filter(|m: &f64| *m > 0.0).unwrap_or(0.0),
+            auto_archive_tick_secs: env::var("AUTO_ARCHIVE_TICK_SECS").ok().and_then(|p| p.parse().ok()).filter(|p: &u64| *p > 0).unwrap_or(60),
+            update_repo: env::var("UPDATE_REPO").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| crate::updater::DEFAULT_REPO.into()),
+            update_base: env::var("UPDATE_BASE_URL").ok().filter(|s| !s.is_empty()),
+            update_health_secs: env::var("UPDATE_HEALTH_SECS").ok().and_then(|p| p.parse().ok()).filter(|p: &u64| *p > 0).unwrap_or(90),
+            update_max_wait_mins: env::var("UPDATE_MAX_WAIT_MINS").ok().and_then(|p| p.parse().ok()).unwrap_or(180),
+            pr_poll_secs: env::var("PR_POLL_SECS").ok().and_then(|p| p.parse().ok()).filter(|p: &u64| *p > 0).unwrap_or(300),
+            gh_bin: env::var("GH_BIN").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "gh".into()),
         }
     }
 }

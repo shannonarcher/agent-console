@@ -1,9 +1,11 @@
 import { createEffect, createMemo, createRoot, createSelector, createSignal, For, onCleanup, Show } from "solid-js";
-import { archivedOpen, connected, current, engineLabel, openNode, send, setArchivedOpen, tree, turn } from "../store";
+import { archivedOpen, connected, current, engineLabel, openNode, send, setArchivedOpen, tree, turn, unread, userName } from "../store";
 import type { TreeNode } from "../types";
 import { confirmDialog, openNewDialog, openSettings } from "./Dialogs";
+import { CleanupDialog, openCleanup } from "./Cleanup";
 import { Icon, stripeColor, type IconName } from "./icons";
-import { AgentAvatar, avatarOf } from "./Profile";
+import { AgentAvatar, avatarOf, UserAvatar } from "./Profile";
+import { openPalette } from "./Palette";
 
 // parent id -> child ids, in server order. Recomputed only when the tree's shape changes,
 // not when a node's status or title changes.
@@ -167,8 +169,38 @@ function ContextMenu() {
   );
 }
 
-function NodeRow(p: { id: string }) {
+// Folded rows (agents whose children are hidden, project folders), per browser.
+const FOLD_KEY = "ac.folds";
+const [folds, setFolds] = createSignal<Record<string, boolean>>(
+  (() => {
+    try {
+      return JSON.parse(localStorage.getItem(FOLD_KEY) || "{}") as Record<string, boolean>;
+    } catch {
+      return {};
+    }
+  })(),
+);
+function toggleFold(key: string) {
+  const next = { ...folds(), [key]: !folds()[key] };
+  if (!next[key]) delete next[key];
+  setFolds(next);
+  try {
+    localStorage.setItem(FOLD_KEY, JSON.stringify(next));
+  } catch {}
+}
+
+/** A row's status on the right: a spinner while working, amber while it waits on the user,
+ * blue when a turn finished while another chat was open, nothing when idle. */
+function dotClass(n: TreeNode) {
+  if (n.status === "waiting") return "waiting";
+  if (turn[n.id] || n.status === "working") return "working";
+  if (unread[n.id]) return "unread";
+  return n.status;
+}
+
+function NodeRow(p: { id: string; depth: number }) {
   const n = () => tree.nodes[p.id] ?? GHOST;
+  const hasKids = () => !!byParent().get(p.id)?.length;
   let row!: HTMLDivElement;
   const menuHere = () => {
     const r = row.getBoundingClientRect();
@@ -177,24 +209,26 @@ function NodeRow(p: { id: string }) {
   return (
     <div
       ref={row}
-      class={"node " + n().status + (isActive(p.id) ? " active" : "") + (n().readonly ? " readonly" : "") + (n().perm_mode === "ask" ? " ask" : "") + (n().routine ? " routine" : "")}
+      class={
+        "node " + n().status + (isActive(p.id) ? " active" : "") + (n().readonly ? " readonly" : "") + (n().perm_mode === "ask" ? " ask" : "") +
+        (n().routine ? " routine-run" : "") + (n().archived ? " archived" : "") + (unread[p.id] ? " unread" : "")
+      }
       data-id={p.id}
       tabindex={0}
-      style={{ "--stripe": stripeColor(p.id) }}
-      title={`${p.id} · ${engineLabel(n().engine)} ${n().model}@${n().effort}\n${n().cwd}${n().branch ? ` (${n().branch})` : ""}`}
+      style={{ "--stripe": stripeColor(p.id), "--depth": p.depth }}
+      title={`${n().title}\n${engineLabel(n().engine)} ${n().model}@${n().effort}${n().readonly ? " · subagent" : ""}\n${n().cwd}${n().branch ? ` (${n().branch})` : ""}`}
       onClick={(e) => {
-        const act = (e.target as HTMLElement).closest<HTMLElement>("[data-act]")?.dataset.act;
+        const btn = (e.target as HTMLElement).closest<HTMLElement>("[data-act]");
+        const act = btn?.dataset.act;
+        if (act) e.stopPropagation();
+        if (act === "fold") return toggleFold(p.id);
         if (act === "menu") {
-          e.stopPropagation();
-          const b = (e.target as HTMLElement).closest<HTMLElement>("[data-act]")!.getBoundingClientRect();
+          const b = btn!.getBoundingClientRect();
           openMenu(p.id, b.left, b.bottom + 4, row);
           return;
         }
-        if (act === "child") {
-          e.stopPropagation();
-          openNewDialog(p.id);
-          return;
-        }
+        if (act === "restore") return send({ op: "restore", node: p.id });
+        if (act === "child") return openNewDialog(p.id);
         openNode(p.id);
       }}
       onContextMenu={(e) => {
@@ -205,6 +239,7 @@ function NodeRow(p: { id: string }) {
         if (e.target !== row) return;
         if (e.key === "Enter" || e.key === " ") openNode(p.id);
         else if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) menuHere();
+        else if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && hasKids() && !!folds()[p.id] === (e.key === "ArrowRight")) toggleFold(p.id);
         else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
           const rows = [...document.querySelectorAll<HTMLElement>("#tree .node")];
           rows[rows.indexOf(row) + (e.key === "ArrowDown" ? 1 : -1)]?.focus();
@@ -212,6 +247,11 @@ function NodeRow(p: { id: string }) {
         e.preventDefault();
       }}
     >
+      <span class={"chev" + (folds()[p.id] ? "" : " open")} data-act={hasKids() ? "fold" : undefined} aria-hidden="true">
+        <Show when={hasKids()}>
+          <Icon name="chevron" />
+        </Show>
+      </span>
       <AgentAvatar avatar={avatarOf(n())} />
       <span class="title">{n().title}</span>
       <Show when={n().routine}>
@@ -219,15 +259,19 @@ function NodeRow(p: { id: string }) {
           <Icon name="repeat" />
         </span>
       </Show>
-      <Show when={n().main}>
-        <span class="main-mark" title="Main bot">
-          <Icon name="star" />
+      <Show when={n().readonly}>
+        <span class="sub-mark" title="Subagent (read-only)">
+          <Icon name="eye" />
         </span>
       </Show>
-      <span class="badge">{n().readonly ? "sub" : n().effort}</span>
-      <span class={"dot " + n().status} title={n().status} />
+      <span class={"dot " + dotClass(n())} title={unread[p.id] ? "new output" : n().status} />
       <span class="actions">
-        <Show when={!n().readonly}>
+        <Show when={n().archived}>
+          <button class="ghost-btn restore" data-act="restore" tabindex={-1} title="Restore" aria-label={`Restore ${n().title}`}>
+            Restore
+          </button>
+        </Show>
+        <Show when={!n().readonly && !n().archived}>
           <button class="icon-btn" data-act="child" tabindex={-1} title="New child agent" aria-label="New child agent">
             <Icon name="plus" />
           </button>
@@ -240,29 +284,56 @@ function NodeRow(p: { id: string }) {
   );
 }
 
-/** Children of `parent`. At the root only non-archived agents; below a node, all of them. */
-function Branch(p: { parent: string | null }) {
+/** Children of `parent`: all but the archived ones, which are listed once, in Archived
+ * (finished routine runs among them); under an archived parent its whole subtree shows there. */
+function Branch(p: { parent: string; depth: number }) {
   const kids = () => {
     const list = byParent().get(p.parent) || [];
-    // a finished routine run is tucked away (its report card and the routine's history open it)
-    if (p.parent !== null) return list.filter((id) => !(tree.nodes[id]?.routine && tree.nodes[id]?.archived));
-    // the main bot is listed first
-    const live = list.filter((id) => !tree.nodes[id]?.archived);
-    return [...live.filter((id) => tree.nodes[id]?.main), ...live.filter((id) => !tree.nodes[id]?.main)];
+    return tree.nodes[p.parent]?.archived ? list : list.filter((id) => !tree.nodes[id]?.archived);
   };
-  return <For each={kids()}>{(id) => <Subtree id={id} />}</For>;
+  return <For each={kids()}>{(id) => <Subtree id={id} depth={p.depth} />}</For>;
 }
 
-function Subtree(p: { id: string }) {
+function Subtree(p: { id: string; depth: number }) {
   return (
     <>
-      <NodeRow id={p.id} />
-      <Show when={byParent().get(p.id)?.length}>
+      <NodeRow id={p.id} depth={p.depth} />
+      <Show when={byParent().get(p.id)?.length && !folds()[p.id]}>
         <div class="children">
-          <Branch parent={p.id} />
+          <Branch parent={p.id} depth={p.depth + 1} />
         </div>
       </Show>
     </>
+  );
+}
+
+const baseName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+const monthOf = (ms: number) => new Date(ms).toLocaleDateString([], { month: "long", year: "numeric" });
+
+/** A project folder and the agents working in it (Delta's Projects group). */
+function ProjectGroup(p: { path: string; ids: string[] }) {
+  const key = () => "p:" + p.path;
+  const open = () => !folds()[key()];
+  return (
+    <div class="project" data-project={p.path}>
+      <div
+        class="folder-row"
+        role="button"
+        tabindex={0}
+        aria-expanded={open()}
+        title={p.path}
+        onClick={() => toggleFold(key())}
+        onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), toggleFold(key()))}
+      >
+        <span class="folder-ic">
+          <Icon name={open() ? "folder-open" : "folder"} />
+        </span>
+        <span class="title">{baseName(p.path) || p.path}</span>
+      </div>
+      <Show when={open()}>
+        <For each={p.ids}>{(id) => <Subtree id={id} depth={0} />}</For>
+      </Show>
+    </div>
   );
 }
 
@@ -273,49 +344,120 @@ export function Sidebar() {
       return n?.archived && (!n.parent || !tree.nodes[n.parent]?.archived);
     });
   const liveRoots = () => (byParent().get(null) || []).filter((id) => !tree.nodes[id]?.archived);
+  // Pinned: the main bot. Projects: every other top-level agent, under its project folder.
+  const pinned = () => liveRoots().filter((id) => tree.nodes[id]?.main);
+  const folderOf = (id: string) => tree.nodes[id]?.project || tree.nodes[id]?.cwd || "";
+  const projects = () => {
+    const m = new Map<string, string[]>();
+    for (const id of liveRoots()) {
+      const k = folderOf(id);
+      if (tree.nodes[id]?.main || !k) continue;
+      const list = m.get(k);
+      if (list) list.push(id);
+      else m.set(k, [id]);
+    }
+    return [...m.entries()].map(([path, ids]) => ({ path, ids }));
+  };
+  const loose = () => liveRoots().filter((id) => !tree.nodes[id]?.main && !folderOf(id));
+  // Archived: newest first, by month
+  const archivedMonths = () => {
+    const at = (id: string) => tree.nodes[id]?.updated ?? tree.nodes[id]?.created ?? 0;
+    const m = new Map<string, string[]>();
+    for (const id of [...archivedRoots()].sort((a, b) => at(b) - at(a))) {
+      const k = monthOf(at(id));
+      const list = m.get(k);
+      if (list) list.push(id);
+      else m.set(k, [id]);
+    }
+    return [...m.entries()];
+  };
+  const toggleArchived = () => setArchivedOpen((v) => !v);
   return (
     <aside id="sidebar" hidden={!sideOpen()}>
-      <div class="side-head">
-        <span class="brand">
-          <span class="brand-mark" aria-hidden="true" />
-          Agent Console
-        </span>
-        <button id="btn-new" class="btn small" title="New agent (Ctrl+N)" onClick={() => openNewDialog(null)}>
-          + New
-        </button>
+      <div class="side-head bar">
         <button id="btn-side-close" class="icon-btn" title="Hide the agent list" aria-label="Hide the agent list" onClick={() => setSideOpen(false)}>
           <Icon name="sidebar" />
+        </button>
+        <button id="btn-palette" class="icon-btn" title="Search agents and commands (Ctrl+K)" aria-label="Search agents and commands" onClick={() => openPalette()}>
+          <Icon name="search" />
+        </button>
+        <span class="grow" />
+        <button id="btn-new" class="icon-btn" title="New agent (Ctrl+N)" aria-label="New agent" onClick={() => openNewDialog(null)}>
+          <Icon name="plus" />
+        </button>
+      </div>
+      <div class="side-org">
+        <span class="org-name">Agent Console</span>
+        <span class="grow" />
+        <button id="btn-cleanup" class="icon-btn" title="Clean up finished: archive children whose job is done" aria-label="Clean up finished" onClick={openCleanup}>
+          <Icon name="sweep" />
         </button>
       </div>
       <nav id="tree" aria-label="Agents">
         <Show when={!liveRoots().length && !archivedRoots().length}>
           <div class="tree-empty">
-            No agents yet.
-            <br />
-            Use <b>+ New</b> or press <kbd>Ctrl</kbd>+<kbd>N</kbd> to start one.
+            No agents yet. Press <kbd>Ctrl</kbd>+<kbd>N</kbd> to start one.
           </div>
         </Show>
-        <Branch parent={null} />
-        <Show when={archivedRoots().length}>
-          <div class={"tree-group-title" + (archivedOpen() ? " open" : "")} onClick={() => setArchivedOpen((v) => !v)}>
-            <Icon name="chevron" />
-            {`Archived (${archivedRoots().length})`}
+        <Show when={pinned().length}>
+          <div class="tree-group" id="tree-pinned">
+            <div class="group-label">Pinned</div>
+            <For each={pinned()}>{(id) => <Subtree id={id} depth={0} />}</For>
           </div>
-          <Show when={archivedOpen()}>
-            <For each={archivedRoots()}>{(id) => <Subtree id={id} />}</For>
-          </Show>
+        </Show>
+        <Show when={projects().length}>
+          <div class="tree-group" id="tree-projects">
+            <div class="group-label">Projects</div>
+            <For each={projects()}>{(g) => <ProjectGroup path={g.path} ids={g.ids} />}</For>
+          </div>
+        </Show>
+        <Show when={loose().length}>
+          <div class="tree-group" id="tree-threads">
+            <div class="group-label">Threads</div>
+            <For each={loose()}>{(id) => <Subtree id={id} depth={0} />}</For>
+          </div>
+        </Show>
+        <Show when={archivedRoots().length}>
+          <div class="tree-group">
+            <div
+              class={"tree-group-title group-label" + (archivedOpen() ? " open" : "")}
+              role="button"
+              tabindex={0}
+              aria-expanded={archivedOpen()}
+              onClick={toggleArchived}
+              onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), toggleArchived())}
+            >
+              {`Archived (${archivedRoots().length})`}
+              <Icon name="chevron" />
+            </div>
+            <Show when={archivedOpen()}>
+              <div class="archived-list" id="archived-list">
+                <For each={archivedMonths()}>
+                  {([month, ids]) => (
+                    <>
+                      <div class="month-label">{month}</div>
+                      <For each={ids}>{(id) => <Subtree id={id} depth={0} />}</For>
+                    </>
+                  )}
+                </For>
+              </div>
+            </Show>
+          </div>
         </Show>
       </nav>
       <ContextMenu />
-      <div class="side-foot">
-        <button id="btn-end-idle" class="icon-btn" title="End all idle agents now" onClick={() => send({ op: "end_idle" })}>
+      <CleanupDialog />
+      <div class="side-foot bar">
+        <UserAvatar />
+        <span class="user-name" title="Your name: Settings > General">
+          {userName()}
+        </span>
+        <span class="grow" />
+        <span id="conn" class={"conn" + (connected() ? " on" : "")} title={connected() ? "connected" : "disconnected"} role="status" aria-label={connected() ? "connected" : "disconnected"} />
+        <button id="btn-end-idle" class="icon-btn" title="End all idle agents now" aria-label="End all idle agents now" onClick={() => send({ op: "end_idle" })}>
           <Icon name="broom" />
         </button>
-        <span class="grow" />
-        <span id="conn" class={"conn" + (connected() ? " on" : "")} title={connected() ? "connected" : "disconnected"}>
-          ●
-        </span>
-        <button id="btn-settings" class="icon-btn" title="Settings" onClick={openSettings}>
+        <button id="btn-settings" class="icon-btn" title="Settings" aria-label="Settings" onClick={openSettings}>
           <Icon name="gear" />
         </button>
       </div>

@@ -122,6 +122,7 @@ async fn healthz(State(s): State<AppState>) -> Json<serde_json::Value> {
         "host_reconnects": s.link.reconnects(),
         "uptime_s": s.started.elapsed().as_secs(),
         "engines": s.engines,
+        "version": crate::updater::current(),
     }))
 }
 
