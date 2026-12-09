@@ -120,8 +120,12 @@ re!(GIT_PUSH, r"\bgit\s+push\b");
 re!(PR_MERGE, r"\bgh\s+pr\s+merge\b");
 re!(KILL, r"(?i)\b(kill|pkill|killall|taskkill|Stop-Process)\b");
 re!(PRINTENV, r"(?i)\b(printenv|Get-ChildItem\s+env:|dir\s+env:)\b|(^|[;&|]\s*)env\s*($|[;&|])");
-re!(DOT_DIRS, r"(?i)(^|[\\/~])\.(grok|claude)([\\/]|$)");
-re!(READ_CMD, r"^\s*(cat|head|tail|ls|rg|grep)\b");
+re!(DOT_DIRS, r#"(?i)(^|[\\/~])\.(grok|claude)([\\/\s"');|&]|$)"#);
+re!(TOOL_RESULTS, r#"(?i)(^|[\\/~])\.claude[\\/]projects[\\/][^\\/\s"']+[\\/]tool-results([\\/\s"')]|$)"#);
+re!(PARENT_DIR, r#"(^|[\\/\s"'])\.\.([\\/\s"']|$)"#);
+re!(REDIRECT, r"(?:^|[^<>&\d])\d*&?>>?\|?\s*([^\s;&|<>()]+)");
+re!(SED_IN_PLACE, r"(^|\s)(-[a-zA-Z]*i|--in-place)");
+re!(FIND_WRITES, r"(?i)\s-(delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)\b");
 re!(SUBST, r"\$\(|`|>");
 re!(SPLIT, r"\s*(?:&&|\|\||;|\|)\s*");
 
@@ -168,13 +172,123 @@ pub fn hard_deny_reason(r: &ToolRequest) -> Option<&'static str> {
     if PRINTENV.is_match(&t.command) {
         return Some("prints the environment");
     }
-    if (r.kind == "edit" || r.kind == "execute")
-        && DOT_DIRS.is_match(&t.all)
-        && !(r.kind == "execute" && READ_CMD.is_match(&t.command))
-    {
+    let dot_dir_write = match r.kind {
+        "edit" => DOT_DIRS.is_match(&t.all),
+        "execute" => t.paths.iter().any(|p| DOT_DIRS.is_match(p)) || command_writes_dot_dirs(&t.command),
+        _ => false,
+    };
+    if dot_dir_write {
         return Some("writes under ~/.grok or ~/.claude");
     }
     None
+}
+
+/// Commands that only read the files they are given.
+const READ_ONLY_COMMANDS: &[&str] = &[
+    "cat", "head", "tail", "less", "more", "ls", "dir", "tree", "rg", "grep", "egrep", "fgrep", "jq", "yq", "wc", "stat", "file", "du",
+    "diff", "cmp", "sort", "uniq", "cut", "tr", "awk", "gawk", "column", "nl", "od", "xxd", "strings", "md5sum", "sha256sum",
+    "realpath", "readlink", "basename", "dirname", "echo", "printf", "test", "cd", "pushd", "popd", "set-location", "sl",
+    "get-content", "gc", "type", "get-childitem", "gci", "select-string", "sls", "test-path", "get-item", "resolve-path",
+    "convertfrom-json", "select-object", "sed", "find",
+];
+
+/// Commands that create, change, move or delete the files they are given.
+const WRITE_COMMANDS: &[&str] = &[
+    "rm", "rmdir", "del", "erase", "rd", "mv", "move", "cp", "copy", "xcopy", "robocopy", "tee", "touch", "mkdir", "md", "ln",
+    "mklink", "install", "rsync", "dd", "truncate", "chmod", "chown", "chgrp", "shred", "unlink", "patch", "ren", "rename",
+    "set-content", "sc", "add-content", "ac", "clear-content", "out-file", "new-item", "ni", "remove-item", "ri", "move-item",
+    "mi", "copy-item", "cpi", "rename-item", "rni", "tee-object", "set-itemproperty",
+];
+
+/// Simple commands of a shell line: split on `&&`, `||`, `;`, `|` and newlines outside quotes.
+fn segments(command: &str) -> Vec<&str> {
+    let (mut out, mut start, mut quote) = (vec![], 0, None);
+    let b = command.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match (quote, c) {
+            (_, b'\n') => {
+                quote = None;
+                out.push(&command[start..i]);
+                start = i + 1;
+            }
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, b'\'' | b'"') => quote = Some(c),
+            (None, b';' | b'|') | (None, b'&') if c != b'&' || b.get(i + 1) == Some(&b'&') => {
+                out.push(&command[start..i]);
+                if b.get(i + 1) == Some(&c) {
+                    i += 1;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(&command[start..]);
+    out.into_iter().map(str::trim).filter(|s| !s.is_empty()).collect()
+}
+
+/// The program a simple command runs, lowercased, past `sudo`, `xargs`, `env`, `VAR=x`,
+/// a leading directory and `.exe`.
+fn program(segment: &str) -> String {
+    for w in segment.split_whitespace().map(|w| w.trim_start_matches(['(', '{', '&'])) {
+        if w.is_empty() || w.starts_with('-') || w.contains('=') {
+            continue;
+        }
+        let w = w.rsplit(['/', '\\']).next().unwrap_or(w).to_ascii_lowercase();
+        let w = w.strip_suffix(".exe").unwrap_or(&w);
+        if !["sudo", "xargs", "env", "nohup", "time", "command", "exec", "nice"].contains(&w) {
+            return w.to_string();
+        }
+    }
+    String::new()
+}
+
+/// Whether every mention of ~/.claude or ~/.grok in `s` is a saved tool result
+/// (`~/.claude/projects/<project>/tool-results/`), which agents read back to do their work.
+fn only_tool_results(s: &str) -> bool {
+    !PARENT_DIR.is_match(s) && !DOT_DIRS.is_match(&TOOL_RESULTS.replace_all(s, " "))
+}
+
+/// Whether a shell command writes under ~/.claude or ~/.grok: a redirect there, a writing
+/// command (`rm`, `mv`, `cp`, `tee`, `sed -i` ...) in a line that names them, or another
+/// program (an interpreter, a script) given a path there other than saved tool results.
+/// Reading them (`cat`, `jq`, `head`, a `python3` parse of tool results) does not ask.
+fn command_writes_dot_dirs(command: &str) -> bool {
+    if !DOT_DIRS.is_match(command) {
+        return false;
+    }
+    let targets: Vec<&str> = REDIRECT
+        .captures_iter(command)
+        .map(|c| c.get(1).map_or("", |m| m.as_str()).trim_matches(['"', '\'']))
+        .filter(|t| !matches!(t.to_ascii_lowercase().as_str(), "/dev/null" | "nul" | "$null" | "/dev/stdout" | "/dev/stderr"))
+        .collect();
+    if targets.iter().any(|t| DOT_DIRS.is_match(t)) {
+        return true;
+    }
+    let mut cd_into = false;
+    for seg in segments(command) {
+        let prog = program(seg);
+        let p = prog.as_str();
+        if WRITE_COMMANDS.contains(&p)
+            || (matches!(p, "sed" | "perl") && SED_IN_PLACE.is_match(seg))
+            || (p == "find" && FIND_WRITES.is_match(seg))
+        {
+            return true;
+        }
+        if !DOT_DIRS.is_match(seg) {
+            continue;
+        }
+        cd_into |= matches!(p, "cd" | "pushd" | "set-location" | "sl");
+        if !READ_ONLY_COMMANDS.contains(&p) && !only_tool_results(seg) {
+            return true;
+        }
+    }
+    // a relative redirect after `cd ~/.claude`
+    cd_into && !targets.is_empty()
 }
 
 pub const ALLOW_KINDS: [&str; 3] = ["read", "search", "think"];
@@ -394,6 +508,51 @@ mod tests {
         assert_eq!(hard_deny_reason(&req("Write", "edit", &w)), Some("writes under ~/.grok or ~/.claude"));
         let c = json!({"command": "cat ~/.claude/settings.json"});
         assert_eq!(hard_deny_reason(&req("Bash", "execute", &c)), None);
+    }
+
+    #[test]
+    fn dot_dir_reads_and_writes() {
+        const W: Option<&str> = Some("writes under ~/.grok or ~/.claude");
+        let tr = "~/.claude/projects/C--Users-x-proj/tool-results/mcp-linear-1765.txt";
+        // reads, including an interpreter parsing saved tool results (#14)
+        for cmd in [
+            format!("jq '.items[] | .id' {tr}"),
+            format!("head -c 2000 {tr}"),
+            format!(r#"python3 -c "import json; d=json.load(open('{tr}')); print(len(d['issues']))""#),
+            format!("python3 - <<'EOF'\nimport json\nwith open(\"{tr}\") as f:\n    d = json.load(f)\nprint(d['total'] > 3)\nEOF"),
+            "cat /c/Users/x/.claude/projects/p/tool-results/a.json | python3 -c 'import sys,json; print(json.load(sys.stdin))'".into(),
+            "jq . ~/.claude/projects/*/tool-results/*.json 2>/dev/null | head -50".into(),
+            "jq '.a | .b' ~/.claude/settings.json".into(),
+            "cat ~/.claude/settings.json".into(),
+            "ls -la ~/.grok && grep -r model ~/.grok/config.toml > /tmp/out.txt 2>&1".into(),
+            "sed -n 1,20p ~/.claude/CLAUDE.md".into(),
+            "find ~/.claude/projects -name '*.jsonl' -mtime -1".into(),
+            r"Get-Content C:\Users\x\.claude\projects\p\tool-results\a.txt | Select-Object -First 5".into(),
+        ] {
+            assert_eq!(hard_deny_reason(&req("Bash", "execute", &json!({ "command": cmd }))), None, "{cmd}");
+        }
+        // writes
+        for cmd in [
+            "echo x > ~/.claude/settings.json",
+            r#"echo x >> "$HOME/.grok/config.toml""#,
+            "cat a.json | tee ~/.claude/settings.json",
+            "rm ~/.claude/projects/p/tool-results/a.txt",
+            "mv ~/.claude/a ~/.claude/b",
+            "cp ~/.claude/settings.json /tmp/s.json",
+            "sed -i 's/a/b/' ~/.claude/settings.json",
+            "find ~/.claude -name '*.tmp' -delete",
+            "ls ~/.claude/projects | xargs rm",
+            "cd ~/.claude && echo x > settings.json",
+            r#"python3 -c "open('/home/x/.claude/settings.json','w').write('{}')""#,
+            "node patch.js ~/.claude/settings.json",
+            r#"python3 -c "print(open('/home/x/.claude/projects/p/tool-results/../../../settings.json').read())""#,
+            r"Set-Content C:\Users\x\.claude\settings.json '{}'",
+        ] {
+            assert_eq!(hard_deny_reason(&req("Bash", "execute", &json!({ "command": cmd }))), W, "{cmd}");
+        }
+        // file edits there still ask, tool results included
+        let w = json!({ "file_path": tr });
+        assert_eq!(hard_deny_reason(&req("Write", "edit", &w)), W);
     }
 
     #[test]

@@ -3,6 +3,17 @@
 All notable changes to Agent Console. Nightly builds are tagged `nightly-v<version>`
 on the `nightly` branch.
 
+## [0.1.14] - 2026-12-08 (nightly)
+
+### Fixed
+- The "writes under ~/.grok or ~/.claude" approval card no longer stops read-only shell
+  commands. `jq`, `head`, `sed -n` and similar reads are allowed, and so is an interpreter
+  (`python3`, `node` ...) that parses an engine's saved tool output under
+  `~/.claude/projects/<project>/tool-results/`. The card still shows for real writes there:
+  redirects (`>`, `>>`), `rm`, `mv`, `cp`, `tee`, `sed -i`, `find -delete`, PowerShell
+  `Set-Content` and similar, a write after `cd ~/.claude`, and other programs given a path
+  under those folders (#14).
+
 ## [0.1.13] - 2026-12-07 (nightly)
 
 ### Added

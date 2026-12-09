@@ -57,6 +57,36 @@ describe("hard deny", () => {
     expect(hardDenyReason({ name: "Write", kind: "edit", input: { file_path: "C:/Users/x/.claude/settings.json" } })).toBe("writes under ~/.grok or ~/.claude");
     expect(hardDenyReason({ name: "Bash", kind: "execute", input: { command: "cat ~/.claude/settings.json" } })).toBeNull();
   });
+  test("reads under ~/.claude, including a parse of saved tool results, do not ask (#14)", () => {
+    const tr = "~/.claude/projects/C--Users-x-proj/tool-results/mcp-linear-1765.txt";
+    for (const command of [
+      `jq '.items[] | .id' ${tr}`,
+      `head -c 2000 ${tr}`,
+      `python3 -c "import json; d=json.load(open('${tr}')); print(len(d['issues']))"`,
+      `python3 - <<'EOF'\nimport json\nwith open("${tr}") as f:\n    d = json.load(f)\nprint(d['total'] > 3)\nEOF`,
+      "jq . ~/.claude/projects/*/tool-results/*.json 2>/dev/null | head -50",
+      "jq '.a | .b' ~/.claude/settings.json",
+      "ls -la ~/.grok && grep -r model ~/.grok/config.toml > /tmp/out.txt 2>&1",
+      "find ~/.claude/projects -name '*.jsonl' -mtime -1",
+    ])
+      expect(hardDenyReason({ name: "Bash", kind: "execute", input: { command } })).toBeNull();
+  });
+  test("real writes under ~/.claude still ask", () => {
+    for (const command of [
+      "echo x > ~/.claude/settings.json",
+      'echo x >> "$HOME/.grok/config.toml"',
+      "cat a.json | tee ~/.claude/settings.json",
+      "rm ~/.claude/projects/p/tool-results/a.txt",
+      "cp ~/.claude/settings.json /tmp/s.json",
+      "sed -i 's/a/b/' ~/.claude/settings.json",
+      "find ~/.claude -name '*.tmp' -delete",
+      "ls ~/.claude/projects | xargs rm",
+      "cd ~/.claude && echo x > settings.json",
+      `python3 -c "open('/home/x/.claude/settings.json','w').write('{}')"`,
+      `python3 -c "print(open('/home/x/.claude/projects/p/tool-results/../../../settings.json').read())"`,
+    ])
+      expect(hardDenyReason({ name: "Bash", kind: "execute", input: { command } })).toBe("writes under ~/.grok or ~/.claude");
+  });
 });
 
 describe("decide", () => {

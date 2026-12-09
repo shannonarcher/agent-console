@@ -274,6 +274,11 @@ delay per frame and 0.17 ms open → history with the same bench.
   hard-deny list that always shows a card with the reason (`.env*`, shell config,
   `rm -rf`, `git push`, `gh pr merge`, `kill`, `printenv`, writes under `~/.grok` or
   `~/.claude`), and "Yes, and don't ask again" saved per agent in `state/tree.json`.
+  A shell command counts as a write under `~/.grok`/`~/.claude` when it redirects there,
+  runs a writing command (`rm`, `mv`, `cp`, `tee`, `sed -i`, `find -delete`, `Set-Content`
+  ...) in a line that names them, writes after `cd` there, or runs any other program with a
+  path there; reads (`cat`, `jq`, `head`, `sed -n`, `find` ...) and interpreters that only
+  name saved tool results (`~/.claude/projects/*/tool-results/`, no `..`) do not ask.
   Grok still sends no permission requests (spec section 13, item 1).
 - **Ask rules** ("Ask before" in the rail's Profile tab, `{op:"ask_rules",node,rules}`): per-agent
   rules for requests that always get a card, in auto mode too, so an agent can run unattended

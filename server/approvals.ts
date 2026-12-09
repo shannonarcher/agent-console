@@ -59,11 +59,100 @@ const HARD_DENY: { test: (r: ToolRequest, t: ReturnType<typeof requestText>) => 
   {
     reason: "writes under ~/.grok or ~/.claude",
     test: (r, t) =>
-      (r.kind === "edit" || r.kind === "execute") &&
-      /(^|[\\/~])\.(grok|claude)([\\/]|$)/i.test(t.all) &&
-      !(r.kind === "execute" && /^\s*(cat|head|tail|ls|rg|grep)\b/.test(t.command)),
+      r.kind === "edit"
+        ? DOT_DIRS.test(t.all)
+        : r.kind === "execute" && (t.paths.some((p) => DOT_DIRS.test(p)) || commandWritesDotDirs(t.command)),
   },
 ];
+
+const DOT_DIRS = /(^|[\\/~])\.(grok|claude)([\\/\s"');|&]|$)/i;
+const TOOL_RESULTS = /(^|[\\/~])\.claude[\\/]projects[\\/][^\\/\s"']+[\\/]tool-results([\\/\s"')]|$)/gi;
+const PARENT_DIR = /(^|[\\/\s"'])\.\.([\\/\s"']|$)/;
+const REDIRECT = /(?:^|[^<>&\d])\d*&?>>?\|?\s*([^\s;&|<>()]+)/g;
+const SED_IN_PLACE = /(^|\s)(-[a-zA-Z]*i|--in-place)/;
+const FIND_WRITES = /\s-(delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)\b/i;
+
+// Commands that only read the files they are given.
+const READ_ONLY_COMMANDS = new Set(
+  ("cat head tail less more ls dir tree rg grep egrep fgrep jq yq wc stat file du diff cmp sort uniq cut tr awk gawk column nl od " +
+    "xxd strings md5sum sha256sum realpath readlink basename dirname echo printf test cd pushd popd set-location sl get-content gc " +
+    "type get-childitem gci select-string sls test-path get-item resolve-path convertfrom-json select-object sed find").split(" "),
+);
+
+// Commands that create, change, move or delete the files they are given.
+const WRITE_COMMANDS = new Set(
+  ("rm rmdir del erase rd mv move cp copy xcopy robocopy tee touch mkdir md ln mklink install rsync dd truncate chmod chown chgrp " +
+    "shred unlink patch ren rename set-content sc add-content ac clear-content out-file new-item ni remove-item ri move-item mi " +
+    "copy-item cpi rename-item rni tee-object set-itemproperty").split(" "),
+);
+
+// Simple commands of a shell line: split on &&, ||, ;, | and newlines outside quotes.
+function segments(command: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (c === "\n") {
+      quote = null;
+      out.push(command.slice(start, i));
+      start = i + 1;
+    } else if (quote) {
+      if (c === quote) quote = null;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+    } else if (c === ";" || c === "|" || (c === "&" && command[i + 1] === "&")) {
+      out.push(command.slice(start, i));
+      if (command[i + 1] === c) i++;
+      start = i + 1;
+    }
+  }
+  out.push(command.slice(start));
+  return out.map((s) => s.trim()).filter(Boolean);
+}
+
+// The program a simple command runs, lowercased, past sudo, xargs, env, VAR=x, a directory and .exe.
+function program(segment: string): string {
+  for (let w of segment.split(/\s+/)) {
+    w = w.replace(/^[({&]+/, "");
+    if (!w || w.startsWith("-") || w.includes("=")) continue;
+    w = (w.split(/[\\/]/).pop() ?? w).toLowerCase().replace(/\.exe$/, "");
+    if (!["sudo", "xargs", "env", "nohup", "time", "command", "exec", "nice"].includes(w)) return w;
+  }
+  return "";
+}
+
+// Whether every mention of ~/.claude or ~/.grok is a saved tool result
+// (~/.claude/projects/<project>/tool-results/), which agents read back to do their work.
+function onlyToolResults(s: string): boolean {
+  return !PARENT_DIR.test(s) && !DOT_DIRS.test(s.replace(TOOL_RESULTS, " "));
+}
+
+// Whether a shell command writes under ~/.claude or ~/.grok: a redirect there, a writing command
+// (rm, mv, cp, tee, sed -i ...) in a line that names them, or another program (an interpreter,
+// a script) given a path there other than saved tool results. Reading them does not ask.
+export function commandWritesDotDirs(command: string): boolean {
+  if (!DOT_DIRS.test(command)) return false;
+  const targets = [...command.matchAll(REDIRECT)]
+    .map((m) => m[1].replace(/^["']+|["']+$/g, ""))
+    .filter((t) => !["/dev/null", "nul", "$null", "/dev/stdout", "/dev/stderr"].includes(t.toLowerCase()));
+  if (targets.some((t) => DOT_DIRS.test(t))) return true;
+  let cdInto = false;
+  for (const seg of segments(command)) {
+    const p = program(seg);
+    if (
+      WRITE_COMMANDS.has(p) ||
+      ((p === "sed" || p === "perl") && SED_IN_PLACE.test(seg)) ||
+      (p === "find" && FIND_WRITES.test(seg))
+    )
+      return true;
+    if (!DOT_DIRS.test(seg)) continue;
+    if (["cd", "pushd", "set-location", "sl"].includes(p)) cdInto = true;
+    if (!READ_ONLY_COMMANDS.has(p) && !onlyToolResults(seg)) return true;
+  }
+  // a relative redirect after `cd ~/.claude`
+  return cdInto && targets.length > 0;
+}
 
 export function hardDenyReason(r: ToolRequest): string | null {
   const t = requestText(r.input);
