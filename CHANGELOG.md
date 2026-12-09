@@ -15,6 +15,12 @@ on the `nightly` branch.
   can organise agents into sections through MCP tools. The `spawn` websocket op takes an
   optional `section`.
 
+### Changed
+- Release workflow (CI only): Windows and Linux builds decide when a nightly prerelease is
+  published. The macOS build runs beside them and no longer holds the release back; if it
+  finishes, its archive is added to the same release afterwards. Macs without an archive build
+  from source when they update.
+
 ## [0.1.15] - 2026-12-09 (nightly)
 
 ### Changed

@@ -22,21 +22,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: windows-x86_64
-            exe: .exe
-          - os: macos-latest
-            target: macos-aarch64
-            exe: ""
-          - os: ubuntu-latest
-            target: linux-x86_64
-            exe: ""
-    runs-on: ${{ matrix.os }}
+  # Windows and Linux decide whether a release is published. The macOS build runs beside
+  # them but never blocks them: a macOS runner that sits in GitHub's queue used to hold the
+  # release back (and a newer push then cancelled it). If the macOS build finishes, its
+  # archive is added to the release afterwards. Macs without an archive build from source.
+  build-windows:
+    runs-on: windows-latest
     defaults:
       run:
         shell: bash
@@ -63,19 +54,98 @@ jobs:
       - name: Package
         run: |
           mkdir -p pkg dist
-          cp "target/release/agent-console${{ matrix.exe }}" "target/release/agent-console-host${{ matrix.exe }}" pkg/
+          cp "target/release/agent-console.exe" "target/release/agent-console-host.exe" pkg/
           cp -R static pkg/static
           version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
           printf '{"version":"%s","commit":"%s","channel":"%s","date":%s}\n' "$version" "$AC_COMMIT" "$AC_CHANNEL" "$AC_DATE" > pkg/version.json
-          tar -czf "dist/agent-console-${{ matrix.target }}.tar.gz" -C pkg .
+          tar -czf "dist/agent-console-windows-x86_64.tar.gz" -C pkg .
       - uses: actions/upload-artifact@v4
         with:
-          name: agent-console-${{ matrix.target }}
+          name: agent-console-windows-x86_64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-linux:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Stamp the build
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then echo "AC_CHANNEL=stable" >> "$GITHUB_ENV"; else echo "AC_CHANNEL=nightly" >> "$GITHUB_ENV"; fi
+          echo "AC_COMMIT=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+          echo "AC_DATE=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - name: Frontend
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - name: Binaries
+        run: cargo build --release --locked
+      - name: Package
+        run: |
+          mkdir -p pkg dist
+          cp "target/release/agent-console" "target/release/agent-console-host" pkg/
+          cp -R static pkg/static
+          version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          printf '{"version":"%s","commit":"%s","channel":"%s","date":%s}\n' "$version" "$AC_COMMIT" "$AC_CHANNEL" "$AC_DATE" > pkg/version.json
+          tar -czf "dist/agent-console-linux-x86_64.tar.gz" -C pkg .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-console-linux-x86_64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    runs-on: macos-latest
+    continue-on-error: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Stamp the build
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then echo "AC_CHANNEL=stable" >> "$GITHUB_ENV"; else echo "AC_CHANNEL=nightly" >> "$GITHUB_ENV"; fi
+          echo "AC_COMMIT=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+          echo "AC_DATE=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - name: Frontend
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - name: Binaries
+        run: cargo build --release --locked
+      - name: Package
+        run: |
+          mkdir -p pkg dist
+          cp "target/release/agent-console" "target/release/agent-console-host" pkg/
+          cp -R static pkg/static
+          version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          printf '{"version":"%s","commit":"%s","channel":"%s","date":%s}\n' "$version" "$AC_COMMIT" "$AC_CHANNEL" "$AC_DATE" > pkg/version.json
+          tar -czf "dist/agent-console-macos-aarch64.tar.gz" -C pkg .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-console-macos-aarch64
           path: dist/*.tar.gz
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [build-windows, build-linux]
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -112,3 +182,32 @@ jobs:
             gh release delete nightly --yes --cleanup-tag || true
             gh release create nightly --prerelease --target "$GITHUB_SHA" --title "Nightly $(date -u +%F) ($(git rev-parse --short=7 HEAD))" --notes-file dist/notes.md dist/*.tar.gz dist/manifest.json
           fi
+
+  attach-macos:
+    needs: [build-macos, publish]
+    if: >-
+      ${{ !cancelled() && needs.build-macos.result == 'success' && needs.publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - uses: actions/download-artifact@v4
+        with:
+          name: agent-console-macos-aarch64
+          path: dist
+      - name: Add the macOS archive to the release
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tag="$GITHUB_REF_NAME"; channel=stable; else tag=nightly; channel=nightly; fi
+          # only touch the release this run published: a newer run may have replaced it
+          gh release download "$tag" -p manifest.json -D published || { echo "no release $tag"; exit 0; }
+          got=$(sed -n 's/.*"commit": *"\([0-9a-f]*\)".*/\1/p' published/manifest.json | head -1)
+          if [[ -z "$got" || "$(git rev-parse --short=${#got} HEAD)" != "$got" ]]; then echo "release $tag is build $got, not this one; leaving it"; exit 0; fi
+          gh release download "$tag" -p 'agent-console-*.tar.gz' -D dist --clobber
+          bun tools/release-manifest.ts --channel "$channel" --dist dist
+          gh release upload "$tag" dist/agent-console-macos-aarch64.tar.gz dist/manifest.json --clobber
