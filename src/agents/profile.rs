@@ -47,7 +47,7 @@ impl Manager {
                 ));
             }
         }
-        let h = s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+        let h = text_hash(&s);
         (s, h)
     }
 
@@ -113,7 +113,7 @@ impl Manager {
         let shared = self.shared_dir(&self.shared_owner(id));
         let paths = crate::approvals::request_text(input).paths;
         let req = crate::approvals::ToolRequest { name: "", kind, input };
-        (paths.iter().all(|p| crate::workdir::inside(&shared, p)) && crate::approvals::hard_deny_reason(&req).is_none()).then_some("shared")
+        (!paths.is_empty() && paths.iter().all(|p| crate::workdir::inside(&shared, p)) && crate::approvals::hard_deny_reason(&req).is_none()).then_some("shared")
     }
 
     /// Who the agent is (Claude: --append-system-prompt; other engines: the working context).
@@ -174,7 +174,7 @@ impl Manager {
                     m.profile = Some(p);
                     m.ensure_profile();
                 }
-                self.record(&node, json!({"kind": "status", "text": "profile saved; applies when the agent next starts"}));
+                self.record(&node, json!({"kind": "status", "text": "profile saved; the agent gets it with its next message"}));
                 self.touch(&node);
             }
             ClientOp::MemoryGet { node } => {
@@ -192,6 +192,11 @@ impl Manager {
         }
         Ok(())
     }
+}
+
+/// FNV-1a: tells whether a session has seen this memory or profile text.
+pub fn text_hash(s: &str) -> u64 {
+    s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
 }
 
 /// The sections a new memory file starts with.

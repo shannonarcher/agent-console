@@ -4,7 +4,7 @@
 // it is clean; the auto-archive setting is in Settings.
 import { test, expect, type Page } from "@playwright/test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
 const SHOT = "/tmp/results";
 const STATE = process.env.STATE_DIR ?? "/tmp/state";
@@ -62,6 +62,13 @@ test("clean up finished: preview, archive, Done archive on a card, the setting",
   const dirty = await mcp(mainId, "delegate", { project: "tidy", brief: "fast echo draft some notes", title: "Tidy dirty" });
   await expect(page.locator(`.report-card[data-child="${done.id}"]`)).toBeVisible({ timeout: 30_000 });
   await expect(page.locator(`.report-card[data-child="${dirty.id}"]`)).toBeVisible({ timeout: 30_000 });
+  // a long report is clamped behind "Show all"; a one-line report shows in full
+  await expect(page.locator(`.report-card[data-child="${done.id}"] .body-wrap.clamped`)).toHaveCount(1);
+  await expect(page.locator(`.report-card[data-child="${done.id}"] .more`)).toHaveText("Show all");
+  const one = await mcp(mainId, "delegate", { project: "tidy", brief: "fast oneliner count the files", title: "Tidy one line" });
+  await expect(page.locator(`.report-card[data-child="${one.id}"]`)).toBeVisible({ timeout: 30_000 });
+  await expect(page.locator(`.report-card[data-child="${one.id}"] .more`)).toHaveCount(0);
+  await expect(page.locator(`.report-card[data-child="${one.id}"] .body-wrap.clamped`)).toHaveCount(0);
   writeFileSync(`${dirty.cwd}/notes.txt`, "half done\n");
 
   // ---- the preview ----
@@ -87,14 +94,11 @@ test("clean up finished: preview, archive, Done archive on a card, the setting",
   await expect(page.locator(`#archived-list .node[data-id="${done.id}"]`)).toBeVisible();
   await expect(page.locator(`.report-card[data-child="${done.id}"] .done-archive`)).toHaveCount(0);
 
-  // ---- "Done, archive" on the card: refused while dirty, then archived ----
+  // ---- "Done, archive" on the card: archived even while dirty; the worktree stays ----
   const card = page.locator(`.report-card[data-child="${dirty.id}"]`);
   await card.locator(".done-archive").click();
-  await expect(page.getByText(/Kept "Tidy dirty": uncommitted changes \(notes\.txt\)/)).toBeVisible();
-  await expect(page.locator(`#tree .node[data-id="${dirty.id}"]:not(.archived)`)).toHaveCount(1);
-  rmSync(`${dirty.cwd}/notes.txt`);
-  await card.locator(".done-archive").click();
   await expect(page.locator(`#archived-list .node[data-id="${dirty.id}"]`)).toBeVisible();
+  expect(existsSync(`${dirty.cwd}/notes.txt`)).toBe(true);
   await card.scrollIntoViewIfNeeded();
 
   // restore brings it back, worktree and all

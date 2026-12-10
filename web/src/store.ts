@@ -11,7 +11,7 @@
 //   only moves the cached element into #log and asks the server for newer events.
 import { batch, createSignal, type Accessor, type Setter } from "solid-js";
 import { createStore, reconcile, type SetStoreFunction } from "solid-js/store";
-import type { CleanupItem, EngineHealth, EngineInfo, Ev, Layout, NotifySettings, Routine, SearchHit, ServerMsg, Skill, Task, ThemeSettings, TreeNode, UpdateStatus } from "./types";
+import type { CleanupItem, EngineHealth, EngineInfo, Ev, Layout, NotifySettings, Routine, RoutineRun, SearchHit, ServerMsg, Skill, Task, ThemeSettings, TreeNode, UpdateStatus } from "./types";
 import { contrast, luminance, parseColor, themeId } from "./themes";
 
 // ---------- tree, engines, settings ----------
@@ -29,6 +29,7 @@ export const [engines, setEngines] = createSignal<EngineInfo[]>([]);
 export const [cwd, setCwd] = createSignal("");
 export const [theme, setThemeState] = createSignal<ThemeSettings>({ theme: "system", accent: null, stripe: false });
 export const [accentWarn, setAccentWarn] = createSignal({ text: "", warn: false });
+/** Each engine CLI's login and connectors (health.rs), checked on start and hourly. */
 export const [health, setHealth] = createSignal<EngineHealth[]>([]);
 export const [notifySettings, setNotifySettings] = createSignal<NotifySettings>({ desktop: false, webhook: null, reports: true, needs_you: true });
 /** The preset actually on <html> (data-theme), which the settings radio shows as selected.
@@ -72,6 +73,17 @@ export const routines = () => routineStore.list;
 const setRoutines = (list: Routine[]) => setRoutineStore("list", reconcile(list, { key: "id" }));
 export const [memory, setMemory] = createStore<Record<string, { text: string; path: string }>>({});
 export const [routineSecret, setRoutineSecret] = createSignal<{ id: string; secret: string; url: string } | null>(null);
+/** A routine's whole run history, asked for when its History opens (routines carry only their last few runs). */
+export const [routineRuns, setRoutineRuns] = createStore<Record<string, RoutineRun[]>>({});
+/** An agent asked for with node_get, to open once it arrives. */
+let openWhenFetched: string | null = null;
+
+/** Opens an agent, fetching it first if the tree left it out (an ended routine run). */
+export function openOrFetch(id: string) {
+  if (tree.nodes[id]) return openNode(id);
+  openWhenFetched = id;
+  send({ op: "node_get", node: id });
+}
 /** Every task (delegations and agents' own work), for the task panel. Reconciled by id, so
  * a broadcast only touches the rows whose task changed. */
 const [taskStore, setTaskStore] = createStore<{ list: Task[] }>({ list: [] });
@@ -419,6 +431,9 @@ function applyNow(msg: ServerMsg) {
     case "memory":
       setMemory(msg.node, { text: msg.text, path: msg.path });
       break;
+    case "routine_runs":
+      setRoutineRuns(msg.id, reconcile(msg.runs));
+      break;
     case "routine_secret":
       setRoutineSecret({ id: msg.id, secret: msg.secret, url: msg.url });
       break;
@@ -462,6 +477,10 @@ function applyNow(msg: ServerMsg) {
           setTree("order", tree.order.length, n.id);
         } else setTree("nodes", n.id, reconcile(n));
       });
+      if (openWhenFetched === n.id) {
+        openWhenFetched = null;
+        openNode(n.id);
+      }
       break;
     }
     case "removed":
@@ -532,6 +551,10 @@ function applyNow(msg: ServerMsg) {
 
 function setTreeFrom(list: TreeNode[]) {
   const nodes: Record<string, TreeNode> = {};
+  // ended routine runs are left out of the tree the server sends (fetched one by one with
+  // node_get): keep those this tab fetched; a deleted one comes as "removed"
+  const kept = tree.order.map((id) => tree.nodes[id]).filter((n) => n && n.routine && n.archived && !list.some((x) => x.id === n.id));
+  list = [...list, ...kept];
   for (const n of list) nodes[n.id] = n;
   batch(() => {
     setTree("nodes", reconcile(nodes));

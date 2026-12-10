@@ -104,11 +104,11 @@ fn tools() -> Value {
                 "mode": {"type": "string", "enum": ["auto", "ask"], "description": "Permission mode; defaults to the parent's"},
                 "parent": s("Parent agent id; defaults to the caller")
             }), &[]),
-        tool("delegate", "Hand a task to a new Claude Code child that works in its own git worktree of a project, and keep going: this returns at once. When the child's turn ends, its final message is posted into your chat as a [child finished] message and you get a turn to relay it. Do not wait or poll. The user can open the child from the tree and talk to it; you get a [note] when they do.",
+        tool("delegate", "Hand a task to a new Claude Code child that works in its own git worktree of a project, and keep going: this returns at once. When the child's turn ends, its final message is posted into your chat as a [child finished] message and you get a turn to relay it. Do not wait or watch. The user can open the child from the tree and talk to it; you get a [note] when they do.",
             json!({
                 "brief": s("The task, self-contained: goal, constraints, what done means. Ask it to commit on its branch and report."),
                 "project": s("Project folder: a name under the projects folder (see list_projects) or an absolute path. The child gets its own worktree; the main checkout is never touched. Default: your own project"),
-                "title": s("Tab title (default: the brief's first line)"),
+                "title": s("Short human title, a few words with the project first, e.g. \"units-cli: --list flag\". It names the child's tab and branch; always pass one"),
                 "model": s("Model, e.g. opus, sonnet, haiku (default: opus)"),
                 "effort": {"type": "string", "enum": ["low", "medium", "high"]},
                 "mode": {"type": "string", "enum": ["auto", "ask"], "description": "Permission mode; defaults to yours"}
@@ -174,7 +174,10 @@ fn tools() -> Value {
                 "at": s("One-off time: \"YYYY-MM-DD HH:MM\" in the timezone, or RFC 3339"),
                 "in_minutes": {"type": "number", "description": "One-off, this many minutes from now"},
                 "webhook": {"type": "boolean", "description": "Fire on POST /hooks/{id}; the request body is passed into the run"},
+                "trigger": {"type": "object", "description": "A trigger object instead of schedule/at/webhook. Watch: {\"kind\": \"watch\", \"source\": \"http\", \"url\": \"https://...\", \"pointer\": \"/total_count\", \"every\": 5, \"on\": \"change\"|\"increase\"} or {\"kind\": \"watch\", \"source\": \"command\", \"command\": \"git -C C:/repo rev-parse main\", \"cwd\": \"...\", \"every\": 5}: checks every `every` minutes (default 5, at least 1) and fires when the value changes (or only goes up); the first watch only records a baseline; the run gets the old and new value. Message: {\"kind\": \"message\", \"node\": \"a1\", \"pattern\": \"deploy|release\", \"from\": \"user\"|\"agent\"|\"any\"}: fires when a matching message (case-insensitive regex) lands in that agent's chat; the run gets the message"},
+                "headers": s("Watch (http) only: request headers, \"Name: value\" per line, stored as a secret (never shown again); empty removes them"),
                 "quiet": {"type": "boolean", "description": "End silently when there is nothing to report"},
+                "card_timeout_minutes": {"type": "number", "description": "A run waiting this long on an approval card is stopped and fails (default 10; 0 waits for the user). Questions in a run are answered \"decide yourself\" at once"},
                 "mode": {"type": "string", "enum": ["child", "direct"], "description": "child (default): a fresh child reports into the chat; direct: a turn in the owner's conversation"},
                 "model": s("Model for run children (default: sonnet for Claude)"),
                 "project": s("Run in a git worktree of this project (default: the routine's scratch folder)"),
@@ -189,7 +192,10 @@ fn tools() -> Value {
                 "name": s("New name"), "prompt": s("New prompt"), "schedule": s("New cron"), "timezone": s("Timezone"),
                 "flexible_minutes": {"type": "integer"}, "at": s("New one-off time"), "in_minutes": {"type": "number"},
                 "webhook": {"type": "boolean"}, "quiet": {"type": "boolean"}, "mode": {"type": "string", "enum": ["child", "direct"]},
-                "model": s("Model (empty: default)"), "project": s("Project (empty: scratch folder)"), "expires": s("Expiry (empty: none)"), "enabled": {"type": "boolean"}
+                "trigger": {"type": "object", "description": "A trigger object instead of schedule/at/webhook. Watch: {\"kind\": \"watch\", \"source\": \"http\", \"url\": \"https://...\", \"pointer\": \"/total_count\", \"every\": 5, \"on\": \"change\"|\"increase\"} or {\"kind\": \"watch\", \"source\": \"command\", \"command\": \"git -C C:/repo rev-parse main\", \"cwd\": \"...\", \"every\": 5}: checks every `every` minutes (default 5, at least 1) and fires when the value changes (or only goes up); the first watch only records a baseline; the run gets the old and new value. Message: {\"kind\": \"message\", \"node\": \"a1\", \"pattern\": \"deploy|release\", \"from\": \"user\"|\"agent\"|\"any\"}: fires when a matching message (case-insensitive regex) lands in that agent's chat; the run gets the message"},
+                "headers": s("Watch (http) only: request headers, \"Name: value\" per line, stored as a secret (never shown again); empty removes them"),
+                "model": s("Model (empty: default)"), "project": s("Project (empty: scratch folder)"), "expires": s("Expiry (empty: none)"), "enabled": {"type": "boolean"},
+                "card_timeout_minutes": {"type": "number", "description": "Minutes a run may wait on an approval card (null: default 10; 0: no limit)"}
             }), &["id"]),
         tool("routine_pause", "Pause a routine (it keeps its settings and history).", json!({"id": s("Routine id")}), &["id"]),
         tool("routine_resume", "Resume a paused routine.", json!({"id": s("Routine id")}), &["id"]),
@@ -211,7 +217,7 @@ fn tools() -> Value {
                 "why": s("Why you are saving or changing it (shown to the user)")
             }), &["name", "why"]),
         tool("delete_skill", "Delete a skill from the shared library.", json!({"name": s("Skill name"), "why": s("Why")}), &["name", "why"]),
-        tool("archive_finished", "Tidy up: archive your descendants whose job is done (task done after their report, or a draft PR opened and pushed). Archiving stops the child's process; its branch, transcript and memory stay, its worktree is removed only if everything in it is on a remote, and the user can restore it. Never archives one that is working, waiting on the user, has messages queued or children still working, or has uncommitted or unpushed changes; those are listed under `kept` with the reason. Pass node for one child; dry_run to only see what would happen.",
+        tool("archive_finished", "Tidy up: archive your descendants whose job is done (task done after their report, or a draft PR opened and pushed). Archiving stops the child's process; its branch, transcript and memory stay, its worktree is removed only if nothing in it would be lost (all on a remote, or the repo has no remote and it is clean), and the user can restore it. Never archives one that is working, waiting on the user, has messages queued or children still working, or (in a repo with a remote) has uncommitted or unpushed changes; those are listed under `kept` with the reason. Pass node for one child; dry_run to only see what would happen.",
             json!({"node": s("One descendant (default: all your finished descendants)"), "dry_run": {"type": "boolean"}}), &[]),
         tool("open_draft_pr", "Close out finished coding work as a DRAFT pull request. For an agent in its own git worktree (a delegated coding child): commits anything uncommitted, runs the package's checks (its `check` script, else lint/typecheck/test, else cargo test; `checks` overrides), pushes only your own agent/* branch and opens a draft PR into the branch your work started from (or updates your open PR). Returns when done (checks can take minutes). Never marks the PR ready and never merges. Failing checks: nothing is pushed. Push or gh problems are reported plainly; the branch is kept.",
             json!({

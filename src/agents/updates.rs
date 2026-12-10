@@ -214,9 +214,11 @@ impl Manager {
                 self.set_update("up_to_date", &m);
             }
             Err(e) => {
+                // console status (Settings > Updates) and a notification, never an agent's
+                // chat: a failed check is not the agent's business (B34)
                 self.set_update("error", &format!("check failed: {e}"));
                 if auto {
-                    self.update_card(json!({"kind": "update", "state": "error", "from": updater::current().label(), "message": format!("The daily update check failed: {e}")}));
+                    self.notify("update", "Update check failed".into(), crate::tasks::one_line(&e.to_string(), 200), None);
                 }
             }
         }

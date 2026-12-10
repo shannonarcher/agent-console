@@ -48,6 +48,8 @@ export const HOW_LABEL: Record<string, string> = {
   once: "one-off",
   webhook: "webhook",
   event: "new event",
+  watch: "watch",
+  message: "message",
   manual: "run now",
   "catch-up": "catch-up",
 };
@@ -85,6 +87,8 @@ export function nextLine(r: Routine, now = Date.now()): string {
     const waiting = p?.queued ? ` · ${p.queued} event${p.queued === 1 ? "" : "s"} waiting` : "";
     return p?.last_poll ? `Last checked ${ago(p.last_poll, now)}${waiting}` : "Checks for events soon";
   }
+  if (r.trigger.kind === "watch") return r.watch_value == null ? "Waiting for the first watch (a baseline)" : `Last value: ${r.watch_value.length > 80 ? r.watch_value.slice(0, 80) + "…" : r.watch_value}`;
+  if (r.trigger.kind === "message") return "Runs on each matching message";
   if (r.next_run) return `Next ${r.next_text ?? new Date(r.next_run).toLocaleString()} · ${until(r.next_run, now)}`;
   return "No upcoming run";
 }

@@ -59,6 +59,37 @@ pub enum Trigger {
         #[serde(default)]
         backfill: bool,
     },
+    /// Watches a value every `every` minutes and fires when it changes (or only when it goes
+    /// up). Sources: `http` (GET `url`, the JSON value at `pointer`) or `command` (a shell
+    /// command's trimmed stdout). The first watch only records a baseline.
+    Watch {
+        source: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        url: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pointer: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        command: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        cwd: String,
+        #[serde(default = "watch_every")]
+        every: u32,
+        /// "change" or "increase"
+        #[serde(default = "watch_on")]
+        on: String,
+    },
+    /// Fires when a new message matching `pattern` (a case-insensitive regex) lands in agent
+    /// `node`'s chat: from the user, the agent's final reply, or either (`from`).
+    Message {
+        node: String,
+        pattern: String,
+        #[serde(default = "message_from")]
+        from: String,
+    },
+}
+
+fn watch_every() -> u32 {
+    5
 }
 
 /// A poll routine's state: ids already seen, events waiting for a run, the last error.
@@ -119,6 +150,15 @@ fn one_line_json(v: &serde_json::Value) -> String {
     let s = v.to_string();
     if s.chars().count() > 120 { format!("{}...", s.chars().take(117).collect::<String>()) } else { s }
 }
+fn watch_on() -> String {
+    "change".into()
+}
+fn message_from() -> String {
+    "any".into()
+}
+
+/// How long a watch may take before it counts as failed.
+pub const WATCH_TIMEOUT_SECS: u64 = 20;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Run {
@@ -181,13 +221,29 @@ pub struct Routine {
     /// report): given to the next run so it can resume there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    /// Watch triggers: the last value seen (the baseline the next watch compares with).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_value: Option<String>,
+    /// Watch triggers: when the next watch is due, and why the last one failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_watch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// A watch in flight (not saved).
+    #[serde(skip)]
+    pub watching: bool,
+    /// How long a run may wait on an approval card before it is stopped and failed, in
+    /// minutes (B22). None: the console default (ROUTINE_CARD_TIMEOUT_MINUTES, 10); 0: wait
+    /// for the user however long it takes.
+    #[serde(default, rename = "card_timeout_minutes", skip_serializing_if = "Option::is_none")]
+    pub card_timeout: Option<f64>,
 }
 
 impl Routine {
     pub fn zone(&self) -> Zone {
         let tz = match &self.trigger {
             Trigger::Cron { tz, .. } | Trigger::Once { tz, .. } => tz.as_str(),
-            Trigger::Webhook {} | Trigger::Poll { .. } => "",
+            _ => "",
         };
         Zone::parse(tz).unwrap_or(Zone::Tz(chrono_tz::America::Chicago))
     }
@@ -203,6 +259,19 @@ impl Routine {
             Trigger::Once { at, .. } => format!("once, {}", self.zone().show(*at)),
             Trigger::Webhook {} => "on a webhook POST".into(),
             Trigger::Poll { every, .. } => format!("on each new event, checked every {}", every_words(*every)),
+            Trigger::Watch { source, url, pointer, command, every, on, .. } => {
+                let what = if source == "http" { format!("{url} {pointer}").trim().to_string() } else { format!("`{command}`") };
+                let when = if on == "increase" { "goes up" } else { "changes" };
+                format!("every {every} min, when {what} {when}")
+            }
+            Trigger::Message { pattern, from, .. } => {
+                let who = match from.as_str() {
+                    "user" => "a message from the user",
+                    "agent" => "a reply from the agent",
+                    _ => "a message",
+                };
+                format!("on {who} matching /{pattern}/i")
+            }
         }
     }
 
@@ -215,7 +284,7 @@ impl Routine {
         match &self.trigger {
             Trigger::Cron { flexible, .. } => *flexible as u64 * 60_000,
             Trigger::Once { .. } => ONCE_GRACE_MIN * 60_000,
-            Trigger::Webhook {} | Trigger::Poll { .. } => 0,
+            _ => 0,
         }
     }
 }
@@ -250,6 +319,11 @@ pub struct Spec {
     pub project: Option<Option<String>>,
     /// Some(None) clears it (the next run starts fresh).
     pub cursor: Option<Option<String>>,
+    /// Watch (http) request headers, "Name: value" per line; kept like webhook secrets,
+    /// never in routines.json or the browser. Some(None) removes them.
+    pub headers: Option<Option<String>>,
+    /// Minutes a run may wait on a card (Some(None): back to the default).
+    pub card_timeout: Option<Option<f64>>,
 }
 
 /// A run's final message without its `[cursor] <value>` lines, and the last value given.
@@ -300,8 +374,8 @@ pub fn next_fire(t: &Trigger, after: u64) -> Option<u64> {
             c.next_in(&z, after).map(|n| n + jitter_ms(*flexible))
         }
         Trigger::Once { at, .. } => (*at > after).then_some(*at),
-        Trigger::Webhook {} => None,
         Trigger::Poll { every, .. } => Some(after + every * 1000),
+        _ => None,
     }
 }
 
@@ -326,8 +400,182 @@ pub fn validate(t: &Trigger) -> Result<(), String> {
                 return Err("poll every is in seconds, from 1 to 86400 (a day)".into());
             }
         }
+        Trigger::Watch { source, url, pointer, command, every, on, .. } => {
+            match source.as_str() {
+                "http" => {
+                    if !(url.starts_with("http://") || url.starts_with("https://")) {
+                        return Err("a watch URL starts with http:// or https://".into());
+                    }
+                    let authority = url.split("://").nth(1).unwrap_or("").split(['/', '?', '#']).next().unwrap_or("");
+                    if authority.contains('@') {
+                        return Err("no credentials in the watch URL: put them in the headers, which are stored as a secret".into());
+                    }
+                    if !pointer.is_empty() && !pointer.starts_with('/') {
+                        return Err("a JSON pointer starts with /, like /total_count".into());
+                    }
+                }
+                "command" => {
+                    if command.trim().is_empty() {
+                        return Err("a command watch needs a command".into());
+                    }
+                }
+                _ => return Err("a watch source is http or command".into()),
+            }
+            if *every < 1 {
+                return Err("watch every 1 minute or more".into());
+            }
+            if on != "change" && on != "increase" {
+                return Err("on is change or increase".into());
+            }
+        }
+        Trigger::Message { node, pattern, from } => {
+            if node.trim().is_empty() {
+                return Err("a message trigger needs the agent whose chat it watches".into());
+            }
+            regex::RegexBuilder::new(pattern).case_insensitive(true).build().map_err(|e| format!("bad pattern: {e}"))?;
+            if !["user", "agent", "any"].contains(&from.as_str()) {
+                return Err("from is user, agent or any".into());
+            }
+        }
     }
     Ok(())
+}
+
+/// What a watch compares: the value now. Blocking (run it off the actor).
+pub fn watch_once(t: &Trigger, headers: Option<&Path>) -> Result<String, String> {
+    let Trigger::Watch { source, url, pointer, command, cwd, .. } = t else { return Err("not a watch trigger".into()) };
+    if source == "http" {
+        let mut c = std::process::Command::new("curl");
+        c.args(["-sS", "-f", "-L", "--max-time", &WATCH_TIMEOUT_SECS.to_string()]);
+        if let Some(h) = headers {
+            // curl reads them from the file: the secret is never on a command line
+            c.arg("-H").arg(format!("@{}", h.display()));
+        }
+        c.arg(url);
+        let body = run_capture(c)?;
+        if pointer.is_empty() {
+            return Ok(body.trim().to_string());
+        }
+        let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| format!("the response is not JSON: {e}"))?;
+        let at = v.pointer(pointer).ok_or_else(|| format!("nothing at {pointer} in the response"))?;
+        return Ok(match at {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        });
+    }
+    let mut c = shell(command);
+    if !cwd.trim().is_empty() {
+        c.current_dir(cwd.trim());
+    }
+    Ok(run_capture(c)?.trim().to_string())
+}
+
+/// `cmd /S /C "<command>"` on Windows (the command passed verbatim), `sh -c` elsewhere.
+fn shell(command: &str) -> std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new("cmd");
+        c.raw_arg(format!("/S /C \"{command}\""));
+        c
+    }
+    #[cfg(not(windows))]
+    {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c").arg(command);
+        c
+    }
+}
+
+/// Runs a command with no window, killed after the watch timeout: its stdout, or why it failed.
+fn run_capture(c: std::process::Command) -> Result<String, String> {
+    run_capture_for(c, std::time::Duration::from_secs(WATCH_TIMEOUT_SECS))
+}
+
+/// Kills a process and everything it started: a timed-out `cmd /C powershell ...` must not
+/// leave the powershell running (B23).
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .creation_flags(0x0800_0000)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        // the child leads its own process group (run_capture_for): kill the group
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run_capture_for(mut c: std::process::Command, timeout: std::time::Duration) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn().map_err(|e| format!("cannot start it: {e}"))?;
+    let read = |mut r: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut s = Vec::new();
+            let _ = r.read_to_end(&mut s);
+            s
+        })
+    };
+    let out = read(Box::new(child.stdout.take().unwrap()));
+    let err = read(Box::new(child.stderr.take().unwrap()));
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Ok(None) => {
+                kill_tree(&mut child);
+                return Err(format!("timed out after {} s", timeout.as_secs()));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let out = String::from_utf8_lossy(&out.join().unwrap_or_default()).to_string();
+    let err = String::from_utf8_lossy(&err.join().unwrap_or_default()).trim().to_string();
+    if !status.success() {
+        let why: String = if err.is_empty() { out.trim().chars().take(200).collect() } else { err.chars().take(200).collect() };
+        let code = status.code().map(|c| c.to_string()).unwrap_or_else(|| "a signal".into());
+        return Err(if why.is_empty() { format!("exited with {code}") } else { format!("exited with {code}: {why}") });
+    }
+    Ok(out)
+}
+
+/// Whether a watch's new value fires the routine (never on the first, baseline watch).
+pub fn watch_fires(on: &str, old: Option<&str>, new: &str) -> bool {
+    let Some(old) = old else { return false };
+    if old == new {
+        return false;
+    }
+    if on == "increase" {
+        return matches!((old.trim().parse::<f64>(), new.trim().parse::<f64>()), (Ok(a), Ok(b)) if b > a);
+    }
+    true
 }
 
 impl Routines {
@@ -367,6 +615,11 @@ impl Routines {
                     run_count: 0,
                     poll: PollState::default(),
                     cursor: None,
+                    watch_value: None,
+                    next_watch: None,
+                    last_error: None,
+                    watching: false,
+                    card_timeout: None,
                 });
             }
             for h in old.hooks {
@@ -393,6 +646,11 @@ impl Routines {
                     run_count: 0,
                     poll: PollState::default(),
                     cursor: None,
+                    watch_value: None,
+                    next_watch: None,
+                    last_error: None,
+                    watching: false,
+                    card_timeout: None,
                 });
             }
             let _ = std::fs::rename(state_dir.join("automation.json"), state_dir.join("automation.json.migrated"));
@@ -467,11 +725,42 @@ impl Routines {
             run_count: 0,
             poll: PollState::default(),
             cursor: spec.cursor.flatten(),
+            watch_value: None,
+            next_watch: None,
+            last_error: None,
+            watching: false,
+            card_timeout: spec.card_timeout.flatten().map(|m| m.max(0.0)),
         };
         let secret = if matches!(r.trigger, Trigger::Webhook {}) { Some(self.new_secret(&r.id)?) } else { None };
+        if let Some(h) = spec.headers {
+            self.set_headers(&r.id, h.as_deref())?;
+        }
         self.list.push(r.clone());
         self.save();
         Ok((r, secret))
+    }
+
+    /// The file holding a watch routine's request headers, if it has any.
+    pub fn headers_path(&self, id: &str) -> Option<PathBuf> {
+        let p = self.secrets.join(format!("{id}.headers"));
+        p.exists().then_some(p)
+    }
+
+    fn set_headers(&self, id: &str, text: Option<&str>) -> Result<(), String> {
+        let p = self.secrets.join(format!("{id}.headers"));
+        match text.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => {
+                if t.lines().any(|l| !l.trim().is_empty() && !l.contains(':')) {
+                    return Err("headers are \"Name: value\", one per line".into());
+                }
+                std::fs::create_dir_all(&self.secrets).map_err(|e| e.to_string())?;
+                std::fs::write(&p, format!("{t}\n")).map_err(|e| format!("cannot store the headers: {e}"))
+            }
+            None => {
+                let _ = std::fs::remove_file(&p);
+                Ok(())
+            }
+        }
     }
 
     fn new_secret(&self, id: &str) -> Result<String, String> {
@@ -501,9 +790,13 @@ impl Routines {
             r.prompt = p;
         }
         if let Some(t) = spec.trigger {
-            // a different poll command or kind: start over with a fresh first poll
             if t != r.trigger {
+                // a different poll command or kind: start over with a fresh first poll
                 r.poll = PollState::default();
+                // something new to watch: the next watch takes a fresh baseline, now
+                r.watch_value = None;
+                r.last_error = None;
+                r.next_watch = None;
             }
             r.trigger = t;
         }
@@ -528,9 +821,15 @@ impl Routines {
         if let Some(c) = spec.cursor {
             r.cursor = c;
         }
+        if let Some(c) = spec.card_timeout {
+            r.card_timeout = c.map(|m| m.max(0.0));
+        }
         r.next_run = if r.enabled { next_fire(&r.trigger, now) } else { None };
         let r = r.clone();
         let secret = if !had_hook && matches!(r.trigger, Trigger::Webhook {}) { Some(self.new_secret(id)?) } else { None };
+        if let Some(h) = spec.headers {
+            self.set_headers(id, h.as_deref())?;
+        }
         self.save();
         Ok((r, secret))
     }
@@ -541,9 +840,69 @@ impl Routines {
         let changed = n != self.list.len();
         if changed {
             let _ = std::fs::remove_file(self.secrets.join(id));
+            let _ = std::fs::remove_file(self.secrets.join(format!("{id}.headers")));
             self.save();
         }
         changed
+    }
+
+    /// Watch routines whose next watch is due (and not already watching): marked watching, with
+    /// the next watch scheduled. Returns (id, trigger, headers file).
+    pub fn watches_due(&mut self, now: u64, minute_ms: u64) -> Vec<(String, Trigger, Option<PathBuf>)> {
+        let mut out = vec![];
+        for r in self.list.iter_mut().filter(|r| r.enabled && !r.watching) {
+            let Trigger::Watch { every, .. } = &r.trigger else { continue };
+            if r.next_watch.is_some_and(|n| n > now) {
+                continue;
+            }
+            r.watching = true;
+            r.next_watch = Some(now + (*every).max(1) as u64 * minute_ms);
+            out.push((r.id.clone(), r.trigger.clone(), None));
+        }
+        for x in out.iter_mut() {
+            x.2 = self.headers_path(&x.0);
+        }
+        out
+    }
+
+    /// A watch came back: the value is kept as the next baseline, a failure as last_error.
+    /// Returns (old, new) when it fires the routine.
+    pub fn watch_result(&mut self, id: &str, trigger: &Trigger, result: Result<String, String>) -> Option<(Option<String>, String)> {
+        let r = self.get_mut(id)?;
+        r.watching = false;
+        if &r.trigger != trigger {
+            return None; // changed while it ran: the next watch takes a fresh baseline
+        }
+        let Trigger::Watch { on, .. } = &r.trigger else { return None };
+        let fire = match result {
+            Ok(v) => {
+                r.last_error = None;
+                let old = r.watch_value.replace(v.clone());
+                watch_fires(on, old.as_deref(), &v).then_some((old, v))
+            }
+            Err(e) => {
+                r.last_error = Some(e.chars().take(300).collect());
+                None
+            }
+        };
+        self.save();
+        fire
+    }
+
+    /// The message-trigger routines watching `node` that this message fires (`from` is
+    /// "user" or "agent").
+    pub fn message_matches(&self, node: &str, from: &str, text: &str) -> Vec<String> {
+        self.list
+            .iter()
+            .filter(|r| r.enabled)
+            .filter(|r| match &r.trigger {
+                Trigger::Message { node: n, pattern, from: f } => {
+                    n == node && (f == "any" || f == from) && regex::RegexBuilder::new(pattern).case_insensitive(true).build().is_ok_and(|re| re.is_match(text))
+                }
+                _ => false,
+            })
+            .map(|r| r.id.clone())
+            .collect()
     }
 
     /// Routines whose time has come (not counting one still running: its run is skipped).
@@ -723,6 +1082,7 @@ impl Routines {
         let ids: Vec<String> = self.list.iter().filter(|r| r.owner == node).map(|r| r.id.clone()).collect();
         for id in &ids {
             let _ = std::fs::remove_file(self.secrets.join(id));
+            let _ = std::fs::remove_file(self.secrets.join(format!("{id}.headers")));
         }
         self.list.retain(|r| r.owner != node);
         if !ids.is_empty() {
@@ -800,6 +1160,24 @@ mod tests {
     }
     fn spec(prompt: &str, t: Trigger) -> Spec {
         Spec { prompt: Some(prompt.into()), trigger: Some(t), ..Spec::default() }
+    }
+
+    /// B23: a timed-out watch command is killed with everything it started.
+    #[test]
+    fn watch_timeout_kills_the_process_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        // the grandchild writes the marker after the timeout, unless it was killed too
+        #[cfg(windows)]
+        let cmd = format!("powershell -NoProfile -Command \"Start-Sleep 4; Set-Content -Path '{}' -Value x\"", marker.display());
+        #[cfg(not(windows))]
+        let cmd = format!("sh -c 'sleep 4; echo x > {}' & wait", marker.display());
+        let t = std::time::Instant::now();
+        let r = run_capture_for(shell(&cmd), std::time::Duration::from_secs(1));
+        assert_eq!(r, Err("timed out after 1 s".to_string()));
+        assert!(t.elapsed() < std::time::Duration::from_secs(4), "the timeout returns promptly");
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        assert!(!marker.exists(), "the grandchild outlived the timeout");
     }
 
     #[test]
@@ -941,5 +1319,80 @@ mod tests {
         assert!(!dir.path().join("automation.json").exists());
         assert!(dir.path().join("automation.json.migrated").exists());
         assert_eq!(Routines::open(dir.path()).list.len(), 2, "migrated once");
+    }
+
+    fn watch(source: &str, url: &str, command: &str, on: &str) -> Trigger {
+        Trigger::Watch { source: source.into(), url: url.into(), pointer: String::new(), command: command.into(), cwd: String::new(), every: 5, on: on.into() }
+    }
+
+    #[test]
+    fn watch_and_message_triggers_validate_and_describe() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rs = Routines::open(dir.path());
+        let bad = |rs: &mut Routines, t: Trigger| rs.create("a1", None, spec("x", t)).unwrap_err();
+        assert!(bad(&mut rs, watch("http", "ftp://x", "", "change")).contains("http"));
+        assert!(bad(&mut rs, watch("http", "https://me:pw@api.example.com/x", "", "change")).contains("no credentials"));
+        assert!(bad(&mut rs, watch("command", "", " ", "change")).contains("needs a command"));
+        assert!(bad(&mut rs, watch("command", "", "echo", "sometimes")).contains("change or increase"));
+        assert!(bad(&mut rs, Trigger::Message { node: "a1".into(), pattern: "(".into(), from: "any".into() }).contains("bad pattern"));
+        let (p, _) = rs.create("a1", None, spec("x", watch("command", "", "git rev-parse main", "change"))).unwrap();
+        assert_eq!(p.when(), "every 5 min, when `git rev-parse main` changes");
+        assert_eq!(p.next_run, None);
+        let (m, _) = rs.create("a1", None, spec("x", Trigger::Message { node: "a2".into(), pattern: "deploy|release".into(), from: "user".into() })).unwrap();
+        assert_eq!(m.when(), "on a message from the user matching /deploy|release/i");
+        assert_eq!(rs.message_matches("a2", "user", "Please DEPLOY it"), vec![m.id.clone()]);
+        assert!(rs.message_matches("a2", "agent", "deploy").is_empty(), "only the user's messages");
+        assert!(rs.message_matches("a1", "user", "deploy").is_empty(), "another agent's chat");
+        // headers are a secret next to the webhook secrets, never in routines.json
+        let (h, _) = rs.create("a1", None, Spec { headers: Some(Some("Authorization: Bearer xyz".into())), ..spec("x", watch("http", "https://api.example.com/q", "", "increase")) }).unwrap();
+        assert!(rs.headers_path(&h.id).is_some());
+        assert!(!std::fs::read_to_string(dir.path().join("routines.json")).unwrap().contains("Bearer"));
+        rs.delete(&h.id);
+        assert!(!dir.path().join("webhook-secrets").join(format!("{}.headers", h.id)).exists());
+    }
+
+    #[test]
+    fn watches_take_a_baseline_then_fire_on_change_or_increase() {
+        assert!(!watch_fires("change", None, "5"), "the first watch is a baseline");
+        assert!(!watch_fires("change", Some("5"), "5"));
+        assert!(watch_fires("change", Some("5"), "4"));
+        assert!(watch_fires("increase", Some("5"), "6"));
+        assert!(!watch_fires("increase", Some("5"), "4"));
+        assert!(!watch_fires("increase", Some("abc"), "abd"), "increase needs numbers");
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut rs = Routines::open(dir.path());
+        let t = watch("command", "", "echo 1", "change");
+        let (r, _) = rs.create("a1", None, spec("x", t.clone())).unwrap();
+        let due = rs.watches_due(1_000, 60_000);
+        assert_eq!(due.len(), 1);
+        assert!(rs.watches_due(1_000, 60_000).is_empty(), "one watch at a time");
+        assert_eq!(rs.watch_result(&r.id, &t, Ok("7".into())), None, "baseline");
+        assert!(rs.watches_due(200_000, 60_000).is_empty(), "not due yet");
+        assert_eq!(rs.watches_due(301_000, 60_000).len(), 1);
+        assert_eq!(rs.watch_result(&r.id, &t, Err("exited with 1".into())), None, "a failure never fires");
+        assert_eq!(rs.get(&r.id).unwrap().last_error.as_deref(), Some("exited with 1"));
+        rs.watches_due(700_000, 60_000);
+        assert_eq!(rs.watch_result(&r.id, &t, Ok("8".into())), Some((Some("7".into()), "8".into())));
+        let back = Routines::open(dir.path());
+        let r2 = back.get(&r.id).unwrap();
+        assert_eq!((r2.watch_value.as_deref(), r2.last_error.as_deref()), (Some("8"), None), "kept in routines.json");
+        // a new trigger starts over with a fresh baseline
+        rs.update(&r.id, spec("x", watch("command", "", "echo 2", "change"))).unwrap();
+        assert_eq!(rs.get(&r.id).unwrap().watch_value, None);
+    }
+
+    #[test]
+    fn command_watches_read_trimmed_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("v.txt"), "41
+").unwrap();
+        let read = if cfg!(windows) { "type v.txt" } else { "cat v.txt" };
+        let t = Trigger::Watch { source: "command".into(), url: String::new(), pointer: String::new(), command: read.into(), cwd: dir.path().to_string_lossy().into(), every: 1, on: "change".into() };
+        assert_eq!(watch_once(&t, None).unwrap(), "41");
+        let quoted = Trigger::Watch { source: "command".into(), url: String::new(), pointer: String::new(), command: r#"echo "a b""#.into(), cwd: String::new(), every: 1, on: "change".into() };
+        assert!(watch_once(&quoted, None).unwrap().contains("a b"));
+        let fails = Trigger::Watch { source: "command".into(), url: String::new(), pointer: String::new(), command: "exit 3".into(), cwd: String::new(), every: 1, on: "change".into() };
+        assert!(watch_once(&fails, None).unwrap_err().starts_with("exited with 3"));
     }
 }

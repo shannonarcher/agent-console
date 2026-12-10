@@ -3,6 +3,72 @@
 All notable changes to Agent Console. Nightly builds are tagged `nightly-v<version>`
 on the `nightly` branch.
 
+## [0.1.17] - 2026-12-10 (nightly)
+
+A reliability release, from running the console hard for a week: ~50 fixes found by dogfooding
+it, stress-testing routines and replaying work-style scenarios.
+
+### Fixed
+- **Restarts.** After the console or engine host restarts, approval cards and "running" tools
+  that nothing can answer any more are closed as "interrupted by a console restart" (one line
+  with a Resume button), a stale click shows an error instead of doing nothing, and idle agents
+  come back idle instead of "ended".
+- **Routines never hang on you.** A routine run that asks a question answers it for itself
+  ("decide yourself"); one waiting on an approval card is stopped after 10 minutes (default;
+  `ROUTINE_CARD_TIMEOUT_MINUTES`, or `card_timeout_minutes` per routine, 0 waits for you) and its run is
+  marked failed, so the next fire is not skipped. Runs now work as their owner agent, in the
+  owner's folder with its model, effort and profile. Saving a routine with an existing id edits
+  it instead of making a duplicate.
+- **Memory and speed under load.** The console's memory stays flat during heavy routine use, the
+  first message a browser gets on connecting stays small (finished routine runs are left out and
+  fetched on demand; a routine shows its last runs), and the clean-up preview checks every
+  child at once (about a second instead of one git call per child).
+- **No stray processes.** A routine's poll command that times out is killed together with
+  everything it started.
+- **Folders.** A folder that holds git repositories is never `git init`ed. A plain folder of
+  your own files is used as it is: no `git init`, no worktree. A folder that does not exist is
+  an error, not a new agent. Delegated children get short, human titles and branches.
+- **Pull requests.** A refused or failed PR close-out no longer leaves the task stuck on
+  "closing out". Clean up and "Done, archive" work in repositories with no remote; deleting an
+  agent removes its empty worktree and branch.
+- **Approvals.** Hard-deny cards are in the danger colour and offer only Allow once and Deny.
+  A tool waiting on a card is shown once, in the card. A denial tells the agent "The user denied
+  this request" instead of blaming Agent Console. A stopped turn says "stopped".
+- **Chat.** Inline code keeps its asterisks (no accidental italics); a long command stays inside
+  the thread column; short reports are no longer hidden behind "Show all"; compacting a short
+  history says "nothing to compact yet" instead of writing a bogus summary; an agent's cost
+  is a running total across engine sessions; profile changes reach a running agent with its
+  next message; history search finds child and routine reports.
+- **Secrets.** Keys pasted into a chat are masked in the transcript and in history search (the
+  agent still receives the real text for that turn).
+- **Quieter.** A failed daily update check and engine-health problems no longer post into an
+  agent's chat; they show in Settings and, when notifications are on, make one notification
+  (and not again after a restart).
+- **Messages.** A message routine on "any" fires once per exchange, not twice.
+
+### Added
+- **Autostart at logon (Windows).** `contrib/service/install-windows-task.ps1` registers a
+  per-user logon task (or a Startup shortcut where a task is refused; no admin rights) that
+  starts the console and restarts it a few seconds after a crash; `-Start` points it at
+  another instance's `start-instance.cmd`.
+- **New routine triggers.** *Message* fires a routine when a message matching a regex lands in an
+  agent's chat (from you, from the agent, or either). *Watch* checks a value every N minutes
+  (an HTTP JSON field, with optional secret headers, or a command's output) and fires when it
+  changes or goes up. The existing *New events* poll trigger is unchanged.
+- A routine's owner shows a "routine" badge in the sidebar while it owns enabled routines. A
+  routine can set its own approval timeout. The `routine_runs` op returns a routine's whole run
+  history, and `node_get` fetches one agent the tree left out.
+
+### Known issues
+- A usage-limit error shows the CLI's raw text and the unfinished turn can mark its task done.
+- Main cannot tell that a stream's last turn failed, and has no "what changed since I last
+  asked" feed of routine reports and other streams.
+- Nothing caps how many children an agent can spawn over MCP (set `MCP_MAX_AGENTS`).
+- In auto mode an agent can run a deploy command such as `vercel deploy` without asking; add
+  an ask rule for it in the agent's settings.
+- An agent cannot stop a dev server it started itself (`kill` is always hard-denied).
+- A `CLAUDE_BIN` that points at a `.cmd` file does not start; use the `.exe`.
+
 ## [0.1.16] - 2026-12-09 (nightly)
 
 ### Added

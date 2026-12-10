@@ -28,7 +28,9 @@ impl Manager {
                 let gh = self.gh_bin.clone();
                 let tx = self.job_tx.clone();
                 tokio::task::spawn_blocking(move || {
-                    let o = closeout::run(&req, &GhCli(gh));
+                    // a crash in the close-out still ends it (B29), never leaves it "closing out"
+                    let o = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| closeout::run(&req, &GhCli(gh))))
+                        .unwrap_or_else(|_| Outcome { state: "error".into(), message: "the close-out crashed; nothing was pushed".into(), ..Default::default() });
                     let _ = tx.send(Box::new(move |m: &mut Manager| {
                         let r = m.finish_closeout(&id, o);
                         let _ = reply.send(r);
@@ -138,7 +140,15 @@ impl Manager {
                     }
                     self.emit_tasks();
                 }
-                _ => {}
+                // refused or checks failed: the task is back at work with the reason, not
+                // left saying "closing out" (B29)
+                _ => {
+                    if let Some(m) = self.tasks.get_mut(&t.id) {
+                        let why = if o.message.is_empty() { headline.clone() } else { format!("{headline}: {}", o.message) };
+                        m.update = crate::tasks::one_line(&format!("no PR yet: {why}"), 200);
+                    }
+                    self.emit_tasks();
+                }
             }
         }
         let note = match o.state.as_str() {

@@ -68,6 +68,6 @@ async fn ask_rules_ask_in_auto_mode() {
         })
         .await;
     let run = done["routines"].as_array().unwrap().iter().find(|r| r["id"] == rid.as_str()).unwrap()["runs"].as_array().unwrap().last().unwrap().clone();
-    assert!(run["summary"].as_str().unwrap().contains("stopped after waiting 3 s for an answer"), "{run}");
+    assert!(run["summary"].as_str().unwrap().contains("waited 3 s") && run["summary"].as_str().unwrap().contains("for an answer nobody gave"), "{run}");
     post_status(&srv.base, "/admin/shutdown", &[("x-console-admin", "1"), ("x-console-scope", "all")], "").await;
 }

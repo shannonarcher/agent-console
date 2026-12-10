@@ -7,14 +7,14 @@
 //! - the main bot's `archive_finished` tool.
 //!
 //! Archiving stops the agent's process and keeps its branch, transcript and memory; its
-//! worktree is removed only when everything in it is on a remote (and re-added on restore).
+//! worktree is removed only when nothing in it would be lost (and re-added on restore).
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
 use super::Manager;
 use crate::bus::Client;
-use crate::cleanup::{git_state, judge, remove_worktree, restore_worktree, Facts, GitState};
+use crate::cleanup::{judge, remove_worktree, restore_worktree, Facts, GitState};
 use crate::protocol::{now_ms, ClientOp};
 
 #[derive(Serialize, Clone, Debug)]
@@ -86,7 +86,13 @@ impl Manager {
         }
         let tx = self.job_tx.clone();
         tokio::task::spawn_blocking(move || {
-            let states: Vec<(String, Option<GitState>)> = folders.into_iter().map(|(id, cwd)| (id, git_state(&cwd))).collect();
+            // every folder at once (B15 note: one after another took ~8 s for a dozen children)
+            let cwds: Vec<String> = folders.iter().map(|(_, c)| c.clone()).collect();
+            let by_cwd = crate::cleanup::git_states(&cwds);
+            let states: Vec<(String, Option<GitState>)> = folders.into_iter().map(|(id, cwd)| {
+                let g = by_cwd.iter().find(|(c, _)| *c == cwd).and_then(|(_, g)| g.clone());
+                (id, g)
+            }).collect();
             let _ = tx.send(Box::new(move |m: &mut Manager| {
                 let v = m.verdicts(&ids, &states);
                 then(m, v);
@@ -144,6 +150,9 @@ impl Manager {
             self.record(&p, json!({"kind": "status", "text": format!("archived finished child \"{}\" ({}) ({how})", n.title, v.id)}));
         }
         self.archive(&v.id, true);
+        if let Some(g) = v.git.as_ref().filter(|g| !g.removable()) {
+            self.record(&v.id, json!({"kind": "status", "text": format!("worktree {} kept: {}", g.root, g.kept_because())}));
+        }
         let Some(g) = v.git.clone().filter(|g| g.removable()) else { return };
         let id = v.id.clone();
         let tx = self.job_tx.clone();
@@ -156,7 +165,8 @@ impl Manager {
                             n.parked = Some(g.root.clone());
                         }
                         m.emit_tree();
-                        format!("worktree {} removed; branch {} is kept (and on the remote)", g.root, g.branch)
+                        let where_ = if g.has_remote { "and on the remote" } else { "in the repo" };
+                        format!("worktree {} removed; branch {} is kept ({where_})", g.root, g.branch)
                     }
                     Err(e) => format!("worktree kept: {e}"),
                 };
@@ -252,8 +262,10 @@ impl Manager {
                 let c = client.clone();
                 self.cleanup_check(
                     vec![node],
+                    // an explicit request: archived whatever its git state (that only
+                    // decides whether the worktree stays), unless it is still at work
                     Box::new(move |m: &mut Manager, vs: Vec<Verdict>| match vs.first() {
-                        Some(v) if v.ok => m.archive_finished(v, "marked done"),
+                        Some(v) if v.ok || judge(&m.actor_facts(&v.id)).is_ok() => m.archive_finished(v, "marked done"),
                         Some(v) => c.send(&json!({"type": "toast", "level": "error", "text": format!("Kept \"{}\": {}. Use Archive in its menu to archive it anyway.", v.title, v.reason)})),
                         None => {}
                     }),

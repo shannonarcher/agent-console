@@ -143,6 +143,11 @@ async fn skills_library_and_draft_pr_closeout() {
     let fail = if cfg!(windows) { "exit /b 3" } else { "exit 3" };
     let o = call(&srv, Some(&cid), "open_draft_pr", json!({"title": "Tidy the readme heading", "summary": "x", "checks": [fail]})).await.unwrap();
     assert_eq!(o["state"], "checks_failed", "{o}");
+    // B29: the task says why, not "closing out"
+    let tasks = call(&srv, Some(&mid), "task_list", json!({})).await.unwrap();
+    let t = tasks["tasks"].as_array().unwrap().iter().find(|t| t["owner"] == cid.as_str()).unwrap().clone();
+    let upd = t["update"].as_str().unwrap();
+    assert!(!upd.contains("closing out") && upd.contains("checks failed"), "{t}");
     assert!(git(&project, &["ls-remote", "--heads", "origin"]).lines().count() == 1, "nothing pushed");
     // the real thing
     let ok = if cfg!(windows) { "exit /b 0" } else { "true" };

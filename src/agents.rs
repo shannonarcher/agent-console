@@ -63,8 +63,12 @@ struct PendingApproval {
     hard: bool,
     /// A question for the user (answered with `answer`, never by approval rules).
     question: bool,
-    /// When the card appeared (a routine run waiting too long on one is stopped).
+    /// The running tool_call this card stands for: hidden while the card is open, so the
+    /// command shows once, in the card.
+    tool_seq: Option<u64>,
+    /// When the card opened (a routine run waiting too long on one is stopped).
     since: Instant,
+    since_ms: u64,
 }
 
 #[derive(Default)]
@@ -102,9 +106,18 @@ struct Runtime {
     interrupted: bool,
     /// Why the console stopped this routine run's turn (its run is marked failed with it).
     stop_reason: Option<String>,
+    /// The user clicked Stop on the current turn.
+    user_stop: bool,
+    /// The engine process's own running cost (it starts at 0 with every process).
+    cost_seen: f64,
     /// Hash of the memory text this engine session was given (system prompt or an update).
     memory_seen: Option<u64>,
+    /// Hash of the profile prompt this engine session was given (at start or as an update).
+    profile_seen: Option<u64>,
 }
+
+/// A transcript nobody read or wrote for this long leaves memory (unless its agent runs).
+const TRANSCRIPT_IDLE_SECS: u64 = 600;
 
 /// Work done off the actor, applied on it (see `job_tx`).
 type Job = Box<dyn FnOnce(&mut Manager) + Send>;
@@ -126,6 +139,14 @@ pub struct Manager {
     /// startup catch-up has run, and when the manager started.
     routines: crate::routines::Routines,
     routine_check: Instant,
+    /// The last memory housekeeping (B24).
+    housekept: Instant,
+    /// (routine, agent): an "any" message routine that already fired on the user's message
+    /// of this exchange, so the agent's reply to it does not fire it again (B32).
+    fired_on_user: HashSet<(String, String)>,
+    /// Default minutes a routine run's card may wait (config; a routine can set its own).
+    routine_card_timeout_mins: f64,
+    watch_minute_ms: u64,
     routines_ready: bool,
     started: Instant,
     /// The shared skills library (skills.rs, agents/skillflow.rs).
@@ -146,6 +167,16 @@ pub struct Manager {
     cleanup_busy: bool,
     cleanup_tick: Instant,
     cleanup_every: u64,
+    /// Outbound notifications (notify.rs), and when each agent last sent a "needs you" one.
+    notify: crate::notify::NotifySettings,
+    notified: HashMap<String, Instant>,
+    /// Engine health (health.rs): the latest check per engine, checks in flight, when the
+    /// last round started, and the problems already noted in the main chat.
+    health: Vec<crate::health::EngineHealth>,
+    health_pending: usize,
+    health_at: Option<Instant>,
+    health_mins: u64,
+    health_noted: HashSet<String>,
     registry: Registry,
     theme: ThemeSettings,
     default_cwd: String,
@@ -164,25 +195,14 @@ pub struct Manager {
     compactions: HashMap<String, Option<crate::context::Compaction>>,
     compact_pct: u64,
     hard_pct: u64,
-    routine_card_timeout_mins: f64,
     compact_model: Option<String>,
     compact_timeout_secs: u64,
     /// Finished summary calls (compact.rs), and a counter that tells them apart.
     compact_tx: mpsc::UnboundedSender<compact::CompactDone>,
     compact_rx: mpsc::UnboundedReceiver<compact::CompactDone>,
     /// Finished poll commands of poll routines (runs.rs), and the routines polling now.
-    /// Outbound notifications (notify.rs), and when each agent last sent a "needs you" one.
-    notify: crate::notify::NotifySettings,
-    notified: HashMap<String, Instant>,
-    /// Engine health (health.rs): the latest check per engine, checks in flight, when the
-    /// last round started, and the problems already noted in the main chat.
-    health: Vec<crate::health::EngineHealth>,
     health_tx: mpsc::UnboundedSender<crate::health::EngineHealth>,
     health_rx: mpsc::UnboundedReceiver<crate::health::EngineHealth>,
-    health_pending: usize,
-    health_at: Option<Instant>,
-    health_mins: u64,
-    health_noted: std::collections::HashSet<String>,
     poll_tx: mpsc::UnboundedSender<runs::PollDone>,
     poll_rx: mpsc::UnboundedReceiver<runs::PollDone>,
     polling: std::collections::HashSet<String>,
@@ -200,9 +220,13 @@ impl Manager {
         let (health_tx, health_rx) = mpsc::unbounded_channel();
         let (job_tx, job_rx) = mpsc::unbounded_channel();
         agent_count.store(store.tree.nodes.len(), Ordering::Relaxed);
+        // agents idle before a restart stay idle until their idle time is up, as if their
+        // process had lived on (B28)
+        let idle_deadline = (cfg.idle_minutes > 0).then(|| Instant::now() + Duration::from_secs(cfg.idle_minutes * 60));
+        let rt = store.tree.nodes.iter().filter(|n| n.status == "idle").map(|n| (n.id.clone(), Runtime { idle_deadline, ..Runtime::default() })).collect();
         Manager {
             store,
-            rt: HashMap::new(),
+            rt,
             bus: Bus::default(),
             engine_tx,
             engine_rx,
@@ -218,6 +242,10 @@ impl Manager {
             },
             routines: crate::routines::Routines::open(&cfg.state_dir),
             routine_check: Instant::now(),
+            housekept: Instant::now(),
+            fired_on_user: HashSet::new(),
+            routine_card_timeout_mins: cfg.routine_card_timeout_mins,
+            watch_minute_ms: cfg.watch_minute_ms,
             routines_ready: false,
             started: Instant::now(),
             skills: crate::skills::Skills::open(&cfg.state_dir),
@@ -232,6 +260,13 @@ impl Manager {
             cleanup_busy: false,
             cleanup_tick: Instant::now(),
             cleanup_every: cfg.auto_archive_tick_secs,
+            notify: crate::notify::NotifySettings::load(&cfg.state_dir),
+            notified: HashMap::new(),
+            health: vec![],
+            health_pending: 0,
+            health_at: None,
+            health_mins: cfg.health_check_mins,
+            health_noted: std::fs::read_to_string(cfg.state_dir.join("health").join("noted.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
             registry: Registry {
                 enabled: cfg.engines.clone(),
                 claude_bin: cfg.claude_bin.clone(),
@@ -253,20 +288,12 @@ impl Manager {
             compactions: HashMap::new(),
             compact_pct: cfg.compact_pct,
             hard_pct: cfg.hard_pct.max(cfg.compact_pct),
-            routine_card_timeout_mins: cfg.routine_card_timeout_mins,
             compact_model: cfg.compact_model.clone(),
             compact_timeout_secs: cfg.compact_timeout_secs,
             compact_tx,
             compact_rx,
-            notify: crate::notify::NotifySettings::load(&cfg.state_dir),
-            notified: HashMap::new(),
-            health: vec![],
             health_tx,
             health_rx,
-            health_pending: 0,
-            health_at: None,
-            health_mins: cfg.health_check_mins,
-            health_noted: Default::default(),
             poll_tx,
             poll_rx,
             polling: Default::default(),
@@ -362,6 +389,8 @@ impl Manager {
                     self.tick_prs();
                     self.tick_updates();
                     self.tick_cleanup();
+                    self.housekeep();
+                    self.tick_health();
                 }
             }
         }
@@ -375,7 +404,7 @@ impl Manager {
     fn hello(&self) -> Value {
         json!({
             "type": "hello",
-            "tree": self.store.tree.nodes,
+            "tree": self.tree_json(),
             "theme": self.theme,
             "engines": self.registry.infos(),
             "cwd": self.default_cwd,
@@ -385,6 +414,8 @@ impl Manager {
             "health": self.health,
             "skills": self.skills_json(),
             "layout": self.store.tree.layout,
+            "notify": self.notify.public_json(),
+            "health": self.health,
         })
     }
 
@@ -431,22 +462,22 @@ impl Manager {
         self.health.retain(|x| x.engine != engine);
         self.health.push(h);
         self.health.sort_by(|a, b| a.engine.cmp(&b.engine));
-        // a problem that went away may be noted again if it comes back
+        // Problems show in Settings > Engines, never in an agent's chat (B35). New ones (not
+        // noted before, across restarts too) make at most one notification; a problem that
+        // went away may be notified again if it comes back.
         let prefix = format!("{engine}:");
+        let before = self.health_noted.clone();
         self.health_noted.retain(|k| !k.starts_with(&prefix) || problems.iter().any(|p| *k == format!("{prefix}{p}")));
-        let main = self.store.tree.nodes.iter().find(|n| n.main && !n.archived).map(|n| n.id.clone());
-        for p in problems {
-            // noted once it reached someone: the main chat, or a notification
-            if main.is_none() && !self.notify.active() || !self.health_noted.insert(format!("{prefix}{p}")) {
-                continue;
-            }
-            if let Some(m) = &main {
-                self.record(m, json!({"kind": "status", "text": format!("Needs you: {p}")}));
-            }
-            if self.notify.needs_you {
-                let label = crate::engines::Registry::label(&engine);
-                self.notify("needs_you", format!("{label} needs you"), p, main.as_deref());
-            }
+        let fresh: Vec<String> = problems.into_iter().filter(|p| self.health_noted.insert(format!("{prefix}{p}"))).collect();
+        if !fresh.is_empty() && self.notify.needs_you {
+            let label = crate::engines::Registry::label(&engine);
+            let main = self.store.tree.nodes.iter().find(|n| n.main && !n.archived).map(|n| n.id.clone());
+            self.notify("needs_you", format!("{label} needs you"), fresh.join("; "), main.as_deref());
+        }
+        if self.health_noted != before {
+            let dir = self.state_dir.join("health");
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("noted.json"), json!(self.health_noted).to_string());
         }
         let v = json!({"type": "health", "engines": self.health});
         self.emit(v);
@@ -466,7 +497,7 @@ impl Manager {
     }
 
     /// An agent waits for the user (an approval or a question): at most one notification
-    /// per agent every few minutes.
+    /// per agent every few minutes. A routine run's card names the routine.
     fn notify_needs_you(&mut self, id: &str, what: &str) {
         if !self.notify.active() || !self.notify.needs_you {
             return;
@@ -475,14 +506,23 @@ impl Manager {
             return;
         }
         self.notified.insert(id.to_string(), Instant::now());
-        let title = self.store.get(id).map(|n| n.title.clone()).unwrap_or_else(|| id.to_string());
-        self.notify("needs_you", format!("\"{title}\" needs you"), what.to_string(), Some(id));
+        let title = match self.routine_run_of(id).and_then(|(_, run)| self.routines.get(run.split('#').next().unwrap_or("")).map(|r| r.name.clone())) {
+            Some(name) => format!("Routine \"{name}\" needs you"),
+            None => format!("\"{}\" needs you", self.store.get(id).map(|n| n.title.clone()).unwrap_or_else(|| id.to_string())),
+        };
+        self.notify("needs_you", title, what.to_string(), Some(id));
+    }
+
+    /// The tree the browsers see: every agent but the ended runs of routines, which pile up
+    /// (B25); a browser asks for one of those with `node_get`.
+    fn tree_json(&self) -> Value {
+        json!(self.store.tree.nodes.iter().filter(|n| !(n.archived && n.routine.is_some())).map(node_for_browser).collect::<Vec<_>>())
     }
 
     /// The whole tree; the sidebar layout follows when the change moved, added or removed
     /// a top-level agent.
     fn emit_tree(&mut self) {
-        self.emit(json!({"type": "tree", "tree": self.store.tree.nodes}));
+        self.emit(json!({"type": "tree", "tree": self.tree_json()}));
         if self.store.normalize_layout() {
             self.emit_layout();
         }
@@ -490,7 +530,8 @@ impl Manager {
 
     fn emit_node(&mut self, id: &str) {
         if let Some(n) = self.store.get(id) {
-            self.emit(json!({"type": "node", "node": n}));
+            let v = json!({"type": "node", "node": node_for_browser(n)});
+            self.emit(v);
         }
     }
 
@@ -549,7 +590,8 @@ impl Manager {
             ClientOp::HistorySearch { node, query } => {
                 self.store.known(&node).then_some(()).ok_or("no such agent")?;
                 let c = client.clone();
-                let q = query.clone();
+                // the query is echoed back: a key searched for is masked there too (B33)
+                let q = crate::redact::mask(&query).into_owned();
                 let n = node.clone();
                 let req = crate::history::SearchReq { nodes: vec![node], query, limit: 50, after: None, before: None };
                 self.history.search(
@@ -569,7 +611,11 @@ impl Manager {
             op @ (ClientOp::ProfileSave { .. }
             | ClientOp::MemoryGet { .. }
             | ClientOp::MemorySave { .. }) => self.profile_op(client, op)?,
-            op @ (ClientOp::RoutineSave { .. } | ClientOp::RoutineToggle { .. } | ClientOp::RoutineDelete { .. } | ClientOp::RoutineRun { .. }) => self.routine_op(client, op, request_id)?,
+            op @ (ClientOp::RoutineSave { .. } | ClientOp::RoutineToggle { .. } | ClientOp::RoutineDelete { .. } | ClientOp::RoutineRun { .. } | ClientOp::RoutineRuns { .. }) => self.routine_op(client, op, request_id)?,
+            ClientOp::NodeGet { node } => {
+                let n = self.store.get(&node).ok_or("no such agent")?;
+                client.send(&json!({"type": "node", "node": node_for_browser(n)}));
+            }
             op @ (ClientOp::SkillGet { .. } | ClientOp::SkillSave { .. } | ClientOp::SkillDelete { .. }) => self.skill_op(client, op)?,
             op @ (ClientOp::UpdateGet | ClientOp::UpdateSettings { .. } | ClientOp::UpdateCheck | ClientOp::UpdateInstall) => self.update_op(client, op)?,
             op @ (ClientOp::CleanupPreview | ClientOp::CleanupApply { .. } | ClientOp::ArchiveDone { .. }) => self.cleanup_op(client, op)?,
@@ -612,11 +658,14 @@ impl Manager {
                 client.send(&msg);
                 self.metrics.open.add(t.elapsed().as_secs_f64() * 1000.0);
             }
-            ClientOp::Approve { node, id, decision, message } => self.approve(&node, &id, &decision, message),
+            ClientOp::Approve { node, id, decision, message } => self.approve(&node, &id, &decision, message)?,
             ClientOp::Answer { node, id, answers } => self.answer(&node, &id, answers, "user")?,
             ClientOp::Interrupt { node } => {
                 if self.rt.get(&node).map(|r| r.turn).unwrap_or(false) {
                     self.note_step_in(&node, "interrupted its turn");
+                    if let Some(r) = self.rt.get_mut(&node) {
+                        r.user_stop = true;
+                    }
                 }
                 self.interrupt(&node);
             }
@@ -751,6 +800,7 @@ impl Manager {
         // session gets them unless it was already given this compaction's working context.
         let (memory, memory_hash) = self.memory_block(&n);
         let mut profile = self.profile_prompt(&n);
+        let profile_hash = profile::text_hash(&profile);
         if n.main {
             profile = format!("{}\n\n{profile}", delegate::MAIN_PROMPT);
         }
@@ -782,6 +832,7 @@ impl Manager {
             r.resumed = resume;
             r.got_init = false;
             r.memory_seen = Some(memory_hash);
+            r.profile_seen = Some(profile_hash);
         }
         let handle = self.registry.start(
             &n.engine,
@@ -796,7 +847,9 @@ impl Manager {
             },
         );
         let alive = handle.is_alive();
-        self.rt.get_mut(id).unwrap().handle = Some(handle);
+        let r = self.rt.get_mut(id).unwrap();
+        r.handle = Some(handle);
+        r.cost_seen = 0.0;
         self.set_status(id, if alive { "idle" } else { "ended" });
         self.arm_idle(id);
     }
@@ -838,11 +891,13 @@ impl Manager {
             let r = self.rt.entry(id.to_string()).or_default();
             r.turn = true;
             r.interrupted = false;
+            r.user_stop = false;
             r.live_index += 1;
             r.turn_started = Some(Instant::now());
             r.first_token_seen = false;
             r.first_frame_seen = false;
         }
+        let message = shown.clone();
         if let Some(t) = shown {
             self.record(id, json!({"kind": "user", "text": t}));
         }
@@ -854,17 +909,30 @@ impl Manager {
         }
         self.dispatch(id, text);
         self.arm_idle(id);
+        if let Some(t) = message {
+            self.routine_message(id, "user", &t);
+        }
     }
 
     /// Hands the text to the engine, behind the working context on a new session's first message.
     fn dispatch(&mut self, id: &str, text: String) {
         // Memory is live: a session whose memory changed since it was given it hears the new text.
         let fresh = self.store.get(id).cloned().map(|n| self.memory_block(&n));
+        // So is the profile (persona, instructions, rules): a change saved while the process
+        // is alive reaches it with the next message, not only at the next start.
+        let fresh_profile = self.store.get(id).map(|n| self.profile_prompt(n));
         let Some(r) = self.rt.get_mut(id) else { return };
         let text = match fresh {
             Some((block, h)) if r.memory_seen.is_some_and(|seen| seen != h) => {
                 r.memory_seen = Some(h);
                 format!("[memory updated] Your memory changed since you last saw it. It now reads:\n\n{block}\n\n[end of memory]\n\n{text}")
+            }
+            _ => text,
+        };
+        let text = match fresh_profile.map(|p| (profile::text_hash(&p), p)) {
+            Some((h, p)) if r.profile_seen.is_some_and(|seen| seen != h) => {
+                r.profile_seen = Some(h);
+                format!("[profile updated] Your profile changed since this session started and replaces the one you were given. It now reads:\n\n{p}\n\n[end of profile]\n\n{text}")
             }
             _ => text,
         };
@@ -1007,6 +1075,10 @@ impl Manager {
         }
         let mut ids = self.store.descendants(id);
         ids.push(id.to_string());
+        // worktrees to drop when they hold nothing (after the processes have stopped)
+        let mut folders: Vec<(String, String)> = ids.iter().filter_map(|m| self.store.get(m)).filter(|n| n.project.is_some() && !n.readonly).filter_map(|n| Some((n.cwd.clone(), n.branch.clone()?))).collect();
+        // never one another agent still works in
+        folders.retain(|(cwd, _)| !self.store.tree.nodes.iter().any(|n| !ids.contains(&n.id) && n.cwd == *cwd));
         for m in &ids {
             self.task_ended(m, "deleted");
             if let Some(r) = self.rt.remove(m) {
@@ -1024,6 +1096,16 @@ impl Manager {
         }
         self.agent_count.store(self.store.tree.nodes.len(), Ordering::Relaxed);
         self.emit_tree();
+        if folders.is_empty() {
+            return;
+        }
+        let tx = self.job_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let notes: Vec<String> = folders.iter().filter_map(|(cwd, branch)| crate::cleanup::drop_if_empty(cwd, branch)).collect();
+            if !notes.is_empty() {
+                let _ = tx.send(Box::new(move |m: &mut Manager| m.emit(json!({"type": "toast", "level": "info", "text": format!("Deleted: {}", notes.join("; "))}))));
+            }
+        });
     }
 
     fn set_mode(&mut self, id: &str, mode: &str) {
@@ -1103,10 +1185,11 @@ impl Manager {
     }
 
     /// The live agent (not ended, archived or a read-only subagent) working in `cwd`, if any.
+    /// Routine runs work in their owner's folder and hold no claim on it (B27).
     fn folder_owner(&self, cwd: &str, except: &str) -> Option<&TreeNode> {
         let k = crate::workdir::key(cwd);
         self.store.tree.nodes.iter().find(|n| {
-            n.id != except && !n.readonly && !n.archived && n.status != "ended" && crate::workdir::key(&n.cwd) == k
+            n.id != except && !n.readonly && !n.archived && n.routine.is_none() && n.status != "ended" && crate::workdir::key(&n.cwd) == k
         })
     }
 
@@ -1115,6 +1198,19 @@ impl Manager {
     /// (claude --resume keeps the conversation across folders).
     fn claim_folder(&mut self, id: &str) -> Result<(), String> {
         let n = self.store.get(id).ok_or("no such agent")?.clone();
+        // a workspace folder (holding repos, not one) has no checkout to fight over
+        if n.branch.is_none() && crate::workdir::is_workspace(&n.cwd) {
+            return Ok(());
+        }
+        // a routine run works in its owner's folder (or the routine's project worktree)
+        if n.routine.is_some() {
+            return Ok(());
+        }
+        // a plain folder outside git has no checkout to fight over and gets no worktree:
+        // its agents share it (B31)
+        if n.branch.is_none() && !crate::workdir::in_repo(&n.cwd) {
+            return Ok(());
+        }
         let Some(owner) = self.folder_owner(&n.cwd, id).map(|o| (o.id.clone(), o.title.clone())) else {
             return Ok(());
         };
@@ -1175,12 +1271,18 @@ impl Manager {
         Ok(())
     }
 
-    fn approve(&mut self, id: &str, req_id: &str, decision: &str, message: Option<String>) {
-        if self.rt.get(id).and_then(|r| r.approvals.get(req_id)).map(|p| p.question).unwrap_or(false) {
-            return; // questions are answered, not approved
+    fn approve(&mut self, id: &str, req_id: &str, decision: &str, message: Option<String>) -> Result<(), String> {
+        match self.rt.get(id).and_then(|r| r.approvals.get(req_id)).map(|p| (p.question, p.hard)) {
+            None => return Err("this request is no longer waiting: the agent's process has ended".into()),
+            Some((true, _)) => return Err("that is a question, not an approval request".into()),
+            // "always" would allow every tool of its kind; a hard-deny request is only ever allowed once
+            Some((_, true)) if decision == "always" => return Err("this request always asks; allow it once or deny it".into()),
+            Some(_) => {}
         }
-        let Some(p) = self.rt.get_mut(id).and_then(|r| r.approvals.remove(req_id)) else { return };
-        let Some(h) = self.rt.get(id).and_then(|r| r.handle.clone()) else { return };
+        let Some(h) = self.rt.get(id).and_then(|r| r.handle.clone()) else {
+            return Err("the agent is not running".into());
+        };
+        let p = self.rt.get_mut(id).and_then(|r| r.approvals.remove(req_id)).unwrap();
         if decision == "always" {
             let mut ids = vec![id.to_string()];
             ids.extend(self.store.descendants(id));
@@ -1194,15 +1296,19 @@ impl Manager {
             self.emit_tree();
         }
         let allow = decision != "deny";
+        // The agent reports who said no: "you denied it", never "Agent Console denied it".
+        let message = message.or_else(|| (!allow).then(|| format!("The user denied this {} request. Do not retry it; tell them it did not run.", p.name)));
         h.permission(req_id, allow, message, decision == "always");
         let mut changes = Map::new();
         changes.insert("status".into(), json!(if allow { "allowed" } else { "denied" }));
         changes.insert("by".into(), json!(if decision == "always" { "always" } else { "user" }));
         self.update(id, p.seq, changes);
+        self.show_tool(id, p.tool_seq);
         if decision == "always" {
             self.reconsider_approvals(id);
         }
         self.after_approval_change(id);
+        Ok(())
     }
 
     /// Answer a pending question. `answers` maps question text to a label, a list of
@@ -1230,6 +1336,7 @@ impl Manager {
             return Err("the agent is not running".into());
         };
         let p = self.rt.get_mut(id).and_then(|r| r.approvals.remove(req_id)).unwrap();
+        self.show_tool(id, p.tool_seq);
         h.answer(req_id, Value::Object(norm.clone()));
         let mut changes = Map::new();
         changes.insert("status".into(), json!("answered"));
@@ -1246,6 +1353,9 @@ impl Manager {
             self.set_status(id, "working");
             self.task_unblocked(id);
         }
+        if self.routine_run_of(id).is_some() {
+            self.emit_routines();
+        }
     }
 
     /// Answer any open cards that the current rules now allow (after "always" or a mode switch).
@@ -1253,14 +1363,15 @@ impl Manager {
         let Some(n) = self.store.get(id).cloned() else { return };
         let Some(h) = self.rt.get(id).and_then(|r| r.handle.clone()) else { return };
         let rules = self.ask_rules_for(id);
-        let pending: Vec<(String, u64, String, String, Value)> = self
+        let pending: Vec<(String, u64, String, String, Value, Option<u64>)> = self
             .rt
             .get(id)
-            .map(|r| r.approvals.iter().filter(|(_, p)| !p.question).map(|(k, p)| (k.clone(), p.seq, p.name.clone(), p.tool_kind.clone(), p.input.clone())).collect())
+            .map(|r| r.approvals.iter().filter(|(_, p)| !p.question).map(|(k, p)| (k.clone(), p.seq, p.name.clone(), p.tool_kind.clone(), p.input.clone(), p.tool_seq)).collect())
             .unwrap_or_default();
-        for (req_id, seq, name, kind, input) in pending {
+        for (req_id, seq, name, kind, input, tool_seq) in pending {
             if let Decision::Allow(by) = decide(&n.perm_mode, &n.allow_always, &rules, &ToolRequest { name: &name, kind: &kind, input: &input }) {
                 self.rt.get_mut(id).unwrap().approvals.remove(&req_id);
+                self.show_tool(id, tool_seq);
                 h.permission(&req_id, true, None, false);
                 let mut changes = Map::new();
                 changes.insert("status".into(), json!("allowed"));
@@ -1271,8 +1382,56 @@ impl Manager {
         self.after_approval_change(id);
     }
 
+    /// The engine announces a tool call, then asks about it: the running row of that call
+    /// (same name and input, on this agent) is marked `card` until the card is decided.
+    fn hide_tool_behind_card(&mut self, id: &str, name: &str, input: &Value) -> Option<u64> {
+        let seqs: Vec<u64> = self.rt.get(id)?.tools.values().filter(|(node, _)| node == id).map(|(_, seq)| *seq).collect();
+        let seq = self.store.all(id).iter().rev().take(200).find(|e| {
+            e["kind"] == "tool_call" && e["status"] == "running" && e["card"] != true && e["name"] == name && seqs.contains(&crate::store::seq_of(e)) && {
+                let i = &e["input"];
+                i == input || (name == "AskUserQuestion" && i["questions"] == input["questions"])
+            }
+        })?;
+        let seq = crate::store::seq_of(seq);
+        let mut changes = Map::new();
+        changes.insert("card".into(), json!(true));
+        self.update(id, seq, changes);
+        Some(seq)
+    }
+
+    fn show_tool(&mut self, id: &str, tool_seq: Option<u64>) {
+        if let Some(seq) = tool_seq {
+            let mut changes = Map::new();
+            changes.insert("card".into(), json!(false));
+            self.update(id, seq, changes);
+        }
+    }
+
+    /// Denies every open card of `id` (a routine run that waited too long, B22): the agent
+    /// hears `message`, the card shows it was denied on a timeout.
+    fn deny_cards(&mut self, id: &str, message: &str) {
+        let Some(h) = self.rt.get(id).and_then(|r| r.handle.clone()) else { return };
+        let open: Vec<String> = self.rt.get(id).map(|r| r.approvals.keys().cloned().collect()).unwrap_or_default();
+        for req_id in open {
+            let Some(p) = self.rt.get_mut(id).and_then(|r| r.approvals.remove(&req_id)) else { continue };
+            self.show_tool(id, p.tool_seq);
+            let mut changes = Map::new();
+            if p.question {
+                h.answer(&req_id, json!({}));
+                changes.insert("status".into(), json!("cancelled"));
+            } else {
+                h.permission(&req_id, false, Some(message.to_string()), false);
+                changes.insert("status".into(), json!("denied"));
+                changes.insert("by".into(), json!("timeout"));
+                changes.insert("reason".into(), json!("nobody answered in time"));
+            }
+            self.update(id, p.seq, changes);
+        }
+    }
+
     fn cancel_approval(&mut self, id: &str, req_id: &str) {
         let Some(p) = self.rt.get_mut(id).and_then(|r| r.approvals.remove(req_id)) else { return };
+        self.show_tool(id, p.tool_seq);
         let mut changes = Map::new();
         if p.question {
             changes.insert("status".into(), json!("cancelled"));
@@ -1383,10 +1542,12 @@ impl Manager {
                 }
             }
             EngineEvent::ToolResult { id: tid, output, is_error, .. } => {
+                // a tool cut off by a stop: the engine's rejection text is not for the user
+                let stop = self.rt.get(&id).filter(|r| is_error && r.interrupted).map(|r| if r.user_stop { "Stopped by you" } else { "Stopped" });
                 if let Some((node, seq)) = self.rt.get_mut(&id).and_then(|r| r.tools.remove(&tid)) {
                     let mut changes = Map::new();
-                    changes.insert("status".into(), json!(if is_error { "failed" } else { "done" }));
-                    changes.insert("output".into(), json!(clip(&output)));
+                    changes.insert("status".into(), json!(if stop.is_some() { "stopped" } else if is_error { "failed" } else { "done" }));
+                    changes.insert("output".into(), json!(stop.map(String::from).unwrap_or_else(|| clip(&output))));
                     self.update(&node, seq, changes);
                 }
                 if let Some(sub) = self.rt.get(&id).and_then(|r| r.subagents.get(&tid).cloned()) {
@@ -1424,10 +1585,17 @@ impl Manager {
                     }
                     Decision::Ask(_) => {
                         let seq = ev["seq"].as_u64().unwrap_or(0);
-                        self.rt.get_mut(&id).unwrap().approvals.insert(req_id, PendingApproval { seq, name: name.clone(), title: title.clone(), tool_kind: kind.into(), input, hard: reason.is_some(), question: false, since: Instant::now() });
+                        let tool_seq = self.hide_tool_behind_card(&id, &name, &input);
+                        self.rt.get_mut(&id).unwrap().approvals.insert(
+                            req_id,
+                            PendingApproval { seq, name: name.clone(), title: title.clone(), tool_kind: kind.into(), input, hard: reason.is_some(), question: false, tool_seq, since: Instant::now(), since_ms: now_ms() },
+                        );
                         self.set_status(&id, "waiting");
                         self.task_needs_you(&id, &format!("approval to run {name}: {title}"));
                         self.notify_needs_you(&id, &format!("approval to run {name}: {title}"));
+                        if self.routine_run_of(&id).is_some() {
+                            self.emit_routines(); // the routine shows that its run needs you
+                        }
                     }
                 }
                 self.note_first_frame(&id);
@@ -1437,13 +1605,25 @@ impl Manager {
                 let title = questions.get(0).and_then(|q| q.get("question")).and_then(|q| q.as_str()).unwrap_or("question").to_string();
                 let ev = self.record(&id, json!({"kind": "question", "id": req_id, "questions": questions, "status": "pending"}));
                 let seq = ev["seq"].as_u64().unwrap_or(0);
+                let input = json!({"questions": questions});
+                let tool_seq = self.hide_tool_behind_card(&id, "AskUserQuestion", &input);
                 self.rt.get_mut(&id).unwrap().approvals.insert(
-                    req_id,
-                    PendingApproval { seq, name: "AskUserQuestion".into(), title: title.clone(), tool_kind: "question".into(), input: json!({"questions": questions}), hard: false, question: true, since: Instant::now() },
+                    req_id.clone(),
+                    PendingApproval { seq, name: "AskUserQuestion".into(), title: title.clone(), tool_kind: "question".into(), input, hard: false, question: true, tool_seq, since: Instant::now(), since_ms: now_ms() },
                 );
-                self.set_status(&id, "waiting");
-                self.task_needs_you(&id, &format!("an answer to its question: {title}"));
-                self.notify_needs_you(&id, &format!("an answer to its question: {title}"));
+                // nobody watches a routine run: it decides for itself instead of waiting (B22)
+                let answered = self.routine_run_of(&id).is_some() && {
+                    let answers: Map<String, Value> = questions
+                        .as_array()
+                        .map(|qs| qs.iter().filter_map(|q| q["question"].as_str()).map(|q| (q.to_string(), json!(runs::UNATTENDED_ANSWER))).collect())
+                        .unwrap_or_default();
+                    self.answer(&id, &req_id, Value::Object(answers), "routine").is_ok()
+                };
+                if !answered {
+                    self.set_status(&id, "waiting");
+                    self.task_needs_you(&id, &format!("an answer to its question: {title}"));
+                    self.notify_needs_you(&id, &format!("an answer to its question: {title}"));
+                }
                 self.note_first_frame(&id);
             }
             EngineEvent::PermissionCancel { id: req_id } => {
@@ -1464,13 +1644,18 @@ impl Manager {
                     if let Some(o) = output {
                         n.usage.output = o;
                     }
-                    if let Some(c) = cost {
-                        n.usage.cost = c;
+                    // the engine counts per process: add what it spent since its last count,
+                    // so the agent's total runs on across sessions and compactions
+                    if let (Some(c), Some(r)) = (cost, self.rt.get_mut(&id)) {
+                        n.usage.cost += if c >= r.cost_seen { c - r.cost_seen } else { c };
+                        r.cost_seen = c;
                     }
                 }
                 self.touch(&id);
             }
             EngineEvent::Stop { reason, cost, duration_ms } => {
+                let stopped = self.rt.get(&id).is_some_and(|r| r.interrupted);
+                let reason = if stopped { "stopped".to_string() } else { reason };
                 let (tools, started) = {
                     let r = self.rt.get_mut(&id).unwrap();
                     r.turn = false;
@@ -1483,7 +1668,7 @@ impl Manager {
                 // Any tool still marked running is finished as far as the turn goes.
                 for (_, (node, seq)) in tools {
                     let mut changes = Map::new();
-                    changes.insert("status".into(), json!("failed"));
+                    changes.insert("status".into(), json!(if stopped { "stopped" } else { "failed" }));
                     self.update(&node, seq, changes);
                 }
                 let mut ev = json!({"kind": "stop", "reason": reason});
@@ -1506,6 +1691,7 @@ impl Manager {
                 let ok = !reason.starts_with("error");
                 self.report_up(&id, &reason, ok, cost, duration_ms);
                 self.routine_turn_ended(&id, &reason, ok);
+                self.routine_reply(&id);
                 let waiting = self.store.get(&id).map(|n| !n.queue.is_empty() || n.inbox.iter().any(|i| i["wake"] == true)).unwrap_or(false);
                 if waiting && alive && !self.held_for_compaction(&id) {
                     self.flush_queue(&id);
@@ -1637,6 +1823,23 @@ impl Manager {
         r.idle_deadline = if self.idle_minutes == 0 { None } else { Some(Instant::now() + Duration::from_secs(self.idle_minutes * 60)) };
     }
 
+    /// About once a minute: transcripts of agents without a process that nobody looked at for
+    /// a while leave memory (they reload from disk), and old closed tasks are pruned (B24).
+    fn housekeep(&mut self) {
+        if self.housekept.elapsed() < Duration::from_secs(60) {
+            return;
+        }
+        self.housekept = Instant::now();
+        let live: HashSet<String> = self.rt.iter().filter(|(_, r)| r.handle.is_some() || r.turn || !r.approvals.is_empty()).map(|(id, _)| id.clone()).collect();
+        let dropped = self.store.evict(Duration::from_secs(TRANSCRIPT_IDLE_SECS), |id| live.contains(id));
+        if dropped > 0 {
+            tracing::debug!("housekeeping: {dropped} idle transcripts left memory, {} loaded", self.store.loaded());
+        }
+        if self.tasks.prune(now_ms()) {
+            self.emit_tasks();
+        }
+    }
+
     fn idle_sweep(&mut self) {
         let now = Instant::now();
         let due: Vec<String> = self
@@ -1649,6 +1852,16 @@ impl Manager {
             let reason = format!("ended after {} idle minutes", self.idle_minutes);
             self.end(&id, &reason);
         }
+        // idle after a restart, with no process yet: ended quietly when its idle time is up
+        let restored: Vec<String> = self
+            .rt
+            .iter()
+            .filter(|(id, r)| r.idle_deadline.is_some_and(|d| d <= now) && r.handle.is_none() && !r.turn && self.store.get(id).is_some_and(|n| n.status == "idle"))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in restored {
+            self.set_status(&id, "ended");
+        }
         for r in self.rt.values_mut() {
             if r.idle_deadline.map(|d| d <= now).unwrap_or(false) && r.handle.is_none() {
                 r.idle_deadline = None;
@@ -1656,17 +1869,40 @@ impl Manager {
         }
     }
 
+    /// The host is stopping: every engine is asked to end (its stdin closes); one still
+    /// running after a moment is killed with everything it started, so no engine CLI, MCP
+    /// server or tool process outlives the console (START).
     fn shutdown(&mut self) {
+        let mut ending = vec![];
         for (id, r) in self.rt.iter_mut() {
             if let Some(h) = r.handle.take() {
                 h.end();
-                if let Some(n) = self.store.get_mut(id) {
+                ending.push(h);
+                // an idle agent stays idle across the restart (B28)
+                if let Some(n) = self.store.get_mut(id).filter(|n| n.status != "idle") {
                     n.status = "ended".into();
                 }
             }
         }
         self.store.flush_tree();
+        // waited on through the OS: this actor's runtime is blocked meanwhile
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        for pid in ending.iter().filter_map(|h| h.pid) {
+            if !crate::wait_process_exit(pid, deadline.saturating_duration_since(Instant::now())) {
+                crate::kill_process_tree(pid);
+            }
+        }
     }
+}
+
+/// An agent as browsers get it: without its inbox (notes waiting for its next turn, which
+/// the UI never shows and which grew every whole-tree frame, B24).
+fn node_for_browser(n: &TreeNode) -> Value {
+    let mut v = json!(n);
+    if let Some(o) = v.as_object_mut() {
+        o.remove("inbox");
+    }
+    v
 }
 
 /// A one-line excerpt of a message, for a note.

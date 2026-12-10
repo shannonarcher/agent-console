@@ -33,7 +33,7 @@ export function CleanupDialog() {
         <h2>Clean up finished</h2>
         <p class="hint">Archiving stops the agent. Its branch, transcript and memory stay, and you can restore it from Archived.</p>
         <Show when={cleanupPreview()} fallback={<p class="hint">Checking each child…</p>}>
-          <Show when={ok().length} fallback={<p class="cu-none">Nothing to clean up: no child has finished its job with everything pushed.</p>}>
+          <Show when={ok().length} fallback={<p class="cu-none">Nothing to clean up: no child has finished its job.</p>}>
             <ul class="cu-list" id="cleanup-ok">
               <For each={ok()}>
                 {(i) => (
@@ -99,7 +99,7 @@ export function DoneArchive(p: { child: string }) {
   const n = () => tree.nodes[p.child];
   return (
     <Show when={n() && !n()!.archived && n()!.parent}>
-      <button type="button" class="btn small ghost done-archive" title="Archive it: its job is done. Kept if it is working, waiting on you or has unpushed changes." onClick={() => send({ op: "archive_done", node: p.child })}>
+      <button type="button" class="btn small ghost done-archive" title="Archive it: its job is done. Not while it is working or waiting on you; its worktree stays if it holds unpushed or uncommitted work." onClick={() => send({ op: "archive_done", node: p.child })}>
         <Icon name="archive" />
         Done, archive
       </button>

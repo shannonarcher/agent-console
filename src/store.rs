@@ -17,6 +17,8 @@ use crate::protocol::{now_ms, ThemeSettings, TreeFile, TreeNode};
 struct Transcript {
     events: Vec<Value>,
     next_seq: u64,
+    /// Last read or written: a transcript left alone is dropped from memory (B24).
+    touched: std::time::Instant,
 }
 
 pub struct Store {
@@ -26,6 +28,9 @@ pub struct Store {
     dirty: bool,
     /// Removed agents: id -> parent, from `archived/<id>.json` (their history stays readable).
     gone: HashMap<String, Option<String>>,
+    /// Transcripts already checked for cards and tools left open by a previous host: a
+    /// transcript dropped from memory and read again is not checked twice.
+    checked: std::collections::HashSet<String>,
 }
 
 pub fn seq_of(e: &Value) -> u64 {
@@ -71,12 +76,14 @@ impl Store {
             }),
             None => TreeFile::default(),
         };
-        // Nothing is spawned on startup: every agent comes back ended and resumes on the next message.
+        // Nothing is spawned on startup: every agent resumes on the next message. One that was
+        // idle stays idle (B28: a restart is not an end; the manager re-arms its idle timer),
+        // everything else comes back ended.
         // Agents from before profiles get their default avatar, and the old `bot` key is
         // written back as `profile` (both on the first flush).
         let mut dirty = raw.is_some_and(|s| s.contains("\"bot\":"));
         for n in &mut tree.nodes {
-            n.status = "ended".into();
+            n.status = if n.status == "idle" && !n.archived && !n.readonly { "idle" } else { "ended" }.into();
             dirty |= n.ensure_profile();
         }
         // a section may name an agent deleted while the console was down
@@ -95,7 +102,7 @@ impl Store {
                 }
             }
         }
-        Store { dir: dir.to_path_buf(), tree, transcripts: HashMap::new(), dirty, gone }
+        Store { dir: dir.to_path_buf(), tree, transcripts: HashMap::new(), dirty, gone, checked: Default::default() }
     }
 
     // ---- tree ----
@@ -269,9 +276,58 @@ impl Store {
         if !self.transcripts.contains_key(id) {
             let events = read_events(&self.transcript_path(id));
             let next_seq = events.last().map(seq_of).unwrap_or(0) + 1;
-            self.transcripts.insert(id.to_string(), Transcript { events, next_seq });
+            self.transcripts.insert(id.to_string(), Transcript { events, next_seq, touched: std::time::Instant::now() });
+            if !self.is_gone(id) && self.checked.insert(id.to_string()) {
+                self.close_interrupted(id);
+            }
         }
-        self.transcripts.get_mut(id).unwrap()
+        let t = self.transcripts.get_mut(id).unwrap();
+        t.touched = std::time::Instant::now();
+        t
+    }
+
+    /// Drops from memory the transcripts nobody read or wrote for `idle`, except `keep`'s
+    /// (agents with a live process). They are on disk and read again when needed (B24).
+    pub fn evict(&mut self, idle: std::time::Duration, keep: impl Fn(&str) -> bool) -> usize {
+        let n = self.transcripts.len();
+        self.transcripts.retain(|id, t| keep(id) || t.touched.elapsed() < idle);
+        n - self.transcripts.len()
+    }
+
+    /// Transcripts held in memory (tests and metrics).
+    pub fn loaded(&self) -> usize {
+        self.transcripts.len()
+    }
+
+    /// The first load of a transcript in this host process: nothing in it can be live, since
+    /// every engine process died with the previous host. Cards still waiting and tools still
+    /// "running" are closed as interrupted, and a turn that never reached its stop gets one
+    /// "console restarted" line (the thread offers Resume on it).
+    fn close_interrupted(&mut self, id: &str) {
+        let t = &self.transcripts[id];
+        let stale: Vec<u64> = t
+            .events
+            .iter()
+            .filter(|e| match (e["kind"].as_str(), e["status"].as_str()) {
+                (Some("approval" | "question"), Some("pending")) => true,
+                (Some("tool_call" | "subagent"), Some("running")) => true,
+                _ => false,
+            })
+            .map(seq_of)
+            .collect();
+        let last_of = |k: &str| t.events.iter().rev().find(|e| e["kind"] == k).map(seq_of);
+        let open_turn = matches!((last_of("user"), last_of("stop")), (Some(u), s) if s.is_none_or(|s| s < u));
+        let restarted = t.events.last().is_some_and(|e| e["kind"] == "restarted");
+        for seq in &stale {
+            let mut changes = Map::new();
+            changes.insert("status".into(), json!("interrupted"));
+            changes.insert("reason".into(), json!("interrupted by a console restart"));
+            self.patch(id, *seq, changes);
+        }
+        if (open_turn || !stale.is_empty()) && !restarted {
+            let ev = self.append_prepare(id, json!({"kind": "restarted", "text": "The console restarted during this turn"}));
+            self.append_commit(id, &ev);
+        }
     }
 
     /// Every event of a transcript, oldest first (read once, then from memory).
@@ -294,6 +350,8 @@ impl Store {
     /// broadcasts it and then calls `append_commit` to write the line, so the
     /// browser never waits for the disk.
     pub fn append_prepare(&mut self, id: &str, mut ev: Value) -> Value {
+        // a pasted key is never kept verbatim (B33)
+        crate::redact::mask_value(&mut ev);
         let t = self.load(id);
         let seq = t.next_seq;
         t.next_seq += 1;
@@ -310,7 +368,8 @@ impl Store {
     }
 
     /// Updates an existing event in memory and writes a patch line.
-    pub fn patch(&mut self, id: &str, seq: u64, changes: Map<String, Value>) -> Option<Value> {
+    pub fn patch(&mut self, id: &str, seq: u64, mut changes: Map<String, Value>) -> Option<Value> {
+        changes.values_mut().for_each(crate::redact::mask_value);
         let t = self.load(id);
         let ev = t.events.iter_mut().find(|e| seq_of(e) == seq)?;
         if let Some(o) = ev.as_object_mut() {
@@ -405,6 +464,78 @@ mod tests {
         // stable across loads
         let s2 = Store::open(dir.path());
         assert_eq!(s2.get("a2").unwrap().profile.as_ref().unwrap().avatar.color, a2.avatar.color);
+    }
+
+    /// B28: idle agents come back idle after a restart; the rest come back ended.
+    #[test]
+    fn a_restart_keeps_idle_agents_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = |id: &str, extra: &str| format!(r#"{{"id":"{id}","parent":null,"title":"T","engine":"mock","model":"m","effort":"low","perm_mode":"auto"{extra}}}"#);
+        let tree = format!(
+            r#"{{"nodes":[{},{},{},{},{}],"nextAgent":6,"nextSub":1}}"#,
+            node("a1", r#","status":"idle""#),
+            node("a2", r#","status":"ended""#),
+            node("a3", r#","status":"working""#),
+            node("a4", r#","status":"idle","archived":true"#),
+            node("a5", "")
+        );
+        fs::write(dir.path().join("tree.json"), tree).unwrap();
+        let s = Store::open(dir.path());
+        let st = |id: &str| s.get(id).unwrap().status.clone();
+        assert_eq!([st("a1"), st("a2"), st("a3"), st("a4"), st("a5")], ["idle", "ended", "ended", "ended", "ended"].map(String::from));
+    }
+
+    #[test]
+    fn a_restart_closes_cards_and_tools_left_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path());
+        s.add(serde_json::from_value::<TreeNode>(json!({"id": "a1", "parent": null, "title": "a1", "engine": "mock", "model": "m", "effort": "low", "perm_mode": "ask"})).unwrap());
+        for ev in [
+            json!({"kind": "user", "text": "edit it"}),
+            json!({"kind": "tool_call", "id": "t1", "name": "Edit", "status": "running"}),
+            json!({"kind": "approval", "id": "r1", "name": "Edit", "status": "pending"}),
+            json!({"kind": "tool_call", "id": "t0", "name": "Read", "status": "done"}),
+        ] {
+            let ev = s.append_prepare("a1", ev);
+            s.append_commit("a1", &ev);
+        }
+        s.flush_tree();
+        // the host restarts: everything still open was cut off
+        let mut s2 = Store::open(dir.path());
+        let evs = s2.all("a1").to_vec();
+        assert_eq!(evs[1]["status"], "interrupted");
+        assert_eq!(evs[2]["status"], "interrupted");
+        assert_eq!(evs[3]["status"], "done");
+        assert_eq!(evs.last().unwrap()["kind"], "restarted");
+        // once only, and on disk
+        let mut s3 = Store::open(dir.path());
+        let evs = s3.all("a1").to_vec();
+        assert_eq!(evs.iter().filter(|e| e["kind"] == "restarted").count(), 1);
+        assert_eq!(evs[2]["status"], "interrupted");
+        // a finished turn gets no line
+        let ev = s3.append_prepare("a1", json!({"kind": "stop", "reason": "done"}));
+        s3.append_commit("a1", &ev);
+        let mut s4 = Store::open(dir.path());
+        assert_eq!(s4.all("a1").last().unwrap()["kind"], "stop");
+    }
+
+    /// B24: idle transcripts leave memory and come back from disk unchanged, seqs going on.
+    #[test]
+    fn idle_transcripts_leave_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path());
+        for (id, text) in [("a1", "one"), ("a2", "two")] {
+            let ev = s.append_prepare(id, json!({"kind": "user", "text": text}));
+            s.append_commit(id, &ev);
+        }
+        assert_eq!(s.loaded(), 2);
+        assert_eq!(s.evict(std::time::Duration::from_secs(600), |_| false), 0, "recently touched");
+        assert_eq!(s.evict(std::time::Duration::ZERO, |id| id == "a2"), 1, "a live agent's stays");
+        assert_eq!(s.loaded(), 1);
+        assert_eq!(s.all("a1")[0]["text"], "one");
+        let ev = s.append_prepare("a1", json!({"kind": "user", "text": "three"}));
+        assert_eq!(seq_of(&ev), 2);
+        assert!(!s.all("a1").iter().any(|e| e["kind"] == "restarted"), "not checked twice");
     }
 
     #[test]

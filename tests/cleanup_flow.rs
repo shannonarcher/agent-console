@@ -100,10 +100,17 @@ async fn finished_children_are_archived_and_nothing_is_lost() {
     assert!(st["events"].as_array().unwrap().len() > 3, "its transcript stays");
     assert_eq!(ui.seen(|m| ev(m, &mid, "status") && m["event"]["text"].as_str().unwrap_or("").contains("archived finished child \"Clean\"")).len(), 1, "a note in Main");
 
-    // ---- "Done, archive" on a card: refused while a commit is only local, then fine ----
-    ui.send(json!({"op": "archive_done", "node": c})).await;
+    // ---- "Done, archive" on a card: refused only while the child is at work; a local
+    // commit keeps its worktree, once pushed the worktree goes ----
+    ui.send(json!({"op": "archive_done", "node": d})).await;
     let t = ui.wait("refused", |m| m["type"] == "toast" && m["level"] == "error").await;
-    assert!(t["text"].as_str().unwrap().contains("1 commit not pushed"), "{t}");
+    assert!(t["text"].as_str().unwrap().contains("waiting on you"), "{t}");
+    ui.send(json!({"op": "archive_done", "node": c})).await;
+    ui.wait("c archived", |m| node(m, &c).is_some_and(|n| n["archived"] == true && n["parked"].is_null())).await;
+    ui.wait("c kept", |m| ev(m, &c, "status") && m["event"]["text"].as_str().unwrap_or("").contains("kept: 1 commit not pushed")).await;
+    assert!(Path::new(&ccwd).join("c.txt").is_file(), "its worktree stays");
+    ui.send(json!({"op": "restore", "node": c})).await;
+    ui.wait("c back", |m| node(m, &c).is_some_and(|n| n["archived"] == false)).await;
     git(Path::new(&ccwd), &["push", "-q", "origin", &cbranch]);
     ui.send(json!({"op": "archive_done", "node": c})).await;
     ui.wait("c parked", |m| node(m, &c).is_some_and(|n| n["archived"] == true && n["parked"].is_string())).await;
@@ -125,4 +132,20 @@ async fn finished_children_are_archived_and_nothing_is_lost() {
     let st = call(&srv, Some(&mid), "get_agent", json!({"node": d})).await.unwrap();
     assert_eq!(st["archived"], false, "a child waiting on the user is never archived");
     assert!(call(&srv, Some(&mid), "get_agent", json!({"node": mid})).await.unwrap()["archived"] == false, "Main is never archived");
+
+    // ---- delete: an empty worktree goes with its branch; one with work stays ----
+    let e = call(&srv, Some(&mid), "delegate", json!({"project": "demo", "brief": "fast echo nothing", "title": "Empty"})).await.unwrap();
+    let (e, ecwd, ebranch) = (e["id"].as_str().unwrap().to_string(), e["cwd"].as_str().unwrap().to_string(), e["branch"].as_str().unwrap().to_string());
+    ui.wait("e report", |m| ev(m, &mid, "child_report") && m["event"]["child"] == e.as_str()).await;
+    ui.send(json!({"op": "delete", "node": e})).await;
+    let t = ui.wait("e dropped", |m| m["type"] == "toast" && m["text"].as_str().unwrap_or("").starts_with("Deleted:")).await;
+    assert!(t["text"].as_str().unwrap().contains("removed its empty worktree"), "{t}");
+    assert!(!Path::new(&ecwd).exists());
+    assert!(git(&project, &["branch", "--list", &ebranch]).is_empty(), "its branch is gone");
+    ui.send(json!({"op": "restore", "node": c})).await;
+    ui.wait("c live", |m| node(m, &c).is_some_and(|n| n["archived"] == false)).await;
+    ui.send(json!({"op": "delete", "node": c})).await;
+    let t = ui.wait("c kept", |m| m["type"] == "toast" && m["text"].as_str().unwrap_or("").starts_with("Deleted:")).await;
+    assert!(t["text"].as_str().unwrap().contains("commits of its own"), "{t}");
+    assert!(git(&project, &["branch", "--list", &cbranch]).contains(&cbranch));
 }

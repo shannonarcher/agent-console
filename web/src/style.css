@@ -226,6 +226,10 @@ html:not(.stripe) .node:not(.active):hover .avatar { filter: grayscale(0.3) opac
 .node.archived .avatar { opacity: 0.6; }
 .routine-mark, .sub-mark { color: var(--icon-muted); display: inline-grid; place-items: center; flex: none; }
 .routine-mark svg, .sub-mark svg { width: 12px; height: 12px; }
+/* an agent that owns enabled routines is not dead, even when its process has ended */
+.owns-routines { display: inline-flex; align-items: center; gap: 3px; flex: none; font-size: 11px; color: var(--text-muted); border: 1px solid var(--border); border-radius: 8px; padding: 0 5px; line-height: 16px; }
+.owns-routines svg { width: 11px; height: 11px; }
+.owns-routines.needs-you { color: var(--warning); border-color: var(--warning); }
 /* status on the right: 6px dots; a 10px ring spins while working; idle shows nothing */
 .node .dot { width: 6px; height: 6px; border-radius: 50%; flex: none; margin: 0 2px; }
 .node .dot.waiting { background: var(--warning); }
@@ -423,6 +427,7 @@ mark { background: color-mix(in srgb, var(--link) 30%, transparent); color: inhe
 .row.user.from-parent .from { display: block; font-size: 11px; line-height: 16px; color: var(--text-muted); white-space: normal; }
 .row.status { font-size: 12.5px; color: var(--text-muted); }
 .row.status.working { display: flex; align-items: center; gap: 8px; }
+.row.status.restarted { display: flex; align-items: center; gap: 10px; }
 .spin { width: 10px; height: 10px; border-radius: 50%; border: 1.5px solid var(--text-muted); border-right-color: transparent; animation: spin 1s linear infinite; flex: none; }
 .row.error { color: var(--error); white-space: pre-wrap; font-size: 13px; }
 /* the turn footer: one quiet line, on hover only except for the last turn */
@@ -486,11 +491,12 @@ mark { background: color-mix(in srgb, var(--link) 30%, transparent); color: inhe
 .toolgroup .sum { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; outline: none; }
 .toolgroup .sum:focus-visible { box-shadow: 0 0 0 1px var(--accent); border-radius: 3px; }
 .toolgroup .sum .bad { color: var(--error); }
-.toolgroup .items .row { margin: 1px 0 0 12px; max-width: none; }
+.toolgroup .items .row { margin: 1px 0 0 12px; max-width: calc(var(--measure) - 12px); }
 .toolgroup.running .sum { color: var(--text); }
 
 /* terminal blocks (Bash and friends): the command, then the last lines of output */
-.row.tool.term { max-width: none; cursor: auto; }
+/* inside the document column like every row: a long command is cut with an ellipsis */
+.row.tool.term { cursor: auto; }
 .term-box {
   margin: 4px 0; background: var(--bg-block); border: 1px solid var(--line); border-radius: var(--radius);
   padding: 6px 12px 8px; color: var(--text);
@@ -498,7 +504,7 @@ mark { background: color-mix(in srgb, var(--link) 30%, transparent); color: inhe
 .row.tool.term.running .term-box { border-color: var(--accent); }
 .row.tool.term.failed .term-box { border-color: var(--error-border); }
 .term-head {
-  width: 100%; display: flex; align-items: center; gap: 6px; padding: 0; border: 0; background: transparent; text-align: left; color: var(--text);
+  width: 100%; min-width: 0; overflow: hidden; display: flex; align-items: center; gap: 6px; padding: 0; border: 0; background: transparent; text-align: left; color: var(--text);
 }
 .term-head .cmd { font: 13px/20px var(--font-code); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .term-head .chev svg { transition: transform var(--t-fast) var(--ease); }
@@ -549,6 +555,9 @@ mark { background: color-mix(in srgb, var(--link) 30%, transparent); color: inhe
 .row.card.approval.hard { border-color: var(--error-border); }
 .row.card.approval.hard .kind { color: var(--error); }
 .row.card.approval.hard .pending-dot { background: var(--error); }
+.row.card.approval.hard:not(.decided) { border-color: var(--error); background: var(--error-bg); }
+.row.card.approval .hard-why { margin: 6px 0 2px; font-weight: 600; color: var(--error); }
+.btn.danger-solid { background: var(--error); border-color: var(--error); color: var(--bg); }
 /* a decided approval collapses to Delta's result row: "Allowed by you: bun test" */
 .row.card.approval.decided { display: flex; align-items: baseline; gap: 6px; padding: 5px 12px; font: 14px/21px var(--font-ui); color: var(--text-muted); }
 .row.card.approval.decided .outcome { flex: none; }
@@ -606,9 +615,9 @@ mark { background: color-mix(in srgb, var(--link) 30%, transparent); color: inhe
 .sdot.working { background: var(--link); }
 .sdot.waiting { background: var(--warning); }
 .sdot.idle { background: var(--success); }
-.report-card .body-wrap { max-height: 126px; overflow: hidden; margin: 4px 0 2px; position: relative; }
-.report-card.open .body-wrap { max-height: none; }
-.report-card:not(.open) .body-wrap::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 28px; background: linear-gradient(transparent, var(--bg-block)); }
+.report-card .body-wrap { margin: 4px 0 2px; position: relative; }
+.report-card .body-wrap.clamped { max-height: 126px; overflow: hidden; }
+.report-card .body-wrap.clamped::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 28px; background: linear-gradient(transparent, var(--bg-block)); }
 .report-card .body { font-size: 13.5px; line-height: 20px; }
 .report-card.failed { border-color: var(--error-border); }
 .redirect-card .old, .redirect-card .new { font-size: 13px; color: var(--text-muted); margin-top: 4px; white-space: pre-wrap; }
@@ -874,6 +883,12 @@ dialog details > summary:hover { color: var(--text); }
 .rt-name { font-size: 13px; color: var(--text); }
 .rt-when { font-size: 12px; color: var(--text-muted); margin-left: 20px; }
 .rt-next { font-size: 11px; color: var(--text-placeholder); margin-left: 20px; }
+.rt-error { font-size: 11px; color: var(--error); margin-left: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rt-waiting { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--warning); margin-left: 20px; min-width: 0; }
+.rt-waiting svg { width: 12px; height: 12px; flex: none; }
+.rt-waiting .what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.rt-waiting .stops { flex: none; color: var(--text-placeholder); }
+.rt-waiting .open { flex: none; }
 .routine .url { font-size: 11.5px; color: var(--text-muted); margin-left: 20px; overflow-wrap: anywhere; }
 .rt-prompt { font-size: 12.5px; color: var(--text-muted); margin-left: 20px; cursor: pointer; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .rt-prompt.open { display: block; white-space: pre-wrap; }

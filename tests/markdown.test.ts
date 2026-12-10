@@ -28,3 +28,9 @@ test("settled head + tail renders exactly like the whole text at every prefix", 
 test("md output snapshot", () => {
   expect(CORPUS.map((t) => md(t))).toMatchSnapshot();
 });
+
+test("code spans are literal: no emphasis inside or across them", () => {
+  const html = md("It computed `value * table[to] / table[from]` and now computes `value * table[from] / table[to]`.");
+  expect(html).toBe("<p>It computed <code>value * table[to] / table[from]</code> and now computes <code>value * table[from] / table[to]</code>.</p>");
+  expect(md("`**not bold**` but **bold** and `[x](https://e.com)`")).toBe('<p><code>**not bold**</code> but <b>bold</b> and <code>[x](https://e.com)</code></p>');
+});

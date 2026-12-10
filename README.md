@@ -5,7 +5,7 @@ A desktop console for running a hierarchy of Claude Code agents, Grok-Bot style.
 You talk to a **Main** agent. Main delegates work to child agents (each a real Claude Code
 session, optionally in its own git worktree), tracks their tasks, and reports back into its
 chat. Children report up the tree, you can step into any of them, and a **routines** system
-(cron, one-off and webhook triggers) lets agents run prompts on a schedule and report back.
+(cron, one-off, webhook, event and message triggers) lets agents run prompts on a schedule and report back.
 
 > **Status: early and experimental.** Expect rough edges, breaking changes and missing
 > features. It runs locally and is built for one person driving their own agents. Feedback is
@@ -17,14 +17,16 @@ chat. Children report up the tree, you can step into any of them, and a **routin
   persistence and resume.
 - A default **Main** bot that delegates, inspects and redirects children, keeps a task
   panel, and raises "needs you" when it is blocked.
+- **Sidebar sections**: group top-level agents into named, collapsible sections (drag and
+  drop, right-click "Move to section", or the Ctrl+K palette); the layout survives restarts.
 - **Routines**: saved prompts with cron (with a timezone), one-off, webhook (HMAC or
-  bearer secret) and new-event triggers (a local command polled for events such as merged
+  bearer secret), message (a regex on an agent's chat), watched-value and new-event triggers (a local command polled for events such as merged
   pull requests, one run per new event), owned by an agent, whose reports land in that
   agent's chat.
 - Optional notifications (desktop and/or a webhook such as Slack) when a routine reports or
   an agent needs you.
 - Engine health in Settings: whether each CLI is signed in and which connectors need a
-  sign-in, checked hourly, with a note in the main chat when something needs you.
+  sign-in, checked hourly, with a notification (when on) when something needs you.
 - Durable history and compaction, so agents keep their context across long sessions.
 - Engines: Claude Code (default), Grok, and a mock engine for tests (no keys needed).
 - Backend in Rust (tokio + axum); UI in Solid + TypeScript.

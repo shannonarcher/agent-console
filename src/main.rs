@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use agent_console::{config, link, mcp, server};
-use tokio::sync::broadcast;
+
 
 const USAGE: &str = "usage: agent-console [--stop [--web]] [--version] [--help]
 
@@ -37,6 +37,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(a) = args.first() {
         anyhow::bail!("unknown argument {a:?}\n\n{USAGE}");
     }
+    agent_console::keep_std_handles_to_self();
     agent_console::runtime()?.block_on(run())
 }
 
@@ -70,7 +71,8 @@ fn stop(web_only: bool) -> anyhow::Result<()> {
 async fn run() -> anyhow::Result<()> {
     agent_console::init_tracing();
     let cfg = config::Config::from_env();
-    let (bcast, _keep) = broadcast::channel::<(u64, axum::extract::ws::Utf8Bytes)>(8192);
+    // host frames to the browsers: nothing is kept once they have them (fanout.rs, B24)
+    let bcast = agent_console::fanout::Fanout::default();
     let link = link::HostLink::start(&cfg, bcast.clone()).await?;
 
     let mut engines: Vec<String> = cfg.engines.iter().filter(|e| ["claude", "grok"].contains(&e.as_str())).cloned().collect();

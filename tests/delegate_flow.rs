@@ -16,6 +16,7 @@ async fn main_bot_delegates_and_reports_climb_the_tree() {
     let project = dir.path().join("projects").join("demo");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(project.join("README.md"), "# demo\n").unwrap();
+    init_repo(&project);
     let srv = start_server(dir.path(), "1").await;
     let mut ui = Browser::connect(&srv.base).await;
     ui.wait("hello", |m| m["type"] == "hello").await;
@@ -127,11 +128,15 @@ async fn main_bot_delegates_and_reports_climb_the_tree() {
     let t = e["event"]["text"].as_str().unwrap();
     assert!(t.contains("[memory updated]") && t.contains("the user is Sam"), "{t}");
     ui.wait("two done", |m| turn_end(m, &mid)).await;
+    // a profile saved while the process is alive reaches it with the next message
+    ui.send(json!({"op": "profile_save", "node": cid, "profile": {"rules": ["Ask before deleting files"]}})).await;
+    ui.wait("profile status", |m| ev(m, &cid, "status") && m["event"]["text"].as_str().unwrap().contains("with its next message")).await;
     // the child gets the main bot's memory as shared memory, live too
     ui.send(json!({"op": "send", "node": cid, "text": "fast echo three"})).await;
     let e = ui.wait("child update", |m| text_has(m, &cid, "ECHO<<")).await;
     let t = e["event"]["text"].as_str().unwrap();
     assert!(t.contains("[memory updated]") && t.contains("Shared memory of \"Main\"") && t.contains("the user is Sam"), "{t}");
+    assert!(t.contains("[profile updated]") && t.contains("- Ask before deleting files"), "{t}");
     ui.wait("report 3", |m| ev(m, &mid, "child_report")).await;
     ui.wait("relay 3 done", |m| turn_end(m, &mid)).await;
     let r = call(&srv, Some(&cid), "memory_read", json!({"node": mid})).await.unwrap();
@@ -144,6 +149,7 @@ async fn parents_steer_children_and_held_reports() {
     let project = dir.path().join("projects").join("demo");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(project.join("README.md"), "# demo\n").unwrap();
+    init_repo(&project);
     let srv = start_server(dir.path(), "5").await;
     let mut ui = Browser::connect(&srv.base).await;
     ui.wait("hello", |m| m["type"] == "hello").await;

@@ -638,25 +638,57 @@ test("ui pass: long answer, composer draft, rail, context menu, model select", a
 
 // Settings > New agents: default engine, model and effort feed the New dialog and persist.
 // Runs last: it changes the server-wide default (restores the effort at the end).
+// B21: deterministic. Each save is awaited (the server answers a settings change with a
+// hello), the dialog opens only after the reloaded page has its hello, and the settings
+// are put back as they were even when an assertion fails, so no later test sees them.
 test("settings: new agent defaults", async ({ page }) => {
+  // every frame from every socket of this page, from the moment it opens
+  let frames: string[] = [];
+  page.on("websocket", (ws) => ws.on("framereceived", (f) => typeof f.payload === "string" && frames.push(f.payload)));
+  const helloWith = (...needles: string[]) =>
+    expect.poll(() => frames.some((p) => p.includes('"type":"hello"') && needles.every((n) => p.includes(n))), { timeout: 15_000 }).toBe(true);
   await page.goto("/");
+  await helloWith();
   await page.locator("#btn-settings").click();
-  await expect(page.locator("#set-default-effort")).toHaveValue("high");
-  await page.locator("#set-default-engine").selectOption("mock");
-  await page.locator("#set-default-model").selectOption("mock-fast");
-  await page.locator("#set-default-effort").selectOption("low");
-  await page.getByRole("button", { name: "Done", exact: true }).click();
-  await page.reload();
-  await page.keyboard.press("Control+n");
-  const dlg = page.locator("#dlg-new");
-  await expect(dlg.locator('[name="engine"]')).toHaveValue("mock");
-  await expect(dlg.locator('[name="model"]')).toHaveValue("mock-fast");
-  await expect(dlg.locator('[name="effort"]')).toHaveValue("low");
-  await dlg.locator('[name="title"]').fill("Defaults used");
-  await dlg.getByRole("button", { name: "Start" }).click();
-  await expect(page.locator("#head-model")).toHaveValue("mock-fast");
-  await expect(page.locator("#head-effort")).toHaveValue("low");
-  await page.locator("#btn-settings").click();
-  await page.locator("#set-default-effort").selectOption("high");
-  await page.getByRole("button", { name: "Done", exact: true }).click();
+  const before = {
+    engine: await page.locator("#set-default-engine").inputValue(),
+    model: await page.locator("#set-default-model").inputValue(),
+    effort: await page.locator("#set-default-effort").inputValue(),
+  };
+  /** Sets the three defaults in the open Settings dialog and waits until the server saved them. */
+  const setDefaults = async (v: { engine: string; model: string; effort: string }) => {
+    frames = [];
+    // a value the select does not offer (the default engine may not be installed here) is left alone
+    const pick = async (sel: string, value: string) => value && (await page.locator(sel).selectOption(value, { timeout: 5_000 }));
+    await pick("#set-default-engine", v.engine);
+    await pick("#set-default-model", v.model);
+    await pick("#set-default-effort", v.effort);
+    await page.getByRole("button", { name: "Done", exact: true }).click();
+    await helloWith(...[`"default_engine":"${v.engine}"`, `"default_model":"${v.model}"`, `"default_effort":"${v.effort}"`].filter((n) => !n.includes('""')));
+  };
+  try {
+    await setDefaults({ engine: "mock", model: "mock-fast", effort: "low" });
+    frames = [];
+    await page.reload();
+    await helloWith('"default_effort":"low"');
+    // the dialog reads the defaults when it opens: the hello frame can reach the page a
+    // moment before the app has applied it, so open it again until it has
+    const dlg = page.locator("#dlg-new");
+    await expect(async () => {
+      if (await dlg.isVisible()) await page.keyboard.press("Escape");
+      await page.keyboard.press("Control+n");
+      await expect(dlg.locator('[name="engine"]')).toHaveValue("mock", { timeout: 1_000 });
+      await expect(dlg.locator('[name="model"]')).toHaveValue("mock-fast", { timeout: 1_000 });
+      await expect(dlg.locator('[name="effort"]')).toHaveValue("low", { timeout: 1_000 });
+    }).toPass({ timeout: 15_000 });
+    await dlg.locator('[name="title"]').fill("Defaults used");
+    await dlg.getByRole("button", { name: "Start" }).click();
+    await expect(page.locator("#head-model")).toHaveValue("mock-fast");
+    await expect(page.locator("#head-effort")).toHaveValue("low");
+  } finally {
+    await page.keyboard.press("Escape");
+    if (!(await page.locator("#set-default-effort").isVisible())) await page.locator("#btn-settings").click();
+    // best effort: a failure above stays the failure reported
+    await setDefaults(before).catch(() => {});
+  }
 });

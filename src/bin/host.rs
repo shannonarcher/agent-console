@@ -9,6 +9,7 @@ use agent_console::{agents, config, host};
 use tokio::sync::mpsc;
 
 fn main() -> anyhow::Result<()> {
+    agent_console::keep_std_handles_to_self();
     agent_console::runtime()?.block_on(run())
 }
 

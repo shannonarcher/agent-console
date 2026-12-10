@@ -3,7 +3,14 @@
 // step in on a child (the parent gets a note, and the report still arrives).
 // The bot's `delegate` call is made here over MCP with the bot's node id, as Claude Code would.
 import { test, expect } from "@playwright/test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+
+/** A git project: children get worktrees and branches of it (a plain folder is used as it is, B31). */
+function gitProject(dir: string) {
+  if (existsSync(`${dir}/.git`)) return;
+  for (const args of [["init", "-q", "-b", "main"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "init"]]) execFileSync("git", args, { cwd: dir });
+}
 
 const SHOT = "/tmp/results";
 const STATE = process.env.STATE_DIR ?? "/tmp/state";
@@ -25,6 +32,7 @@ async function mcp(caller: string, tool: string, args: Record<string, unknown>) 
 test("main bot: default chat, child cards, open a child, step in, report", async ({ page }) => {
   mkdirSync(`${PROJECTS}/demo`, { recursive: true });
   writeFileSync(`${PROJECTS}/demo/README.md`, "# demo\n");
+  gitProject(`${PROJECTS}/demo`);
 
   await page.goto("/");
   await page.evaluate(() => document.documentElement.setAttribute("data-theme", "delta-dark"));

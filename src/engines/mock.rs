@@ -25,7 +25,7 @@ use super::{Block, Cmd, Emitter, EngineEvent, Handle, StartOpts};
 const LOREM: &str = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris.";
 
 struct Shared {
-    pending: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    pending: Mutex<HashMap<String, oneshot::Sender<(bool, Option<String>)>>>,
     questions: Mutex<HashMap<String, oneshot::Sender<Option<Value>>>>,
     cancelled: AtomicBool,
 }
@@ -112,7 +112,8 @@ impl Script {
         rx.await.ok().flatten()
     }
 
-    async fn ask(&mut self, name: &str, input: Value) -> bool {
+    /// Whether it was allowed, and the deny message (which Claude Code returns as the tool result).
+    async fn ask(&mut self, name: &str, input: Value) -> (bool, Option<String>) {
         self.tool += 1;
         let id = format!("mock-perm-{}", self.tool);
         let (tx, rx) = oneshot::channel();
@@ -126,7 +127,7 @@ impl Script {
             options: vec![],
             parent: None,
         });
-        rx.await.unwrap_or(false)
+        rx.await.unwrap_or((false, None))
     }
 
     async fn run(&mut self, text: String, turns: u64, model: &str) -> String {
@@ -134,6 +135,7 @@ impl Script {
         // (and not from a memory update in front of it)
         let own = text.rsplit_once("[End of working context]").map(|(_, m)| m).unwrap_or(&text);
         let own = own.rsplit_once("[end of memory]").map(|(_, m)| m).unwrap_or(own);
+        let own = own.rsplit_once("[end of profile]").map(|(_, m)| m).unwrap_or(own);
         let t = own.to_ascii_lowercase();
         let step = if t.contains("fast") {
             Duration::ZERO
@@ -188,15 +190,29 @@ impl Script {
         }
 
         if t.contains("approve") || t.contains("danger") {
-            let input = if t.contains("danger") { json!({ "command": "rm -rf node_modules" }) } else { json!({ "command": "bun test" }) };
-            let allowed = self.ask("Bash", input.clone()).await;
+            let input = if t.contains("danger") {
+                json!({ "command": "rm -rf node_modules" })
+            } else if t.contains("wide") {
+                // one long line, wider than the thread column
+                json!({ "command": format!("bun test {}", ["tests/a-very-long-test-file-name.test.ts"; 12].join(" ")) })
+            } else {
+                json!({ "command": "bun test" })
+            };
+            // Like Claude Code: the tool call is announced (running), then permission is asked.
+            self.tool += 1;
+            let tid = format!("mock-tool-{}", self.tool);
+            self.em.emit(EngineEvent::ToolCall { id: tid.clone(), name: "Bash".into(), input: input.clone(), title: None, tool_kind: None, parent: None });
+            let (allowed, denied) = self.ask("Bash", input.clone()).await;
             if self.cancelled() {
                 return "interrupted".into();
             }
             if allowed {
                 let out = if t.contains("danger") { "removed 412 files" } else { "12 pass, 0 fail" };
-                self.tool("Bash", input, out, None).await;
+                self.pause(self.step * 8).await;
+                self.em.emit(EngineEvent::ToolResult { id: tid, output: out.into(), is_error: false, parent: None });
+                self.context += 300;
             } else {
+                self.em.emit(EngineEvent::ToolResult { id: tid, output: denied.unwrap_or_else(|| "denied".into()), is_error: true, parent: None });
                 self.stream(Block::Text, "Understood, I will not run that command. ", None, step).await;
             }
         }
@@ -204,7 +220,8 @@ impl Script {
         if let Some(path) = own.split_whitespace().find_map(|w| w.strip_prefix("writefile:")).filter(|p| !p.is_empty()) {
             let input = json!({ "file_path": path, "content": "a note from the mock engine
 " });
-            if self.ask("Write", input.clone()).await {
+            let (write_ok, _) = self.ask("Write", input.clone()).await;
+            if write_ok {
                 if let Some(dir) = std::path::Path::new(path).parent() {
                     let _ = std::fs::create_dir_all(dir);
                 }
@@ -258,6 +275,11 @@ impl Script {
         }
 
         let head: String = own.trim().chars().take(60).collect();
+        // a one-line answer (a short report)
+        if t.contains("oneliner") {
+            self.stream(Block::Text, &format!("Done: {head}."), None, step).await;
+            return if self.cancelled() { "interrupted".into() } else { "end_turn".into() };
+        }
         let mut answer = format!(
             "Here is what I found for **\"{head}\"**.\n\n- The spec describes a tree of agent tabs with approvals and themes.\n- This answer streamed from the *mock* engine, so no tokens were spent.\n\n```ts\nconst ready = true; // try: tools, approve, danger, child, error, long, slow, fast\n```\n"
         );
@@ -343,9 +365,9 @@ pub fn start(step_ms: u64, em: Emitter, opts: StartOpts) -> Handle {
                                     cancel_pending(&shared, &em);
                                     // let the script observe the flag and unwind
                                 }
-                                Some(Cmd::Permission { id, allow, .. }) => {
+                                Some(Cmd::Permission { id, allow, message, .. }) => {
                                     if let Some(tx) = shared.pending.lock().remove(&id) {
-                                        let _ = tx.send(allow);
+                                        let _ = tx.send((allow, message));
                                     }
                                 }
                                 Some(Cmd::End) | None => {
@@ -391,10 +413,10 @@ fn cancel_pending(shared: &Shared, em: &Emitter) {
         em.emit(EngineEvent::PermissionCancel { id });
         let _ = tx.send(None);
     }
-    let pending: Vec<(String, oneshot::Sender<bool>)> = shared.pending.lock().drain().collect();
+    let pending: Vec<(String, oneshot::Sender<(bool, Option<String>)>)> = shared.pending.lock().drain().collect();
     for (id, tx) in pending {
         em.emit(EngineEvent::PermissionCancel { id });
-        let _ = tx.send(false);
+        let _ = tx.send((false, None));
     }
 }
 

@@ -288,8 +288,10 @@ delay per frame and 0.17 ms open → history with the same bench.
   checked right after the hard-deny list, before "don't ask again", the allow list and the
   mode. Children and routine runs follow their ancestors' rules; the card names the rule;
   like hard-deny cards, a bot can only deny them. Removing a rule lets waiting cards through.
-  `ROUTINE_CARD_TIMEOUT_MINUTES` (default 0, off) stops a routine run whose card has waited
-  that long and marks the run failed, so its next fire is not skipped.
+  `ROUTINE_CARD_TIMEOUT_MINUTES` (default 10; 0 waits for the user; a routine can set its own
+  `card_timeout_minutes`) stops a routine run whose approval card has waited that long, denies
+  its cards and marks the run failed, so its next fire is not skipped. A routine run's question
+  is answered at once with "decide yourself".
 - **Queue, never cancel.** Messages sent during a turn wait as chips (click to edit, ✕
   to remove) and go out as one prompt when the turn ends; `Send now` interrupts.
 - **Lifecycle.** End, Resume, idle auto-end, 🧹 end all idle, graceful shutdown that
@@ -358,8 +360,9 @@ connectors are listed) with the same environment as sessions (`ENGINE_ENV_UNSET`
 names and states are kept, never a connector's command, URL or a token. Results are in
 `hello.health` and `{type:"health"}`. Each new problem (not signed in, a login expiring
 within 3 days or expired, a connector that needs a sign-in or cannot connect) is noted once
-in the main bot's chat ("Needs you: ...") and notified when notifications are on; it is
-noted again only if it goes away and comes back. The Claude CLI does not report a login
+in Settings > Engines and, when notifications are on, notified once (the noted set is saved in
+`state/health/noted.json`, so a restart does not repeat it); it is notified again only if it
+goes away and comes back. Nothing is ever posted into an agent's chat. The Claude CLI does not report a login
 expiry today, so that warning shows only if a CLI reports one; the grok CLI reports neither
 its login nor its connectors, which the panel says. Tests: `src/health.rs`,
 `tests/health_flow.rs` (a stand-in `claude` CLI).
@@ -521,6 +524,16 @@ grandchild's notes, needs-you with one mention, own tasks, scope, stop and close
   (`colorScheme: "dark"`) and wait for animations to settle. The new shots are
   `26-agent-menu`, `32-tree-rail` and `33-light-main`.
 
+## Sidebar sections
+
+Top-level agents can be grouped into named sections in the sidebar (children stay with their
+parent, so there are no nested sections). Create, rename, collapse, reorder and delete sections;
+deleting one keeps its agents, which fall back to the ungrouped list. Move an agent by drag and
+drop, the right-click "Move to section" menu or the Ctrl+K palette, or pick a section in the New
+agent dialog (the `spawn` op takes an optional `section`). The layout lives in the engine host
+(`layout` in `hello` and `{type:"layout"}`), so it survives restarts and reloads; Main can
+organise agents through MCP tools. Tests: `e2e/sections.spec.ts`.
+
 ## Routines (milestone 3)
 
 A routine is a saved prompt plus a trigger, owned by an agent (usually the main bot). Its
@@ -556,6 +569,18 @@ record is in `src/routines.rs`, saved in `state/routines.json`; the manager side
       `gh api repos/owner/repo/commits --jq '.[] | {id: .sha, message: .commit.message, author: .commit.author.name}'`
     - new messages in a Slack channel (a bot token in the console's environment):
       `curl -s -H "Authorization: Bearer $SLACK_BOT_TOKEN" "https://slack.com/api/conversations.history?channel=C0123456&limit=50" | jq -c '.messages[] | {id: .ts, user, text}'`
+  - `message`: `{"kind":"message","node":"a1","pattern":"deploy|release","from":"user"|"agent"|"any"}`
+    fires when a message matching the case-insensitive regex lands in that agent's chat: a user
+    message as its turn starts, or the agent's reply when the turn ends. An `any` routine fires
+    once per exchange. A routine's own prompt, its replies and anything in a routine run's chat
+    never fire one, so a routine cannot set itself off. The run's prompt carries the message.
+  - `watch`: `{"kind":"watch","source":"http","url","pointer","every":5,"on":"change"|"increase"}`
+    or `{"kind":"watch","source":"command","command","cwd",...}`: checks a value every `every`
+    minutes (at least 1; `ROUTINE_WATCH_MINUTE_MS` shortens a minute for tests), http through
+    `curl` (optional request headers are stored like webhook secrets, never in `routines.json`)
+    or a command's trimmed stdout (20 s timeout, killed with its process tree). The first check
+    only records a baseline; a change (or a numeric increase) fires with "Before:" and "Now:" in
+    the prompt. Unlike `poll`, it compares one value instead of listing events.
 - **Cursor:** a run can end its final message with a line `[cursor] <value>` (the newest
   message it handled, a timestamp, a page token). The line is left out of the report, the
   value is saved on the routine (`cursor`), and the next run's system prompt says "The

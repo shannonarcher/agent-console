@@ -77,7 +77,9 @@ export type RoutineTrigger =
   | { kind: "cron"; cron: string; tz: string; flexible: number }
   | { kind: "once"; at: number; tz: string }
   | { kind: "webhook" }
-  | { kind: "poll"; command: string; every: number; backfill?: boolean };
+  | { kind: "poll"; command: string; every: number; backfill?: boolean }
+  | { kind: "watch"; source: "http" | "command"; url?: string; pointer?: string; command?: string; cwd?: string; every: number; on: "change" | "increase" }
+  | { kind: "message"; node: string; pattern: string; from: "user" | "agent" | "any" };
 /** A saved prompt plus a trigger, owned by an agent; runs report into its chat. */
 export interface Routine {
   id: string;
@@ -105,6 +107,14 @@ export interface Routine {
   poll?: { seen: number; queued: number; polled: boolean; last_poll?: number | null; error?: string | null };
   /** Where the last run stopped (its `[cursor] ...` line), given to the next run. */
   cursor?: string | null;
+  /** Watch routines: the last value seen, why the last watch failed, whether headers are stored. */
+  watch_value?: string | null;
+  last_error?: string | null;
+  has_headers?: boolean;
+  /** Minutes a run may wait on an approval card before it is stopped (unset: the default, 0: no limit). */
+  card_timeout_minutes?: number | null;
+  /** The running run waits on a card in `node` (the routine needs you); it is stopped at `stops_at`. */
+  waiting?: { node: string; what: string; since: number; since_text: string; stops_at?: number | null };
 }
 
 /** A unit of work: every delegation is one (its status follows the child), and agents can
@@ -230,6 +240,28 @@ export interface NotifySettings {
   needs_you: boolean;
 }
 
+/** An engine CLI's login and connectors, from its own status commands (no secrets). */
+export interface EngineHealth {
+  engine: string;
+  checked: number;
+  logged_in?: boolean | null;
+  account?: string | null;
+  plan?: string | null;
+  method?: string | null;
+  expires?: number | null;
+  connectors?: { name: string; state: string; status: string }[] | null;
+  note?: string | null;
+  error?: string | null;
+}
+
+/** Outbound notifications (off by default). `webhook` is masked: the server never sends the URL back. */
+export interface NotifySettings {
+  desktop: boolean;
+  webhook?: string | null;
+  reports: boolean;
+  needs_you: boolean;
+}
+
 export interface ThemeSettings {
   theme: string;
   accent: string | null;
@@ -256,6 +288,8 @@ export interface Ev {
   status?: string;
   input?: Record<string, unknown> | null;
   output?: string | null;
+  /** tool_call: waiting on an open approval or question card (the card shows it) */
+  card?: boolean;
   reason?: string;
   by?: string;
   // stop
@@ -270,7 +304,8 @@ export interface Section { id: string; name: string; collapsed: boolean; agents:
 export interface Layout { sections: Section[]; order: string[]; next?: number }
 
 export type ServerMsg = { s?: number } & (
-  | { type: "hello"; tree: TreeNode[]; engines: EngineInfo[]; cwd: string; theme: ThemeSettings; routines?: Routine[]; tasks?: Task[]; notify?: NotifySettings; health?: EngineHealth[]; skills?: Skill[]; layout?: Layout }
+  | { type: "hello"; tree: TreeNode[]; engines: EngineInfo[]; cwd: string; theme: ThemeSettings; routines?: Routine[]; tasks?: Task[]; skills?: Skill[]; layout?: Layout; notify?: NotifySettings; health?: EngineHealth[] }
+  | { type: "health"; engines: EngineHealth[] }
   | { type: "layout"; layout: Layout }
   | { type: "skills"; skills: Skill[] }
   | { type: "cleanup_preview"; items: CleanupItem[] }
@@ -283,6 +318,7 @@ export type ServerMsg = { s?: number } & (
   | { type: "memory"; node: string; text: string; path: string }
   | { type: "history_hits"; node: string; query: string; hits: SearchHit[] }
   | { type: "routine_secret"; id: string; secret: string; url: string }
+  | { type: "routine_runs"; id: string; runs: RoutineRun[] }
   | { type: "tree"; tree: TreeNode[] }
   | { type: "node"; node: TreeNode }
   | { type: "removed"; node: string }

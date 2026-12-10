@@ -15,7 +15,7 @@ use axum::serve::ListenerExt;
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 
@@ -25,7 +25,7 @@ use crate::link::HostLink;
 #[derive(Clone)]
 pub struct AppState {
     pub link: HostLink,
-    pub bcast: broadcast::Sender<(u64, Utf8Bytes)>,
+    pub bcast: crate::fanout::Fanout,
     pub engines: Vec<String>,
     pub host: String,
     pub port: u16,
@@ -76,7 +76,7 @@ pub async fn serve(cfg: Config, mut state: AppState) -> anyhow::Result<()> {
 }
 
 /// Pushes a reload hint to browsers when a frontend file changes (no server restart).
-async fn watch_static(dir: PathBuf, bcast: broadcast::Sender<(u64, Utf8Bytes)>) {
+async fn watch_static(dir: PathBuf, bcast: crate::fanout::Fanout) {
     let snapshot = |dir: &PathBuf| -> HashMap<String, SystemTime> {
         let mut m = HashMap::new();
         if let Ok(rd) = std::fs::read_dir(dir) {
@@ -106,7 +106,7 @@ async fn watch_static(dir: PathBuf, bcast: broadcast::Sender<(u64, Utf8Bytes)>) 
                 continue;
             }
             last = settled;
-            let _ = bcast.send((0, Utf8Bytes::from(json!({"type": "reload", "files": changed}).to_string())));
+            bcast.send((0, Utf8Bytes::from(json!({"type": "reload", "files": changed}).to_string())));
         }
     }
 }
@@ -121,6 +121,8 @@ async fn healthz(State(s): State<AppState>) -> Json<serde_json::Value> {
         "host_connected": s.link.connected(),
         "host_reconnects": s.link.reconnects(),
         "uptime_s": s.started.elapsed().as_secs(),
+        // what the web server holds for its browsers right now (B24)
+        "fanout": {"queued_bytes": s.bcast.queued().0, "browsers": s.bcast.queued().1},
         "engines": s.engines,
         "version": crate::updater::current(),
     }))
@@ -262,11 +264,13 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
                         Some(m) => m,
                         None => continue,
                     },
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!("websocket client lagged by {n} frames");
-                        continue;
+                    Err(crate::fanout::RecvError::Lagged) => {
+                        // too far behind: drop the socket, so the browser reconnects and
+                        // the host replays (or resyncs) it from its last sequence
+                        tracing::warn!("websocket client {id} fell {} MB behind; closing it so it reconnects", crate::fanout::MAX_BACKLOG >> 20);
+                        break;
                     }
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(crate::fanout::RecvError::Closed) => break,
                 },
             };
             if sink.send(Message::Text(frame)).await.is_err() {

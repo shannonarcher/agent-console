@@ -137,7 +137,7 @@ function ProfileTab(p: { n: TreeNode }) {
           Save profile
         </button>
       </div>
-      <p class="hint">Applies when the agent next starts.</p>
+      <p class="hint">The agent gets it with its next message.</p>
       <AskRules n={p.n} />
       <div class="rail-sec">
         <div class="rail-sec-title">Context</div>

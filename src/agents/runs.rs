@@ -16,10 +16,57 @@ use crate::routines::{Missed, Routine, Run, Spec, Trigger};
 /// searchable under archived/).
 const KEEP_RUN_CHILDREN: usize = 5;
 
+/// Runs per routine in hello and routine broadcasts.
+const RUNS_SHOWN: usize = 5;
+
+/// The answer a routine run gets to a question: nobody is there to answer it (B22).
+pub(super) const UNATTENDED_ANSWER: &str = "No one is watching this routine run, so no one can answer. Decide yourself with your best judgment, say what you decided and why in your report, and carry on.";
+
+/// What a routine's running run is waiting on: the oldest open card in the run's child or
+/// its children.
+pub(super) struct Waiting {
+    pub node: String,
+    pub title: String,
+    pub since: std::time::Instant,
+    pub since_ms: u64,
+}
+
+/// Routine reports waiting in an agent's inbox for its next turn: an owner that is not
+/// talked to between runs would otherwise collect every one (B24). The reports themselves
+/// stay in its chat; the next turn hears the latest few and how many more there were.
+const INBOX_REPORTS: usize = 10;
+
+pub(super) fn cap_routine_reports(inbox: &mut Vec<Value>) {
+    let reports: Vec<usize> = inbox.iter().enumerate().filter(|(_, e)| e["kind"] == "routine").map(|(i, _)| i).collect();
+    if reports.len() <= INBOX_REPORTS {
+        return;
+    }
+    let drop: std::collections::HashSet<usize> = reports[..reports.len() - INBOX_REPORTS].iter().copied().collect();
+    let mut more = inbox.iter().find(|e| e["kind"] == "routine_more").and_then(|e| e["n"].as_u64()).unwrap_or(0);
+    more += drop.len() as u64;
+    let mut i = 0;
+    inbox.retain(|e| {
+        let keep = !drop.contains(&i) && e["kind"] != "routine_more";
+        i += 1;
+        keep
+    });
+    let text = format!("[routine reports] {more} older routine report{} came in while you were not talking; they are in your chat. The latest follow.", if more == 1 { "" } else { "s" });
+    inbox.insert(0, json!({"kind": "routine_more", "n": more, "text": text, "wake": false}));
+}
+
 /// A run's final message that means "nothing to report" (quiet mode).
 pub(super) fn is_quiet(text: &str) -> bool {
     let t = text.trim();
     t.is_empty() || t.to_ascii_lowercase().starts_with("[quiet]")
+}
+
+/// "10 min", or "3 s" under a minute.
+fn minutes_text(mins: f64) -> String {
+    if mins < 1.0 {
+        format!("{:.0} s", mins * 60.0)
+    } else {
+        format!("{mins:.0} min")
+    }
 }
 
 fn one_line(s: &str, max: usize) -> String {
@@ -104,6 +151,14 @@ fn spec_from(args: &Value) -> Result<Spec, String> {
             Some(Value::Null) => Some(None),
             Some(Value::String(c)) => Some(Some(c.trim().to_string()).filter(|c| !c.is_empty())),
             _ => None,
+        },
+        headers: args.get("headers").map(|h| h.as_str().map(|t| t.to_string()).filter(|t| !t.trim().is_empty())),
+        card_timeout: match args.get("card_timeout_minutes") {
+            Some(Value::Null) => Some(None),
+            Some(Value::String(x)) if x.trim().is_empty() => Some(None),
+            Some(Value::String(x)) => Some(Some(x.trim().parse::<f64>().map_err(|_| format!("card_timeout_minutes: {x:?} is not a number"))?)),
+            Some(v) => Some(Some(v.as_f64().ok_or("card_timeout_minutes is a number of minutes")?)),
+            None => None,
         },
     })
 }
@@ -226,14 +281,63 @@ impl Manager {
         if let Some(p) = v.get_mut("poll") {
             *p = json!({"seen": r.poll.seen.len(), "queued": r.poll.queue.len(), "polled": r.poll.polled, "last_poll": r.poll.last_poll, "error": r.poll.error});
         }
+        // the last few runs only (B25): the whole history is asked for with routine_runs
+        if r.runs.len() > RUNS_SHOWN {
+            v["runs"] = json!(r.runs[r.runs.len() - RUNS_SHOWN..]);
+        }
         v["when"] = json!(r.when());
         if matches!(r.trigger, Trigger::Webhook {}) {
             v["url"] = json!(format!("{}/hooks/{}", self.hooks_base(), r.id));
         }
+        if matches!(r.trigger, Trigger::Watch { .. }) {
+            v["has_headers"] = json!(self.routines.headers_path(&r.id).is_some());
+        }
         if let Some(n) = r.next_run {
             v["next_text"] = json!(r.zone().show(n));
         }
+        // a run waiting on a card: the routine needs you (and stops waiting at stops_at)
+        if let Some(w) = r.running().and_then(|run| self.run_waiting(run)) {
+            let mins = self.card_timeout_of(r);
+            v["waiting"] = json!({
+                "node": w.node,
+                "what": w.title,
+                "since": w.since_ms,
+                "since_text": r.zone().clock(w.since_ms),
+                "stops_at": (mins > 0.0).then(|| w.since_ms + (mins * 60_000.0) as u64),
+            });
+        }
         v
+    }
+
+    /// The routine run `id` belongs to (it is the run's child, or one of that child's
+    /// children): (the run's child, the run id).
+    pub(super) fn routine_run_of(&self, id: &str) -> Option<(String, String)> {
+        let mut at = self.store.get(id);
+        for _ in 0..32 {
+            let n = at?;
+            if let Some(run) = &n.routine {
+                return Some((n.id.clone(), run.clone()));
+            }
+            at = self.store.get(n.parent.as_deref()?);
+        }
+        None
+    }
+
+    /// The oldest open card of a running run (in its child or the child's children).
+    pub(super) fn run_waiting(&self, run: &Run) -> Option<Waiting> {
+        let child = run.child.as_deref()?;
+        let mut ids = vec![child.to_string()];
+        ids.extend(self.store.descendants(child));
+        ids.iter()
+            .filter_map(|id| self.rt.get(id).map(|r| (id, r)))
+            .flat_map(|(id, r)| r.approvals.values().map(move |p| (id, p)))
+            .min_by_key(|(_, p)| p.since_ms)
+            .map(|(id, p)| Waiting { node: id.clone(), title: p.title.clone(), since: p.since, since_ms: p.since_ms })
+    }
+
+    /// Minutes a run of `r` may wait on a card (0: no limit).
+    fn card_timeout_of(&self, r: &Routine) -> f64 {
+        r.card_timeout.unwrap_or(self.routine_card_timeout_mins).max(0.0)
     }
 
     pub(super) fn routines_json(&self) -> Value {
@@ -259,12 +363,19 @@ impl Manager {
             self.emit_routines();
             return run.ok_or_else(|| "no such routine".into());
         };
-        if r.running().is_some() {
-            let run = self.routines.begin_run(rid, how, "skipped", "the previous run is still working").unwrap();
+        if let Some(prev) = r.running() {
+            // say why, so a stuck routine is never skipped silently (B22)
+            let why = match self.run_waiting(prev) {
+                Some(w) => format!("the previous run is waiting on you since {}: {}", r.zone().clock(w.since_ms), one_line(&w.title, 120)),
+                None => format!("the previous run is still working (started {})", r.zone().clock(prev.at)),
+            };
+            let run = self.routines.begin_run(rid, how, "skipped", &why).unwrap();
             self.emit_routines();
             return Ok(run);
         }
+        // what fired it, for the run's prompt (a webhook body, watched values, a message)
         let text = match &payload {
+            Some(p) if how == "watch" || how == "message" => format!("{}\n\n{p}", r.prompt),
             Some(p) => format!("{}\n\n{}:\n```json\n{p}\n```", r.prompt, if how == "event" { "New event" } else { "Webhook delivery" }),
             None => r.prompt.clone(),
         };
@@ -280,16 +391,30 @@ impl Manager {
             return Ok(run);
         }
         let run = self.routines.begin_run(rid, how, "running", "").unwrap();
-        // routine runs are routine work: Sonnet unless the routine names a model
-        let model = r.model.clone().or_else(|| (owner.engine == "claude").then(|| "sonnet".to_string()));
+        // the run is the owner at work (B27): its model, effort and profile, in its folder
+        // (or a worktree of the routine's project); the routine's model wins if it names one
+        let model = r.model.clone().unwrap_or_else(|| owner.model.clone());
         let (cwd, direct) = match &r.project {
             Some(p) => (p.clone(), false),
-            None => (self.routine_folder(rid), true),
+            None => (owner.cwd.clone(), true),
         };
-        // the notes folder every run of this owner's routines shares
+        // notes kept between runs: the routine's own folder, and the one all of the owner's routines share
+        let _ = std::fs::create_dir_all(self.routine_folder(rid));
         let _ = std::fs::create_dir_all(self.shared_dir(&owner.id));
         let reply = SpawnReply::Routine { run: run.id.clone(), text, direct };
-        self.begin_spawn(Some(owner.id.clone()), &owner.engine.clone(), model, None, Some(r.name.clone()), Some(cwd), true, None, Some("routine"), None, reply);
+        self.begin_spawn(
+            Some(owner.id.clone()),
+            &owner.engine.clone(),
+            Some(model),
+            Some(owner.effort.clone()),
+            Some(r.name.clone()),
+            Some(cwd),
+            false,
+            None,
+            Some("routine"),
+            owner.profile.clone(),
+            reply,
+        );
         self.emit_routines();
         Ok(run)
     }
@@ -332,14 +457,17 @@ impl Manager {
         let mut s = format!(
             "You are one run of the routine \"{name}\" ({rid}), owned by \"{owner}\" ({oid}); this run was triggered by: {how}. Do the routine's work \
 on your own (nobody is watching this chat), then end your turn with a short report. Your final message is posted into {owner}'s chat as a \
-routine report the user reads, so write it for them: the result first, in a few lines, then anything that needs their decision. Your folder \
-{cwd} is this routine's own scratch space and is kept between runs, so you can leave notes there for the next run (for example \
-the last state you saw, to tell what changed). The folder {shared} is shared by every routine of {owner} and kept too: use it for notes other routines should see (for example a log one routine appends to and another reads); writing files there never asks for approval. The user's projects are under {projects} (use absolute paths, e.g. `git -C <path> status`). Do not \
-push, merge or change a project's main checkout unless the routine says to. The user's shared memory is below.",
+routine report the user reads, so write it for them: the result first, in a few lines, then anything that needs their decision. You work as \
+{owner}, in {where_}. The folder {notes} is this routine's own and is kept between runs, so you can leave notes there for the next run (for \
+example the last state you saw, to tell what changed). The folder {shared} is shared by every routine of {owner} and kept too: use it for notes \
+other routines should see (for example a log one routine appends to and another reads); writing files there never asks for approval. The \
+user's projects are under {projects}. Do not push, merge or change a project's main checkout unless the routine says to. The user's shared \
+memory is below.",
             name = r.name,
             rid = r.id,
             oid = r.owner,
-            cwd = n.cwd,
+            where_ = if r.project.is_some() { format!("a worktree of the routine's project, {}", n.cwd) } else { format!("its folder {}", n.cwd) },
+            notes = self.routine_folder(&r.id),
             shared = self.shared_dir(&r.owner).display(),
             projects = self.projects_dir.display(),
         );
@@ -348,6 +476,12 @@ push, merge or change a project's main checkout unless the routine says to. The 
             Some(c) => s.push_str(&format!(" The previous run's cursor: `{c}`. Start after it.")),
             None => s.push_str(" There is no cursor yet: this is the first run, or no run left one."),
         }
+        let mins = self.card_timeout_of(r);
+        s.push_str(" Nobody can answer you during a run: questions to the user get the answer \"decide yourself\", and commands that need an approval wait for nobody");
+        if mins > 0.0 {
+            s.push_str(&format!(" (a run waiting {} on one is stopped and fails)", minutes_text(mins)));
+        }
+        s.push('.');
         if r.quiet {
             s.push_str(" Quiet mode: if there is nothing worth telling the user (nothing changed, nothing failed, nothing new), reply with exactly [quiet] and nothing else; the run then ends without a report.");
         }
@@ -364,16 +498,16 @@ push, merge or change a project's main checkout unless the routine says to. The 
         let Some(r) = self.routines.get(&rid).cloned() else { return };
         let Some(run) = r.runs.iter().find(|x| x.id == run_id).cloned().filter(|x| x.outcome == "running") else { return };
         let interrupted = self.rt.get_mut(id).map(|x| std::mem::take(&mut x.interrupted)).unwrap_or(false);
-        if !interrupted && !self.busy_children_of(id).is_empty() {
+        let stop_reason = self.rt.get_mut(id).and_then(|x| x.stop_reason.take());
+        if !interrupted && stop_reason.is_none() && !self.busy_children_of(id).is_empty() {
             return; // its own children report to it first; their reports wake it
         }
-        let stop_reason = self.rt.get_mut(id).and_then(|x| x.stop_reason.take());
         // a `[cursor] ...` line is for the next run, not for the report
         let (text, cursor) = crate::routines::take_cursor(&self.last_turn_text(id).unwrap_or_default());
         if let Some(c) = cursor.filter(|_| ok && !interrupted) {
             self.routines.set_cursor(&rid, c);
         }
-        let (outcome, summary) = if interrupted {
+        let (outcome, summary) = if interrupted || stop_reason.is_some() {
             ("failed", stop_reason.unwrap_or_else(|| "stopped before it finished".to_string()))
         } else if !ok {
             ("failed", format!("the run failed: {reason}"))
@@ -400,17 +534,24 @@ push, merge or change a project's main checkout unless the routine says to. The 
             );
             if let Some(o) = self.store.get_mut(&r.owner) {
                 o.inbox.push(json!({"kind": "routine", "child": id, "text": format!("[routine report] \"{}\" ({}, {}): {}", r.name, rid, run.how, one_line(&shown, 1500)), "wake": false}));
+                cap_routine_reports(&mut o.inbox);
             }
         }
         if let Some(t) = run.task.clone().or_else(|| self.tasks.of_owner(id).map(|t| t.id.clone())) {
             let why = if outcome == "quiet" { "quiet: nothing to report".to_string() } else { summary.clone() };
             self.move_task(&t, if outcome == "failed" { "failed" } else { "done" }, &why);
+            // a routine's closed run tasks stay at their cap however fast it runs (B24)
+            if self.tasks.prune(now_ms()) {
+                self.emit_tasks();
+            }
         }
         // the run is over: end the child and keep it out of the way
         self.end(id, "routine run finished");
         if let Some(m) = self.store.get_mut(id) {
             m.archived = true;
         }
+        // browsers see it archived before the tree broadcast that leaves it out (B25)
+        self.emit_node(id);
         self.prune_run_children(&rid);
         self.emit_tree();
         self.emit_routines();
@@ -496,6 +637,7 @@ push, merge or change a project's main checkout unless the routine says to. The 
             }
             self.emit_routines();
         }
+        self.start_watches(now);
         self.stop_stuck_runs();
         let mut changed = !self.routines.expire(now).is_empty();
         let (polls, due): (Vec<String>, Vec<String>) = self.routines.due(now).into_iter().partition(|rid| matches!(self.routines.get(rid).map(|r| &r.trigger), Some(Trigger::Poll { .. })));
@@ -512,31 +654,112 @@ push, merge or change a project's main checkout unless the routine says to. The 
         }
     }
 
-    /// ROUTINE_CARD_TIMEOUT_MINUTES: a routine run whose approval or question card has
-    /// waited that long is stopped; its run is marked failed with what it waited on, so the
-    /// next fire is not skipped as "still working".
+    /// A routine run whose card has waited longer than the routine's card timeout is
+    /// stopped: its open cards are denied, and the run fails with what it waited on, so the
+    /// next fire runs instead of being skipped (B22).
     fn stop_stuck_runs(&mut self) {
-        if self.routine_card_timeout_mins <= 0.0 {
-            return;
-        }
-        let limit = std::time::Duration::from_secs_f64(self.routine_card_timeout_mins * 60.0);
-        let stuck: Vec<(String, String)> = self
-            .rt
+        let stuck: Vec<(String, String, String, f64)> = self
+            .routines
+            .list
             .iter()
-            .filter(|(id, r)| r.stop_reason.is_none() && self.store.get(id).is_some_and(|n| n.routine.is_some()))
-            .filter_map(|(id, r)| {
-                let oldest = r.approvals.values().filter(|p| p.since.elapsed() >= limit).min_by_key(|p| p.seq)?;
-                Some((id.clone(), oldest.title.clone()))
+            .filter_map(|r| {
+                let run = r.running()?;
+                let mins = self.card_timeout_of(r);
+                let w = self.run_waiting(run).filter(|w| mins > 0.0 && w.since.elapsed() >= std::time::Duration::from_secs_f64(mins * 60.0))?;
+                Some((run.child.clone()?, w.title, r.zone().clock(w.since_ms), mins))
             })
             .collect();
-        for (id, title) in stuck {
-            let mins = self.routine_card_timeout_mins;
-            let why = format!("stopped after waiting {} for an answer: {}", if mins < 1.0 { format!("{:.0} s", mins * 60.0) } else { format!("{mins:.0} min") }, one_line(&title, 120));
-            self.record(&id, json!({"kind": "status", "text": why.clone()}));
-            if let Some(r) = self.rt.get_mut(&id) {
-                r.stop_reason = Some(why);
+        for (child, title, since, mins) in stuck {
+            let why = format!("stopped: it waited {} (since {since}) for an answer nobody gave: {}", minutes_text(mins), one_line(&title, 120));
+            self.record(&child, json!({"kind": "status", "text": why.clone()}));
+            let mut ids = vec![child.clone()];
+            ids.extend(self.store.descendants(&child));
+            for id in &ids {
+                self.deny_cards(id, "No one answered this card in time: the routine run is being stopped.");
             }
-            self.interrupt(&id);
+            if let Some(r) = self.rt.get_mut(&child) {
+                r.stop_reason = Some(why.clone());
+            }
+            for id in ids.iter().rev() {
+                self.interrupt(id);
+            }
+            // the run's child may be between turns (waiting on its own children): end the run now
+            if !self.rt.get(&child).is_some_and(|r| r.turn) {
+                self.routine_turn_ended(&child, &why, false);
+            }
+        }
+    }
+
+    /// Watch routines that are due: each watch runs off the actor (curl or the shell, at most
+    /// WATCH_TIMEOUT_SECS), and its value comes back here to fire the routine or not.
+    fn start_watches(&mut self, now: u64) {
+        for (rid, trigger, headers) in self.routines.watches_due(now, self.watch_minute_ms) {
+            let tx = self.job_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let result = crate::routines::watch_once(&trigger, headers.as_deref());
+                let _ = tx.send(Box::new(move |m: &mut Manager| m.watch_done(&rid, &trigger, result)));
+            });
+        }
+    }
+
+    fn watch_done(&mut self, rid: &str, trigger: &Trigger, result: Result<String, String>) {
+        if let Err(e) = &result {
+            tracing::info!("routine {rid}: watch failed: {e}");
+        }
+        if let Some((old, new)) = self.routines.watch_result(rid, trigger, result) {
+            let shown = |v: &str| one_line(v, 2000);
+            let payload = format!("The watched value changed.\nBefore: {}\nNow: {}", shown(old.as_deref().unwrap_or("")), shown(&new));
+            let _ = self.fire_routine(rid, "watch", Some(payload));
+        }
+        self.emit_routines();
+    }
+
+    /// A message landed in `node`'s chat (`from`: "user" or "agent"): the message routines
+    /// it matches fire. A routine's own prompt, the reply to it, and anything in a routine
+    /// run's chat never fire one, so a routine cannot set itself off.
+    pub(super) fn routine_message(&mut self, node: &str, from: &str, text: &str) {
+        if text.trim_start().starts_with("[routine ") || self.store.get(node).is_some_and(|n| n.routine.is_some()) {
+            return;
+        }
+        let mut fired = self.routines.message_matches(node, from, text);
+        // one exchange (a message and the reply to it) fires an "any" routine once (B32)
+        let is_any = |m: &Manager, rid: &str| m.routines.get(rid).is_some_and(|r| matches!(&r.trigger, Trigger::Message { from: f, .. } if f == "any"));
+        if from == "user" {
+            self.fired_on_user.retain(|(_, n)| n != node);
+            let any: Vec<String> = fired.iter().filter(|rid| is_any(self, rid)).cloned().collect();
+            self.fired_on_user.extend(any.into_iter().map(|rid| (rid, node.to_string())));
+        } else {
+            fired.retain(|rid| !self.fired_on_user.remove(&(rid.clone(), node.to_string())));
+        }
+        for rid in &fired {
+            let who = if from == "user" { "a message from the user" } else { "the agent's reply" };
+            let body: String = text.chars().take(8000).collect();
+            let _ = self.fire_routine(rid, "message", Some(format!("It fired on {who}:\n\n{body}")));
+        }
+        if !fired.is_empty() {
+            self.emit_routines();
+        }
+    }
+
+    /// A turn ended: the agent's reply (the text after the turn's message) is a message too.
+    pub(super) fn routine_reply(&mut self, node: &str) {
+        let watched = self.routines.list.iter().any(|r| r.enabled && matches!(&r.trigger, Trigger::Message { node: n, from, .. } if n == node && from != "user"));
+        if !watched {
+            return;
+        }
+        let evs = self.store.all(node);
+        let start = evs.iter().rposition(|e| e["kind"] == "user");
+        if start.is_some_and(|i| evs[i]["text"].as_str().is_some_and(|t| t.trim_start().starts_with("[routine "))) {
+            return; // the reply to a routine's own prompt
+        }
+        let reply = evs[start.map(|i| i + 1).unwrap_or(0)..]
+            .iter()
+            .filter(|e| e["kind"] == "text")
+            .filter_map(|e| e["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if !reply.trim().is_empty() {
+            self.routine_message(node, "agent", &reply);
         }
     }
 
@@ -557,7 +780,7 @@ push, merge or change a project's main checkout unless the routine says to. The 
         if payload.len() < shown.len() {
             payload.push_str("\n… (truncated)");
         }
-        let run = self.fire_routine(&r.id, "webhook", Some(payload)).map_err(|e| format!("500 {e}"))?;
+        let run = self.fire_routine(&r.id, "webhook", Some(format!("Webhook delivery:\n```json\n{payload}\n```"))).map_err(|e| format!("500 {e}"))?;
         Ok(json!({"ok": true, "routine": r.id, "run": run.id, "outcome": run.outcome}))
     }
 
@@ -671,6 +894,8 @@ push, merge or change a project's main checkout unless the routine says to. The 
     pub(super) fn routine_op(&mut self, client: &Client, op: ClientOp, request_id: Option<Value>) -> Result<(), String> {
         match op {
             ClientOp::RoutineSave { id, routine } => {
+                // the id may come inside the routine too ({routine: {id, ...}}): that is an edit, not a new routine
+                let id = id.filter(|i| !i.trim().is_empty()).or_else(|| routine.get("id").and_then(|v| v.as_str()).map(str::trim).filter(|i| !i.is_empty()).map(String::from));
                 let spec = self.resolve_spec(spec_from(&routine)?)?;
                 let created = id.is_none();
                 let (r, secret) = match id {
@@ -702,6 +927,10 @@ push, merge or change a project's main checkout unless the routine says to. The 
                 if self.routines.delete(&id) {
                     self.emit_routines();
                 }
+            }
+            ClientOp::RoutineRuns { id } => {
+                let r = self.routines.get(&id).ok_or("no such routine")?;
+                client.send(&json!({"type": "routine_runs", "id": id, "runs": r.runs}));
             }
             ClientOp::RoutineRun { id } => {
                 if self.poll_now(&id) {
@@ -737,6 +966,22 @@ mod tests {
 ' '{"id": "a|b"}' | cat"#.into(), t.path().to_path_buf(), Some(sh.into())).await.unwrap();
             assert_eq!(out.trim(), r#"{"id": "a|b"}"#);
         }
+    }
+
+    /// B24: an owner nobody talks to keeps the latest routine reports and a count, not all.
+    #[test]
+    fn routine_reports_in_an_inbox_are_capped() {
+        let mut inbox = vec![json!({"kind": "report", "text": "a child report", "wake": true})];
+        for i in 0..25 {
+            inbox.push(json!({"kind": "routine", "text": format!("r{i}"), "wake": false}));
+            cap_routine_reports(&mut inbox);
+        }
+        let routine: Vec<&str> = inbox.iter().filter(|e| e["kind"] == "routine").map(|e| e["text"].as_str().unwrap()).collect();
+        assert_eq!(routine, (15..25).map(|i| format!("r{i}")).collect::<Vec<_>>());
+        assert_eq!(inbox[0]["n"], 15);
+        assert!(inbox[0]["text"].as_str().unwrap().starts_with("[routine reports] 15 older"));
+        assert!(inbox.iter().any(|e| e["kind"] == "report"), "other notes stay");
+        assert_eq!(inbox.len(), 12);
     }
 
     #[test]

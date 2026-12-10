@@ -13,7 +13,7 @@ use crate::protocol::now_ms;
 
 pub const MAIN_PROMPT: &str = "You are the user's main bot: the chat they keep open in Agent Console. Stay responsive. \
 Answer questions and do quick things (a lookup, reading a file or two) yourself, but hand anything that takes more than a minute or two, \
-or that changes a project, to a child with the `delegate` tool (project, brief, optional model). Each delegate starts a Claude Code child \
+or that changes a project, to a child with the `delegate` tool (project, title, brief, optional model). Always pass a short human title of a few words, project first, like \"units-cli: --list flag\": it names the child's tab and its branch. Each delegate starts a Claude Code child \
 in its own git worktree of the project and returns at once; tell the user in a line or two what you started and keep chatting. \
 Never wait for children: do not call wait_for_agent and do not poll. When a child finishes, its final message arrives here as a \
 \"[child finished]\" message and you get a turn: relay the result in a few lines (what was done, where: branch and folder, what needs \
@@ -34,6 +34,95 @@ about 10 minutes after a child finishes); it never archives a child that is work
 the user can restore any archived child. Use the skills library: load_skill before a task a skill fits (write-a-delegation-brief before writing a brief), and \
 save_skill a procedure the user teaches you or that worked and will come up again (say why). Keep your memory file current with memory_write: profile facts about the user and \
 behavior rules they give you, so they survive restarts and reach your children.";
+
+/// A child's title when the delegate call gave none: a few words from the brief, without
+/// paths or "Project:" / "Goal:" style labels. With both a project and a goal line it is
+/// "<project>: <goal>". Clipped to 40 characters at a word.
+pub fn brief_title(brief: &str) -> String {
+    const PROJECT: &[&str] = &["project", "repo", "repository", "folder"];
+    const GOAL: &[&str] = &["goal", "task", "objective", "title", "summary", "job"];
+    let mut project = None;
+    let mut goal = None;
+    let mut first = None;
+    for line in brief.lines() {
+        let l = line.trim().trim_start_matches(['#', '-', '*', '>', ' ']).replace("**", "");
+        let l = l.trim();
+        if l.is_empty() {
+            continue;
+        }
+        let (label, rest) = match l.split_once(':') {
+            Some((a, b)) if a.len() <= 16 && a.chars().all(|c| c.is_alphabetic() || c == ' ') && !b.starts_with('\\') => (a.trim().to_ascii_lowercase(), b),
+            _ => (String::new(), l),
+        };
+        let text = strip_paths(rest);
+        if text.is_empty() {
+            continue;
+        }
+        if PROJECT.contains(&label.as_str()) {
+            project.get_or_insert(text);
+        } else if GOAL.contains(&label.as_str()) {
+            goal.get_or_insert(text);
+        } else {
+            first.get_or_insert(text);
+        }
+        if project.is_some() && goal.is_some() {
+            break;
+        }
+    }
+    let t = match (project, goal, first) {
+        (Some(p), Some(g), _) => format!("{p}: {g}"),
+        (_, Some(g), _) => g,
+        (p, None, Some(f)) => p.map(|p| format!("{p}: {f}")).unwrap_or(f),
+        (Some(p), None, None) => p,
+        _ => "task".into(),
+    };
+    clip_words(&t, 40)
+}
+
+/// Drops filesystem paths (and parentheses holding one) from a line of text.
+fn strip_paths(s: &str) -> String {
+    let is_path = |w: &str| w.contains('\\') || w.contains(":/") || w.starts_with('/') || w.starts_with("~/") || w.contains("/") && w.contains('.');
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('(') {
+        out.push_str(&rest[..i]);
+        match rest[i..].find(')') {
+            Some(j) if is_path(&rest[i..i + j]) => rest = &rest[i + j + 1..],
+            Some(j) => {
+                out.push_str(&rest[i..=i + j]);
+                rest = &rest[i + j + 1..];
+            }
+            None if is_path(&rest[i..]) => rest = "",
+            None => {
+                out.push_str(&rest[i..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    let words: Vec<&str> = out.split_whitespace().filter(|w| !is_path(w)).collect();
+    words.join(" ").trim_end_matches(['.', ',', ';', ':', ' ']).to_string()
+}
+
+fn clip_words(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    for w in s.split_whitespace() {
+        if out.chars().count() + w.chars().count() + 1 > max {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(w);
+    }
+    if out.is_empty() {
+        out = s.chars().take(max).collect();
+    }
+    format!("{}…", out.trim_end_matches([',', ';', ':', ' ']))
+}
 
 /// One inbox item's text as the engine reads it.
 fn item_text(it: &Value) -> String {
@@ -179,7 +268,7 @@ task_update({{\"update\": \"...\"}}).",
         }
         // Claude Code children; a console without Claude (tests) uses the parent's engine.
         let engine = s("engine").unwrap_or_else(|| if self.registry.has("claude") { "claude".into() } else { self.store.get(&parent).map(|n| n.engine.clone()).unwrap_or_default() });
-        let title = s("title").unwrap_or_else(|| clip(brief.lines().next().unwrap_or("task"), 48));
+        let title = s("title").map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| brief_title(&brief));
         // Claude children default to Opus.
         let model = s("model").or_else(|| (engine == "claude").then(|| "opus".to_string()));
         let task = self.tasks.create(&title, None, Some(&parent), true, "queued", &brief).id;
@@ -390,5 +479,26 @@ task_update({{\"update\": \"...\"}}).",
             parts.push("Relay this to the user now, in a few lines: what was done, where (branch and folder), and anything that needs their decision.".into());
         }
         parts.join("\n\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::brief_title;
+
+    #[test]
+    fn titles_from_briefs_are_short_and_path_free() {
+        let b = r"Project: units-cli (C:\Users\me\projects\units-cli)
+
+Goal: add a --list flag that prints every unit.
+
+Commit on your branch.";
+        assert_eq!(brief_title(b), "units-cli: add a --list flag that prints…");
+        assert_eq!(brief_title("Fix the rename bug in the sidebar."), "Fix the rename bug in the sidebar");
+        assert_eq!(brief_title("## Goal: make `bun test` pass in /home/me/app"), "make `bun test` pass in");
+        assert_eq!(brief_title(r"Project: C:\Users\me\projects\textstats-rs
+Add word counts per line"), "Add word counts per line");
+        assert_eq!(brief_title(""), "task");
+        assert!(brief_title(&"word ".repeat(30)).chars().count() <= 41);
     }
 }

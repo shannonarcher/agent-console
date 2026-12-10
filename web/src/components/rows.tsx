@@ -9,6 +9,7 @@ import { QuestionCard } from "./QuestionCard";
 import { AgentAvatar, avatarOf, showSkill, UserAvatar } from "./Profile";
 import { RoutineReportCard } from "./Routines";
 import { DoneArchive } from "./Cleanup";
+import { ReportBody } from "./ReportBody";
 import { PrCard, SkillChangeCard } from "./Skills";
 import { UpdateCard } from "./Updates";
 import { Icon, type IconName } from "./icons";
@@ -48,6 +49,7 @@ export const renderers: Record<string, Component<RowProps>> = {
     </div>
   ),
   status: (p) => <div class="row status" data-seq={p.ev.seq}>{p.ev.text}</div>,
+  restarted: (p) => <RestartedRow ev={p.ev} node={p.node} />,
   error: (p) => <div class="row error" data-seq={p.ev.seq}>{p.ev.text}</div>,
   compaction: (p) => <CompactionRow ev={p.ev} node={p.node} />,
   delegation: (p) => <ChildCard ev={p.ev} node={p.node} />,
@@ -103,7 +105,7 @@ function ProgressRow(p: RowProps) {
 function RedirectRow(p: RowProps) {
   const [open, setOpen] = createSignal(false);
   return (
-    <div class={"row xcard redirect-card" + (open() ? " open" : "")} data-seq={p.ev.seq}>
+    <div class={"row xcard redirect-card"} data-seq={p.ev.seq}>
       <div class="head">
         <span class="kind-ic">
           <Icon name="branch" />
@@ -239,7 +241,6 @@ function ChildCard(p: RowProps) {
 /** A child's report, as it arrived in the parent's chat (the parent then relays it). */
 function ReportCard(p: RowProps) {
   const id = String(p.ev.child);
-  const [open, setOpen] = createSignal(false);
   const ok = () => p.ev.ok !== false;
   const facts = () => {
     const bits: string[] = [];
@@ -268,12 +269,26 @@ function ReportCard(p: RowProps) {
           </a>
         </Show>
       </div>
-      <div class="body-wrap">
-        <div class="body" innerHTML={md(String(p.ev.text ?? ""))} />
-      </div>
-      <button type="button" class="more" onClick={() => setOpen(!open())}>
-        {open() ? "Show less" : "Show all"}
-      </button>
+      <ReportBody text={String(p.ev.text ?? "")} />
+    </div>
+  );
+}
+/** A turn the console's restart cut off. Resume (while the agent is still ended) continues
+ * its session with a note saying where it stopped. */
+function RestartedRow(p: RowProps) {
+  const [sent, setSent] = createSignal(false);
+  const resume = () => {
+    setSent(true);
+    send({ op: "send", node: p.node, text: "The console restarted during your last turn and cut it off. Carry on from where you stopped." });
+  };
+  return (
+    <div class="row status restarted" data-seq={p.ev.seq}>
+      <span>{String(p.ev.text ?? "The console restarted during this turn")}</span>
+      <Show when={!sent() && tree.nodes[p.node]?.status === "ended"}>
+        <button type="button" class="btn small" onClick={resume}>
+          Resume
+        </button>
+      </Show>
     </div>
   );
 }
@@ -308,13 +323,16 @@ function CompactionRow(p: RowProps) {
 export function RowView(p: { row: Row; node: string }) {
   // A row's kind never changes, so the component is picked once, without a reactive switch.
   const r = p.row;
-  if (r.kind === "tools")
+  if (r.kind === "tools") {
+    // a call waiting on its approval or question card is shown once, in the card
+    const shown = createMemo(() => r.items().filter((t) => !(t.card && t.status === "running")));
     // a run of >= 3 consecutive tool calls collapses into one summary line
     return (
-      <Show when={r.items().length >= 3} fallback={<For each={r.items()}>{(t) => <ToolRow t={t} />}</For>}>
-        <ToolGroup items={r.items()} />
+      <Show when={shown().length >= 3} fallback={<For each={shown()}>{(t) => <ToolRow t={t} />}</For>}>
+        <ToolGroup items={shown()} />
       </Show>
     );
+  }
   if (r.kind === "stops") return <StopRow items={r.items()} />;
   const C = renderers[r.items()[0].kind] ?? Fallback;
   return <C ev={r.items()[0]} node={p.node} />;
@@ -374,6 +392,7 @@ export function toolSummary(items: { toolKind?: string }[]): string {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
+const stOf = (status: unknown) => (status === "running" ? "running…" : status === "failed" ? "failed" : status === "interrupted" ? "interrupted" : status === "stopped" ? "stopped" : "");
 const lines = (s: string) => s.replace(/\n+$/, "").split("\n");
 const TAIL = 12;
 
@@ -386,7 +405,7 @@ function TermRow(p: { t: Ev }) {
   const out = () => (p.t.output ? lines(String(p.t.output)) : []);
   const hidden = () => (full() ? 0 : Math.max(0, out().length - TAIL));
   const shown = () => (shut() ? "" : out().slice(hidden()).join("\n"));
-  const st = () => (p.t.status === "running" ? "running…" : p.t.status === "failed" ? "failed" : "");
+  const st = () => stOf(p.t.status);
   return (
     <div class={"row tool term " + p.t.status + (shut() ? "" : " open")} data-seq={p.t.seq}>
       <div class="term-box">
@@ -441,7 +460,7 @@ function ToolRow(p: { t: Ev }) {
   const key = () => "t" + p.t.seq;
   const open = () => !!openTools[key()];
   const title = () => (p.t.toolKind === "read" || p.t.toolKind === "edit" ? shortPath(p.t.title) : p.t.title);
-  const st = () => (p.t.status === "running" ? "running…" : p.t.status === "failed" ? "failed" : "");
+  const st = () => stOf(p.t.status);
   const input = () => (p.t.input && typeof p.t.input === "object" ? p.t.input : null);
   const isDiff = () => p.t.toolKind === "edit" && !!input() && ("old_string" in input()! || "new_string" in input()! || Array.isArray(input()!.edits));
   // The output box is hidden until the row is opened, so its text is only built then.
@@ -513,7 +532,7 @@ function ToolGroup(p: { items: Ev[] }) {
 }
 
 const STOP_LABELS: Record<string, string> = {
-  end_turn: "turn ended", success: "turn ended", interrupted: "interrupted", cancelled: "interrupted",
+  end_turn: "turn ended", success: "turn ended", interrupted: "interrupted", cancelled: "interrupted", stopped: "stopped",
   ended: "agent ended", done: "subagent done", error: "turn failed",
 };
 
@@ -533,7 +552,9 @@ function StopRow(p: { items: Ev[] }) {
 const BY_LABEL: Record<string, string> = { auto: "auto mode", rule: "allow list", always: "don't-ask-again rule", user: "you", memory: "own notes", shared: "shared notes folder" };
 
 /** Delta's approval block: tool and kind, the command, Allow / Always / Deny. Decided: one
- * line, "Allowed by you: bun test". A hard-deny ("always asks") card has the error border. */
+ * line, "Allowed by you: bun test". A hard-deny ("always asks") card is in the danger color
+ * with its reason up front, and offers only Allow once / Deny: "don't ask again" there would
+ * allow every tool of its kind as a side effect. */
 function ApprovalCard(p: { a: Ev; node: string }) {
   const decided = () => p.a.status !== "pending";
   const input = () => (p.a.input && typeof p.a.input === "object" ? p.a.input : {}) as Record<string, unknown>;
@@ -544,6 +565,7 @@ function ApprovalCard(p: { a: Ev; node: string }) {
   const text = () => (detail() ? String(detail()) : JSON.stringify(input(), null, 1).slice(0, 1500));
   const byLabel = () => BY_LABEL[p.a.by ?? ""] || p.a.by || "";
   const ok = () => p.a.status === "allowed";
+  const gone = () => p.a.status === "interrupted";
   const decide = (decision: string) => send({ op: "approve", node: p.node, id: p.a.id, decision });
   return (
     <Show
@@ -558,14 +580,19 @@ function ApprovalCard(p: { a: Ev; node: string }) {
               <span class="why" title={p.a.rule ? String(p.a.rule) : undefined}>{p.a.rule ? `ask rule: ${String(p.a.rule)}` : `always asks: ${p.a.reason}`}</span>
             </Show>
           </div>
+          <Show when={p.a.reason}>
+            <div class="hard-why">{`Always asks: ${p.a.reason}. Only you can allow this, and only once.`}</div>
+          </Show>
           <pre>{text()}</pre>
           <div class="acts">
-            <button class="btn primary" onClick={() => decide("allow")}>
-              Allow
+            <button class={"btn " + (p.a.reason ? "danger-solid" : "primary")} onClick={() => decide("allow")}>
+              {p.a.reason ? "Allow once" : "Allow"}
             </button>
-            <button class="btn ghost" title={`Allow every ${p.a.toolKind} tool for this agent and its children, now and after restart`} onClick={() => decide("always")}>
-              {`Yes, and don't ask again for ${p.a.toolKind}`}
-            </button>
+            <Show when={!p.a.reason}>
+              <button class="btn ghost" title={`Allow every ${p.a.toolKind} tool for this agent and its children, now and after restart`} onClick={() => decide("always")}>
+                {`Yes, and don't ask again for ${p.a.toolKind}`}
+              </button>
+            </Show>
             <button class="btn ghost danger" onClick={() => decide("deny")}>
               Deny
             </button>
@@ -573,10 +600,10 @@ function ApprovalCard(p: { a: Ev; node: string }) {
         </div>
       }
     >
-      <div class={"row card approval decided" + (ok() ? " ok" : " no")} data-seq={p.a.seq} title={text()}>
+      <div class={"row card approval decided" + (gone() ? " interrupted" : ok() ? " ok" : " no")} data-seq={p.a.seq} title={text()}>
         <span class="outcome">
-          <span class="verdict">{ok() ? "Allowed" : "Denied"}</span>
-          {byLabel() ? " by " + byLabel() : ""}
+          <span class="verdict">{gone() ? "Interrupted" : ok() ? "Allowed" : "Denied"}</span>
+          {gone() ? " by a console restart" : byLabel() ? " by " + byLabel() : ""}
         </span>
         <span class="detail">{text()}</span>
       </div>

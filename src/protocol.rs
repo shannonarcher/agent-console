@@ -350,6 +350,10 @@ pub enum ClientOp {
     RoutineToggle { id: String, enabled: bool },
     RoutineDelete { id: String },
     RoutineRun { id: String },
+    /// A routine's whole run history (hello and broadcasts carry only the last few runs).
+    RoutineRuns { id: String },
+    /// One agent left out of hello and tree broadcasts (an ended routine run), for this browser.
+    NodeGet { node: String },
     /// The skills library (agents/skillflow.rs): read one, save its whole SKILL.md (no slug:
     /// a new skill named by its frontmatter), delete.
     SkillGet { slug: String },

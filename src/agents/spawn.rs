@@ -42,6 +42,8 @@ pub(crate) struct SpawnReq {
     pub reply: SpawnReply,
     /// A chosen folder held for this spawn until it finishes (see `folder_owner`).
     pub reserved: Option<String>,
+    /// A plain folder outside git: the agent works in it directly (B31).
+    pub plain: bool,
 }
 
 pub(crate) struct SpawnDone {
@@ -125,6 +127,7 @@ impl Manager {
         let named = cwd.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
         let explicit = named.is_some();
         let mut reserved = None;
+        let mut plain = false;
         let main_home = matches!(reply, SpawnReply::Ui { main: true, .. }) && parent.is_none() && !explicit;
         let scratch = matches!(reply, SpawnReply::Routine { direct: true, .. });
         let plan = match named.or_else(|| parent.as_ref().map(|p| p.cwd.clone())) {
@@ -132,16 +135,34 @@ impl Manager {
             Some(path) if scratch => Plan::Direct { path, init: true },
             // the main bot with no project: a home folder of its own under the state dir
             // (it delegates project work to children, which get worktrees of the projects)
-            None if main_home => Plan::Direct { path: self.state_dir.join("agents").join(&id).join("home").to_string_lossy().to_string(), init: true },
+            None if main_home => {
+                let home = self.state_dir.join("agents").join(&id).join("home");
+                if let Err(e) = std::fs::create_dir_all(&home) {
+                    return Err((format!("cannot create {}: {e}", home.display()), reply));
+                }
+                Plan::Direct { path: home.to_string_lossy().to_string(), init: true }
+            }
             // no project and no parent: a brand-new project folder
             None => Plan::Fresh { projects_dir: self.projects_dir.clone(), title: t, id: id.clone() },
             Some(source) => {
                 let path = std::path::Path::new(&self.default_cwd).join(&source).to_string_lossy().to_string();
                 let p = std::path::Path::new(&path);
-                // Always a worktree of an existing project. Only a folder named explicitly
-                // that is missing or empty is used directly: it becomes this agent's new project.
+                // A worktree of a git project. A folder named explicitly that is empty is used
+                // directly and becomes this agent's new project; a missing one is an error; a
+                // folder of files outside git is used as it is (B30, B31).
                 let empty = !p.exists() || std::fs::read_dir(p).map(|mut d| d.next().is_none()).unwrap_or(false);
-                if explicit && empty {
+                if workdir::is_workspace(&path) {
+                    // a folder of projects (not a repo itself): used as it is, like the main bot's home
+                    Plan::Direct { path, init: false }
+                } else if explicit && !p.exists() {
+                    // never made on the fly (B30): a typo would become a new project
+                    return Err((format!("no such folder: {path} (create it first, or leave the folder empty for a new project)"), reply));
+                } else if p.is_dir() && !empty && !workdir::in_repo(&path) {
+                    // a folder of the user's files outside git: the agent (or child) works in
+                    // it directly, never git init-ed and with no worktree; agents share it (B31)
+                    plain = true;
+                    Plan::Direct { path, init: false }
+                } else if explicit && empty {
                     if let Some(o) = self.folder_owner(&path, &id) {
                         let e = format!("{path} is in use by {} ({}); pick another folder", o.title, o.id);
                         return Err((e, reply));
@@ -170,6 +191,7 @@ impl Manager {
             profile,
             reply,
             reserved,
+            plain,
         };
         let tx = self.spawn_tx.clone();
         tokio::task::spawn_blocking(move || {
@@ -249,6 +271,10 @@ impl Manager {
         if placed {
             self.store.mark_dirty();
             self.emit_layout();
+        }
+        if req.plain {
+            let text = format!("Working directly in {}: it is not a git repository, so there is no worktree or branch (nothing was git-initialised), and other agents may work in it too.", n.cwd);
+            self.record(&id, json!({"kind": "status", "text": text}));
         }
         self.start(&id, false);
         match req.reply {

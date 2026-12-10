@@ -168,9 +168,9 @@ describe("console over websocket", () => {
     expect(decided.event.status).toBe("allowed");
     expect(decided.event.by).toBe("always");
 
-    // the allowed Bash tool runs
-    const bash = await c.wait((m) => m.type === "event" && m.node === "a1" && m.event.kind === "tool_call" && m.event.name === "Bash");
-    await c.wait((m) => m.type === "update" && m.node === "a1" && m.event.seq === bash.event.seq && m.event.status === "done");
+    // the allowed Bash tool runs (the Rust console announces the call before its card, so
+    // only its finishing update is sure to come after the decision)
+    await c.wait((m) => m.type === "update" && m.node === "a1" && m.event.kind === "tool_call" && m.event.name === "Bash" && m.event.status === "done");
 
     // subagent: a read-only child node with its own events
     const subTree = await c.wait((m) => m.type === "tree" && m.tree.some((n: any) => n.readonly));
@@ -229,7 +229,7 @@ describe("console over websocket", () => {
     expect(queued.node.queue).toEqual(["second", "third"]);
     c.send({ op: "interrupt", node: id });
     const stop = await c.wait((m) => m.type === "event" && m.node === id && m.event.kind === "stop");
-    expect(stop.event.reason).toBe("interrupted");
+    expect(stop.event.reason).toBe("stopped");
     const user2 = await c.wait((m) => m.type === "event" && m.node === id && m.event.kind === "user" && m.event.text === "second\n\nthird");
     expect(user2).toBeTruthy();
     await c.wait((m) => m.type === "event" && m.node === id && m.event.kind === "stop" && m.event.seq > stop.event.seq);

@@ -64,7 +64,7 @@ export function dropView(id: string) {
 
 // ---------- history search (FTS5 on the server, same path as the history_search tool) ----------
 const [searchOpen, setSearchOpen] = createSignal(false);
-const KIND_LABEL: Record<string, string> = { user: "you", text: "agent", thinking: "thinking", tool_call: "tool", compaction: "summary", question: "question", error: "error" };
+const KIND_LABEL: Record<string, string> = { user: "you", text: "agent", thinking: "thinking", tool_call: "tool", compaction: "summary", question: "question", error: "error", child_report: "child report", routine_report: "routine report" };
 const when = (ms: number) => new Date(ms).toLocaleString([], { dateStyle: "short", timeStyle: "short" });
 
 /** A snippet with «matches» as <mark>. */

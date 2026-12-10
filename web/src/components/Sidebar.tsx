@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createRoot, createSelector, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
-import { archivedOpen, connected, current, engineLabel, layout, openNode, send, setArchivedOpen, tree, turn, unread, userName } from "../store";
+import { archivedOpen, connected, current, engineLabel, layout, openNode, routines, send, setArchivedOpen, tree, turn, unread, userName } from "../store";
 import { orderBy, stepAgent, stepSection } from "../sections";
 import type { Section, TreeNode } from "../types";
 import { confirmDialog, openNewDialog, openSettings } from "./Dialogs";
@@ -8,6 +8,7 @@ import { beginDrag, dragging, hoverSection, line } from "./dnd";
 import { Icon, stripeColor, type IconName } from "./icons";
 import { AgentAvatar, avatarOf, UserAvatar } from "./Profile";
 import { openPalette } from "./Palette";
+import { nextLine } from "../routines";
 
 // parent id -> child ids, in server order. Recomputed only when the tree's shape changes,
 // not when a node's status or title changes.
@@ -431,6 +432,7 @@ function dotClass(n: TreeNode) {
 
 function NodeRow(p: { id: string; depth: number }) {
   const n = () => tree.nodes[p.id] ?? GHOST;
+  const ownRoutines = () => routines().filter((r) => r.owner === p.id && r.enabled);
   const hasKids = () => !!byParent().get(p.id)?.length;
   let row!: HTMLDivElement;
   const menuHere = () => {
@@ -489,6 +491,15 @@ function NodeRow(p: { id: string; depth: number }) {
       <Show when={n().routine}>
         <span class="routine-mark" title="A routine run">
           <Icon name="repeat" />
+        </span>
+      </Show>
+      <Show when={!n().archived && ownRoutines().length}>
+        <span
+          class={"owns-routines" + (ownRoutines().some((r) => r.waiting) ? " needs-you" : "")}
+          title={ownRoutines().map((r) => (r.waiting ? `${r.name}: needs you since ${r.waiting.since_text} (${r.waiting.what})` : `${r.name}: ${nextLine(r)}`)).join("\n")}
+        >
+          <Icon name="repeat" />
+          {ownRoutines().some((r) => r.waiting) ? "needs you" : ownRoutines().length > 1 ? `${ownRoutines().length} routines` : "routine"}
         </span>
       </Show>
       <Show when={n().readonly}>

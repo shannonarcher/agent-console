@@ -377,7 +377,10 @@ impl Manager {
                 if hard && decision != "deny" {
                     return Err("this request is on the hard-deny list; only the user can allow it, in the console".into());
                 }
-                self.approve(&id, &req, &decision, s("message"));
+                // a bot's "no" is the bot's, not the user's
+                let who = caller.and_then(|c| self.store.get(c)).map(|c| format!("The agent \"{}\"", c.title)).unwrap_or_else(|| "A supervising agent".into());
+                let message = s("message").or_else(|| (decision == "deny").then(|| format!("{who} denied this request on the user's behalf. Do not retry it.")));
+                self.approve(&id, &req, &decision, message)?;
                 Ok(json!({"ok": true}))
             }
             "routine_create" | "routine_update" | "routine_pause" | "routine_resume" | "routine_delete" | "routine_list" | "routine_run" => self.routine_call(caller, tool, args),

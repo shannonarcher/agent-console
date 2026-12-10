@@ -17,6 +17,8 @@ pub struct Config {
     pub grok_bin: Option<String>,
     pub engines: Vec<String>,
     pub mock_step_ms: u64,
+    /// Length of a routine watch "minute" (tests shorten it).
+    pub watch_minute_ms: u64,
     pub mcp_max_agents: usize,
     pub mcp_max_depth: usize,
     /// Compact an agent's working context after a turn that ends at or above this share of its window (CONTEXT_COMPACT_PCT, default 75).
@@ -36,8 +38,9 @@ pub struct Config {
     pub host_idle_exit_secs: u64,
     /// Web server: push reload hints to browsers when files in static/ change.
     pub watch_static: bool,
-    /// A routine run whose approval or question card waits this long is stopped and marked
-    /// failed (ROUTINE_CARD_TIMEOUT_MINUTES; 0, the default, waits for the user).
+    /// A routine run whose approval card waits this long is stopped and marked failed
+    /// (ROUTINE_CARD_TIMEOUT_MINUTES, default 10; 0 waits for the user). A routine can set
+    /// its own (`card_timeout_minutes`).
     pub routine_card_timeout_mins: f64,
     /// Check engine logins and connectors on start and this often (HEALTH_CHECK_MINUTES,
     /// default 60; 0 turns the checks off).
@@ -86,6 +89,7 @@ impl Config {
             claude_bin: env::var("CLAUDE_BIN").ok().filter(|s| !s.is_empty()),
             grok_bin: env::var("GROK_BIN").ok().filter(|s| !s.is_empty()),
             engines,
+            watch_minute_ms: env::var("ROUTINE_WATCH_MINUTE_MS").ok().and_then(|p| p.parse().ok()).unwrap_or(60_000),
             mock_step_ms: env::var("MOCK_STEP_MS").ok().and_then(|p| p.parse().ok()).unwrap_or(25),
             mcp_max_agents: env::var("MCP_MAX_AGENTS").ok().and_then(|p| p.parse().ok()).unwrap_or(usize::MAX),
             mcp_max_depth: env::var("MCP_MAX_DEPTH").ok().and_then(|p| p.parse().ok()).unwrap_or(usize::MAX),
@@ -99,7 +103,7 @@ impl Config {
             host_idle_exit_secs: env::var("HOST_IDLE_EXIT_SECS").ok().and_then(|p| p.parse().ok()).unwrap_or(0),
             watch_static: env::var("WATCH_STATIC").map(|v| v != "0" && v != "false").unwrap_or(true),
             health_check_mins: env::var("HEALTH_CHECK_MINUTES").ok().and_then(|p| p.parse().ok()).unwrap_or(60),
-            routine_card_timeout_mins: env::var("ROUTINE_CARD_TIMEOUT_MINUTES").ok().and_then(|p| p.parse().ok()).filter(|m: &f64| *m > 0.0).unwrap_or(0.0),
+            routine_card_timeout_mins: env::var("ROUTINE_CARD_TIMEOUT_MINUTES").ok().and_then(|p| p.parse().ok()).filter(|m: &f64| *m >= 0.0).unwrap_or(10.0),
             auto_archive_tick_secs: env::var("AUTO_ARCHIVE_TICK_SECS").ok().and_then(|p| p.parse().ok()).filter(|p: &u64| *p > 0).unwrap_or(60),
             update_repo: env::var("UPDATE_REPO").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| crate::updater::DEFAULT_REPO.into()),
             update_base: env::var("UPDATE_BASE_URL").ok().filter(|s| !s.is_empty()),

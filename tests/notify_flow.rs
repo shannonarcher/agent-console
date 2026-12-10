@@ -96,3 +96,27 @@ async fn webhook_notifications() {
     ui.wait("nothing on", |m| m["type"] == "error" && m["request_id"] == "off").await;
     post_status(&srv.base, "/admin/shutdown", &[("x-console-admin", "1"), ("x-console-scope", "all")], "").await;
 }
+
+/// B34: a failed daily update check shows in the console's update status, never as a card
+/// in an agent's chat.
+#[tokio::test]
+async fn a_failed_update_check_stays_out_of_chats() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("agents").join("a1").join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        dir.path().join("tree.json"),
+        json!({"nodes": [{"id": "a1", "parent": null, "title": "Main", "engine": "mock", "model": "mock-1", "effort": "high", "perm_mode": "auto", "cwd": home, "main": true}], "nextAgent": 2, "nextSub": 1}).to_string(),
+    )
+    .unwrap();
+    // nothing listens on port 9: the check that is due at startup fails
+    let srv = start_server_env(dir.path(), "1", &[("UPDATE_BASE_URL", "http://127.0.0.1:9/none")]).await;
+    let mut ui = Browser::connect(&srv.base).await;
+    ui.wait("hello", |m| m["type"] == "hello").await;
+    let st = ui.wait("check failed", |m| m["type"] == "update_status" && m["status"] == "error").await;
+    assert!(st["message"].as_str().unwrap().contains("check failed"), "{st}");
+    ui.drain_for(std::time::Duration::from_millis(1000)).await;
+    assert!(ui.seen(|m| ev(m, "a1", "update")).is_empty(), "no update card in Main's chat");
+    let main = call(&srv, None, "read_transcript", json!({"node": "a1"})).await.unwrap();
+    assert!(!main.to_string().contains("update check failed"), "{main}");
+}
