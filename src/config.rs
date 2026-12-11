@@ -15,6 +15,8 @@ pub struct Config {
     pub projects_dir: PathBuf,
     pub claude_bin: Option<String>,
     pub grok_bin: Option<String>,
+    /// The omp CLI (OMP_BIN; default: %LOCALAPPDATA%\omp\omp.exe, ~/.bun/bin, PATH).
+    pub omp_bin: Option<String>,
     pub engines: Vec<String>,
     pub mock_step_ms: u64,
     /// Length of a routine watch "minute" (tests shorten it).
@@ -69,7 +71,7 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(|_| default_static_dir(&cwd));
         let engines: Vec<String> = env::var("ENGINES")
-            .unwrap_or_else(|_| "claude,grok,mock".into())
+            .unwrap_or_else(|_| "claude,grok,omp,mock".into())
             .split(',')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -88,6 +90,7 @@ impl Config {
             }),
             claude_bin: env::var("CLAUDE_BIN").ok().filter(|s| !s.is_empty()),
             grok_bin: env::var("GROK_BIN").ok().filter(|s| !s.is_empty()),
+            omp_bin: env::var("OMP_BIN").ok().filter(|s| !s.is_empty()),
             engines,
             watch_minute_ms: env::var("ROUTINE_WATCH_MINUTE_MS").ok().and_then(|p| p.parse().ok()).unwrap_or(60_000),
             mock_step_ms: env::var("MOCK_STEP_MS").ok().and_then(|p| p.parse().ok()).unwrap_or(25),

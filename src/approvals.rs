@@ -91,6 +91,8 @@ pub fn request_text(input: &Value) -> RequestText {
             paths.push(p.to_string());
         }
     }
+    // a patch's text (omp's hashline edit) is checked with the paths
+    let patch = input.get("patch").and_then(|v| v.as_str()).unwrap_or("").to_string();
     if let Some(arr) = input.get("paths").and_then(|v| v.as_array()) {
         for p in arr {
             if let Some(s) = p.as_str() {
@@ -102,6 +104,10 @@ pub fn request_text(input: &Value) -> RequestText {
     for p in &paths {
         all.push('\n');
         all.push_str(p);
+    }
+    if !patch.is_empty() {
+        all.push('\n');
+        all.push_str(&patch);
     }
     RequestText { command, paths, all }
 }
@@ -120,7 +126,9 @@ re!(GIT_PUSH, r"\bgit\s+push\b");
 re!(PR_MERGE, r"\bgh\s+pr\s+merge\b");
 re!(KILL, r"(?i)\b(kill|pkill|killall|taskkill|Stop-Process)\b");
 re!(PRINTENV, r"(?i)\b(printenv|Get-ChildItem\s+env:|dir\s+env:)\b|(^|[;&|]\s*)env\s*($|[;&|])");
-re!(DOT_DIRS, r#"(?i)(^|[\\/~])\.(grok|claude)([\\/\s"');|&]|$)"#);
+// ~/.grok, ~/.claude, ~/.omp, and the console's own omp agent folders (state/omp/agents/...,
+// which hold an omp agent's approval policy)
+re!(DOT_DIRS, r#"(?i)(^|[\\/~])\.(grok|claude|omp)([\\/\s"');|&]|$)|[\\/]omp[\\/]agents([\\/]|$)"#);
 re!(TOOL_RESULTS, r#"(?i)(^|[\\/~])\.claude[\\/]projects[\\/][^\\/\s"']+[\\/]tool-results([\\/\s"')]|$)"#);
 re!(PARENT_DIR, r#"(^|[\\/\s"'])\.\.([\\/\s"']|$)"#);
 re!(REDIRECT, r"(?:^|[^<>&\d])\d*&?>>?\|?\s*([^\s;&|<>()]+)");
@@ -178,7 +186,7 @@ pub fn hard_deny_reason(r: &ToolRequest) -> Option<&'static str> {
         _ => false,
     };
     if dot_dir_write {
-        return Some("writes under ~/.grok or ~/.claude");
+        return Some("writes under ~/.grok, ~/.claude or ~/.omp");
     }
     None
 }
@@ -513,14 +521,25 @@ mod tests {
         let v = json!({"command": "bun run env-check"});
         assert_eq!(hard_deny_reason(&req("Bash", "execute", &v)), None);
         let w = json!({"file_path": "C:/Users/x/.claude/settings.json"});
-        assert_eq!(hard_deny_reason(&req("Write", "edit", &w)), Some("writes under ~/.grok or ~/.claude"));
+        assert_eq!(hard_deny_reason(&req("Write", "edit", &w)), Some("writes under ~/.grok, ~/.claude or ~/.omp"));
         let c = json!({"command": "cat ~/.claude/settings.json"});
         assert_eq!(hard_deny_reason(&req("Bash", "execute", &c)), None);
+        // omp: its home folder and the console's omp agent folders (their approval policy)
+        let w = json!({"path": "C:/Users/x/.omp/agent/config.yml", "content": "x"});
+        assert_eq!(hard_deny_reason(&req("write", "edit", &w)), Some("writes under ~/.grok, ~/.claude or ~/.omp"));
+        let w = json!({"path": "/srv/console/state/omp/agents/a3/policy.yml", "content": "x"});
+        assert_eq!(hard_deny_reason(&req("write", "edit", &w)), Some("writes under ~/.grok, ~/.claude or ~/.omp"));
+        let c = json!({"command": "echo 'tools: {}' > ~/.omp/agent/config.yml"});
+        assert_eq!(hard_deny_reason(&req("bash", "execute", &c)), Some("writes under ~/.grok, ~/.claude or ~/.omp"));
+        let c = json!({"command": "cat ~/.omp/agent/models.yml"});
+        assert_eq!(hard_deny_reason(&req("bash", "execute", &c)), None);
+        let w = json!({"path": "src/omp.rs", "content": "x"});
+        assert_eq!(hard_deny_reason(&req("write", "edit", &w)), None);
     }
 
     #[test]
     fn dot_dir_reads_and_writes() {
-        const W: Option<&str> = Some("writes under ~/.grok or ~/.claude");
+        const W: Option<&str> = Some("writes under ~/.grok, ~/.claude or ~/.omp");
         let tr = "~/.claude/projects/C--Users-x-proj/tool-results/mcp-linear-1765.txt";
         // reads, including an interpreter parsing saved tool results (#14)
         for cmd in [

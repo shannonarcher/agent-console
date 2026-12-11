@@ -4,7 +4,7 @@ import { createSignal, For, Show } from "solid-js";
 import { accentWarn, appliedTheme, engines, expectNewAgent, health, notifySettings, send, setTheme, setUserName, theme, tree, userName } from "../store";
 import { ago } from "../routines";
 import { swatchColor, THEMES } from "../themes";
-import type { Avatar } from "../types";
+import type { Avatar, EngineInfo } from "../types";
 import { AvatarPicker, rulesOf } from "./Profile";
 import { UpdatesSection } from "./Updates";
 import { Icon } from "./icons";
@@ -157,6 +157,72 @@ function computeSwatches() {
   return out;
 }
 
+/** Settings > Engines > omp: provider keys (kept on the host, never shown again), the default
+ * model and extra models. Custom providers live in state/omp/settings.json (README). */
+function OmpSettingsPanel(props: { e: EngineInfo }) {
+  const s = () => props.e.settings!;
+  const save = (settings: Record<string, unknown>) => send({ op: "engine_settings", engine: "omp", settings });
+  const keyed = () => s().providers.filter((p) => p.key_env);
+  return (
+    <div class="omp-settings">
+      <For each={keyed()}>
+        {(p) => {
+          let inp!: HTMLInputElement;
+          const setKey = () => {
+            const v = inp.value.trim();
+            if (!v) return;
+            save({ provider: p.id, key: v });
+            inp.value = "";
+          };
+          return (
+            <label class="set-row" data-provider={p.id}>
+              <span class="set-text">
+                <span class="set-label">{p.label} key</span>
+                <span class="hint">
+                  {p.key_source === "settings" ? "saved in Settings" : p.key_source === "env" ? `from ${p.key_env}` : `not set: paste one here, or set ${p.key_env} where the console starts`}
+                </span>
+              </span>
+              <input
+                type="password"
+                ref={inp}
+                class="omp-key"
+                autocomplete="off"
+                placeholder={p.key_set ? "••••••••" : "paste a key"}
+                onKeyDown={(ev) => ev.key === "Enter" && (ev.preventDefault(), setKey())}
+              />
+              <button type="button" class="btn small" onClick={setKey}>
+                Save
+              </button>
+              <Show when={p.key_source === "settings"}>
+                <button type="button" class="btn small" onClick={() => save({ provider: p.id, key: "" })}>
+                  Remove
+                </button>
+              </Show>
+            </label>
+          );
+        }}
+      </For>
+      <label class="set-row">
+        <span class="set-text">
+          <span class="set-label">Default omp model</span>
+          <span class="hint">provider/model, e.g. vercel/anthropic/claude-sonnet-5.5</span>
+        </span>
+        <input type="text" class="omp-default" value={s().default_model} list="omp-models" onChange={(ev) => save({ default_model: ev.currentTarget.value })} />
+        <datalist id="omp-models">
+          <For each={props.e.models}>{(m) => <option value={m} />}</For>
+        </datalist>
+      </label>
+      <label class="set-row">
+        <span class="set-text">
+          <span class="set-label">Extra omp models</span>
+          <span class="hint">one per line, e.g. vercel/xai/grok-4.7: any model the provider serves</span>
+        </span>
+        <textarea class="omp-models" rows="3" value={s().models.join("\n")} onChange={(ev) => save({ models: ev.currentTarget.value })} />
+      </label>
+    </div>
+  );
+}
+
 /** Settings > Engines: each engine CLI's login and connectors (checked on start and hourly). */
 function EngineHealthList() {
   const list = () => engines().filter((e) => e.name !== "mock");
@@ -211,6 +277,9 @@ function EngineHealthList() {
             </Show>
             <Show when={of(e.name)}>
               <div class="hint">{`checked ${ago(of(e.name)!.checked)}`}</div>
+            </Show>
+            <Show when={e.name === "omp" && e.settings}>
+              <OmpSettingsPanel e={e} />
             </Show>
           </div>
         )}

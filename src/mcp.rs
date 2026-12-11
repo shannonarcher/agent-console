@@ -61,6 +61,11 @@ fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
     json!({"name": name, "description": desc, "inputSchema": {"type": "object", "properties": props, "required": required}})
 }
 
+/// The names of the console's MCP tools.
+pub fn tool_names() -> Vec<String> {
+    tools().as_array().map(|a| a.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
 fn tools() -> Value {
     let node = json!({"type": "string", "description": "Agent id, e.g. a3"});
     let s = |d: &str| json!({"type": "string", "description": d});
@@ -96,7 +101,7 @@ fn tools() -> Value {
             json!({
                 "prompt": s("First message for the agent"),
                 "title": s("Tab title"),
-                "engine": {"type": "string", "enum": ["claude", "grok", "mock"], "description": "Defaults to the caller's engine"},
+                "engine": {"type": "string", "enum": ["claude", "grok", "omp", "mock"], "description": "Defaults to the caller's engine"},
                 "model": s("Model name, engine specific"),
                 "effort": {"type": "string", "enum": ["low", "medium", "high"]},
                 "cwd": s("Project folder. The agent works in its own git worktree of it (default: the parent's folder; none and no parent: a new project folder). A missing or empty folder is used directly"),

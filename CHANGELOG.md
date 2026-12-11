@@ -3,6 +3,40 @@
 All notable changes to Agent Console. Nightly builds are tagged `nightly-v<version>`
 on the `nightly` branch.
 
+## [0.1.18] - 2026-12-11 (nightly)
+
+A new engine: **omp** ([Oh My Pi](https://github.com/can1357/oh-my-pi)), with configurable model
+providers and the Vercel AI Gateway built in.
+
+### Added
+- **omp engine.** Pick "omp (Oh My Pi)" in the New dialog. Each agent runs `omp --mode rpc` with
+  approvals always asked over RPC (never `--yolo`) and extensions off; the console's cards, ask
+  rules and auto mode answer them like Claude's. The console's own tools (spawn, list, steer
+  agents, tasks, history) work inside omp, registered before the first prompt. Agents resume by
+  omp session id; a failed resume falls back to resending the working context.
+- **Model providers.** A model is `provider/model`. Built in: `vercel`, the Vercel AI Gateway
+  (OpenAI-compatible, `https://ai-gateway.vercel.sh/v1`), defaulting to
+  `vercel/anthropic/claude-sonnet-5.5`, with Opus 5.5, Haiku 5.5, GPT-5.5 and Gemini 3.8 Flash
+  listed; any other gateway model works as `vercel/<creator>/<model>`. More OpenAI-compatible
+  providers (a local LM Studio, another gateway) and omp's own providers can be added in
+  `state/omp/settings.json`.
+- **Settings > Engines > omp.** Paste the AI Gateway key (kept on the host in
+  `state/omp/keys.json`, never shown again), or set `AI_GATEWAY_API_KEY` where the console
+  starts; set the default omp model and extra models. Engine health shows where the key comes
+  from, or that it is missing.
+
+### Security
+- omp's own `task` subagents stay on, but they run headless and never reach the console's
+  approval cards, so the console's omp policy marks every tool that writes or runs as "prompt":
+  a subagent's write or command is refused, while the main session still asks you. Reads,
+  searches and the subagent's report work.
+- Provider keys in the console's environment are removed from omp processes; only the agent's
+  own provider key is passed in. Writes under `~/.omp` and the console's per-agent omp folders
+  are hard-denied, like `~/.claude` and `~/.grok`.
+
+### Fixed
+- Health shows a keyless OpenAI-compatible provider (e.g. a local server) as ready.
+
 ## [0.1.17] - 2026-12-10 (nightly)
 
 A reliability release, from running the console hard for a week: ~50 fixes found by dogfooding

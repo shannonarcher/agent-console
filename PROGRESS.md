@@ -367,6 +367,54 @@ expiry today, so that warning shows only if a CLI reports one; the grok CLI repo
 its login nor its connectors, which the panel says. Tests: `src/health.rs`,
 `tests/health_flow.rs` (a stand-in `claude` CLI).
 
+## omp engine (Oh My Pi) and model providers
+
+`omp` ([Oh My Pi](https://github.com/can1357/oh-my-pi), 19.4) is a third real engine, next
+to claude and grok. Each agent runs `omp --mode rpc` (JSON lines over stdio) with
+`--approval-mode always-ask --no-extensions --no-title`, never `--yolo`. `src/engines/omp.rs`
+is the driver, `src/engines/omp_config.rs` the providers and models.
+
+**Providers.** A model is `provider/model`. Built in: `vercel`, the Vercel AI Gateway
+(OpenAI-compatible, `https://ai-gateway.vercel.sh/v1`), with `vercel/anthropic/claude-sonnet-5.5`
+(the default), `opus-5.5`, `haiku-5.5`, `openai/gpt-5.5` and `google/gemini-3.8-flash`; any
+other model the gateway serves works as `vercel/<creator>/<model>` (add it under "Extra omp
+models"). More providers go in `state/omp/settings.json` (`providers`: `{id, label, kind:
+"openai", base_url, key_env?, api?, headers?, models: [{id, context_window, max_tokens}]}`, or
+`kind: "omp"` with `omp_provider` for one of omp's own providers). The console writes them into
+the agent's omp `models.yml` as `ac-<id>`, so they never shadow omp's built-ins; a model whose
+prefix is not a console provider goes to omp unchanged. A keyless OpenAI-compatible endpoint
+(LM Studio, a local proxy) is written with `auth: "none"`.
+
+**Keys.** The gateway key comes from Settings > Engines (saved in `state/omp/keys.json`, 0600,
+never sent back to the browser) or `AI_GATEWAY_API_KEY` in the console's environment
+(Settings wins). Every provider key is scrubbed from omp's environment (`ENGINE_ENV_UNSET`
+default for omp) and only the agent's own provider key is passed back in. Health shows
+"key from Settings" / "key from AI_GATEWAY_API_KEY", or "has no provider key". A start without
+a key fails with how to add one.
+
+**Per-agent omp folder.** `state/omp/agents/<node>/agent` is the agent's `PI_CODING_AGENT_DIR`:
+`models.yml`, `config.yml` (the approval policy), `mcp.json` (the console's MCP server with the
+agent's node id; project MCP configs off; `mcp.startupTimeoutMs` 10 s so the console's tools are
+registered before the first prompt) and omp's session files. Writes under `~/.omp` and
+`state/omp/agents` are hard-denied, like `~/.claude` and `~/.grok`. Resume is
+`--resume <session_id>`; a failed resume takes the usual resend-context path.
+
+**Approvals.** omp asks over RPC (`extension_ui_request` select: Approve / Deny); the driver
+matches the dialog to the tool call and the console's cards and rules answer it. omp's own
+`task` subagents stay on (the console manages only its own agents and child sessions; what a
+harness does inside is its business), but they run headless with omp's yolo mode, which never
+reaches RPC. So the policy sets `tools.approval.<tool>: prompt` for every tool that writes or
+runs (bash, edit, write, eval, task, browser, ...) and for the console's MCP tools: the main
+session still gets a card, and a subagent's call is refused ("requires approval but no
+interactive UI available"). Verified in `tests/omp_flow.rs`: the subagent's bash does not run.
+Reads, searches and the subagent's report still work. A `task` call itself is a card in ask
+mode (tool kind "other", not a console delegation).
+
+**Tests.** `src/engines/omp.rs` (the driver against recorded RPC frames),
+`src/engines/omp_config.rs`, `src/health.rs`, `tests/omp_flow.rs` (a real omp against a
+scripted fake OpenAI server: a card, the console's MCP tools, a subagent refused, resume, no
+key; skipped when no omp binary is found, `OMP_TEST_BIN` to point at one).
+
 ## Notifications
 
 Optional, off by default (Settings > Notifications, `{op:"notify_save",settings}`; saved in

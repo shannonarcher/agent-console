@@ -297,7 +297,7 @@ impl Manager {
     }
 
     pub(super) fn has_console_tools(&self, engine: &str) -> bool {
-        self.mcp.is_some() && engine == "claude"
+        self.mcp.is_some() && (engine == "claude" || engine == "omp")
     }
 
     /// The compaction number the working context is built from (0: none yet).

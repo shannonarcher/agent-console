@@ -55,8 +55,12 @@ impl EngineHealth {
         let label = crate::engines::Registry::label(&self.engine);
         let mut out = vec![];
         if self.logged_in == Some(false) {
-            let how = if self.engine == "claude" { "run `claude auth login`" } else { "run `grok login`" };
-            out.push(format!("{label} is not signed in: {how}"));
+            if self.engine == "omp" {
+                out.push(format!("{label} has no provider key: add it in Settings > Engines, or set {}", self.method.as_deref().unwrap_or("the provider's key variable")));
+            } else {
+                let how = if self.engine == "claude" { "run `claude auth login`" } else { "run `grok login`" };
+                out.push(format!("{label} is not signed in: {how}"));
+            }
         }
         if let Some(e) = self.expires {
             if e <= now {
@@ -179,11 +183,54 @@ pub async fn check(engine: &str, bin: Option<String>, dir: PathBuf) -> EngineHea
                 Err(e) => h.note = Some(format!("connectors not checked: `claude mcp list` failed: {e}")),
             }
         }
+        "omp" => {
+            // the key of the default model's provider (Settings, else the console's environment)
+            let state_dir = dir.parent().map(Path::to_path_buf).unwrap_or_else(|| dir.clone());
+            omp_key_health(&mut h, &crate::engines::omp_config::OmpConfig::load(&state_dir), |n| std::env::var(n).ok());
+            match run(&bin, &["--version"], &dir, engine, Duration::from_secs(30)).await {
+                Ok(out) => {
+                    let v = out.trim().to_string();
+                    h.note = Some(match h.note.take() {
+                        Some(n) => format!("{v}; {n}"),
+                        None => v,
+                    });
+                }
+                Err(e) => h.error = Some(format!("`omp --version` failed: {e}")),
+            }
+        }
         _ => {
             h.note = Some("the grok CLI does not report its login state or connector health; sessions show errors if a sign-in is needed".into());
         }
     }
     h
+}
+
+/// omp has no login of its own here: "signed in" means the default model's provider has a key.
+fn omp_key_health(h: &mut EngineHealth, cfg: &crate::engines::omp_config::OmpConfig, env: impl Fn(&str) -> Option<String>) {
+    let model = cfg.default_model();
+    match cfg.resolve(&model).provider {
+        Some(p) if p.needs_key() => {
+            let label = if p.label.is_empty() { p.id.clone() } else { p.label.clone() };
+            match cfg.key(&p, env) {
+                Some((_, src)) => {
+                    h.logged_in = Some(true);
+                    h.account = Some(label);
+                    h.method = Some(if src == "settings" { "key from Settings".into() } else { format!("key from {}", p.key_env.clone().unwrap_or_default()) });
+                }
+                None => {
+                    h.logged_in = Some(false);
+                    h.method = p.key_env.clone();
+                    h.note = Some(format!("{label} needs a key for {model}"));
+                }
+            }
+        }
+        Some(p) if p.kind == crate::engines::omp_config::ProviderKind::Openai => {
+            h.logged_in = Some(true);
+            h.account = Some(if p.label.is_empty() { p.id.clone() } else { p.label.clone() });
+            h.method = Some("no key needed".into());
+        }
+        _ => h.note = Some(format!("{model} uses omp's own provider setup")),
+    }
 }
 
 async fn run(bin: &str, args: &[&str], dir: &Path, engine: &str, timeout: Duration) -> Result<String, String> {
@@ -205,6 +252,20 @@ async fn run(bin: &str, args: &[&str], dir: &Path, engine: &str, timeout: Durati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omp_key() {
+        let cfg = crate::engines::omp_config::OmpConfig::default();
+        let mut h = EngineHealth { engine: "omp".into(), ..Default::default() };
+        omp_key_health(&mut h, &cfg, |_| None);
+        assert_eq!(h.logged_in, Some(false));
+        let p = h.problems(1000);
+        assert!(p.len() == 1 && p[0].contains("Settings > Engines") && p[0].contains("AI_GATEWAY_API_KEY"), "{p:?}");
+        let mut h = EngineHealth { engine: "omp".into(), ..Default::default() };
+        omp_key_health(&mut h, &cfg, |n| (n == "AI_GATEWAY_API_KEY").then(|| "k".into()));
+        assert_eq!((h.logged_in, h.method.as_deref()), (Some(true), Some("key from AI_GATEWAY_API_KEY")));
+        assert!(h.problems(1000).is_empty());
+    }
 
     #[test]
     fn claude_auth() {

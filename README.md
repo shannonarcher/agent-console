@@ -28,10 +28,11 @@ chat. Children report up the tree, you can step into any of them, and a **routin
 - Engine health in Settings: whether each CLI is signed in and which connectors need a
   sign-in, checked hourly, with a notification (when on) when something needs you.
 - Durable history and compaction, so agents keep their context across long sessions.
-- Engines: Claude Code (default), Grok, and a mock engine for tests (no keys needed).
+- Engines: Claude Code (default), Grok, omp (Oh My Pi, any model through the Vercel AI
+  Gateway or another provider), and a mock engine for tests (no keys needed).
 - Backend in Rust (tokio + axum); UI in Solid + TypeScript.
 
-No API keys are used or stored by the console. The Claude and Grok CLIs run as child
+The console stores no API keys except one you give it for omp (below). The Claude and Grok CLIs run as child
 processes with their own logins: provider key and endpoint variables in the shell that
 starts the console (`ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `XAI_API_KEY`, ...) are removed
 from engine processes, and the New dialog warns when one is set. `ENGINE_ENV_UNSET` changes
@@ -127,10 +128,44 @@ bun run e2e        # Playwright suite, only ever inside a locked-down Docker con
 
 Environment variables: `PORT` (4810), `HOST` (127.0.0.1), `STATE_DIR` (`state/`),
 `STATIC_DIR`, `AGENT_CWD` (default working directory for new agents), `ENGINES`
-(`claude,grok,mock`), `CLAUDE_BIN`, `GROK_BIN`, `ENGINE_ENV_UNSET` (variables removed from engine processes; see
+(`claude,grok,omp,mock`), `CLAUDE_BIN`, `GROK_BIN`, `OMP_BIN`, `AI_GATEWAY_API_KEY`, `ENGINE_ENV_UNSET` (variables removed from engine processes; see
 below), `IDLE_MINUTES`, `RUST_LOG`. See
 [PROGRESS.md](PROGRESS.md) for the full list and for design notes on the engine host,
 reconnect protocol, routines and context compaction.
+
+### The omp engine and the Vercel AI Gateway
+
+[omp (Oh My Pi)](https://github.com/can1357/oh-my-pi) is an open coding agent that talks to many
+model providers. To use it:
+
+1. Install it: `bun install -g @oh-my-pi/pi-coding-agent` (the console finds it in
+   `~/.bun/bin`, `%LOCALAPPDATA%\omp`, `~/.local/bin` or on `PATH`; `OMP_BIN` points at it
+   explicitly).
+2. Add a [Vercel AI Gateway](https://vercel.com/docs/ai-gateway) API key: Settings > Engines >
+   omp ("Vercel AI Gateway key"), or `AI_GATEWAY_API_KEY` in the environment that starts the
+   console. A key saved in Settings stays on your machine (`state/omp/keys.json`) and wins over
+   the variable.
+3. Pick "omp (Oh My Pi)" in the New dialog. Models are `provider/model`; the default is
+   `vercel/anthropic/claude-sonnet-5.5`. Any gateway model works as `vercel/<creator>/<model>`
+   (add favourites under "Extra omp models").
+
+Other OpenAI-compatible providers go in `state/omp/settings.json`:
+
+```json
+{
+  "default_model": "local/qwen3",
+  "providers": [
+    { "id": "local", "label": "LM Studio", "kind": "openai",
+      "base_url": "http://127.0.0.1:1234/v1",
+      "models": [{ "id": "qwen3", "context_window": 32000 }] }
+  ]
+}
+```
+
+Add `"key_env": "MY_PROVIDER_KEY"` for a provider that needs a key (set it in Settings or that
+variable). `"kind": "omp", "omp_provider": "anthropic"` uses one of omp's own providers instead.
+omp's own subagents can read and search but cannot write files or run commands, so every change
+goes through your approval cards. See [PROGRESS.md](PROGRESS.md) for the details.
 
 ### Updates and skills
 

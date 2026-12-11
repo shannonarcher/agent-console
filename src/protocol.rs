@@ -276,6 +276,9 @@ pub struct EngineInfo {
     /// Provider credentials found in the console's environment (removed or in use).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// Engine settings for the Settings dialog (omp: providers, models; never a key).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<serde_json::Value>,
 }
 
 /// Client -> server operations.
@@ -340,6 +343,8 @@ pub enum ClientOp {
     NotifyTest,
     /// Check engine logins and connectors now (health.rs).
     HealthCheck,
+    /// Save an engine's settings (omp: default_model, models, providers, provider + key).
+    EngineSettings { engine: String, settings: Value },
     /// Profiles and memory (agents/profile.rs). `bot_save` / `bot` are the old names.
     #[serde(alias = "bot_save")]
     ProfileSave { node: String, #[serde(alias = "bot")] profile: Option<Profile> },

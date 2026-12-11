@@ -75,7 +75,7 @@ async fn run() -> anyhow::Result<()> {
     let bcast = agent_console::fanout::Fanout::default();
     let link = link::HostLink::start(&cfg, bcast.clone()).await?;
 
-    let mut engines: Vec<String> = cfg.engines.iter().filter(|e| ["claude", "grok"].contains(&e.as_str())).cloned().collect();
+    let mut engines: Vec<String> = cfg.engines.iter().filter(|e| ["claude", "grok", "omp"].contains(&e.as_str())).cloned().collect();
     engines.push("mock".into());
     let mcp_token: Arc<str> = mcp::load_or_create_token(&cfg.state_dir).into();
     let state = server::AppState {

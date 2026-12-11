@@ -271,6 +271,8 @@ impl Manager {
                 enabled: cfg.engines.clone(),
                 claude_bin: cfg.claude_bin.clone(),
                 grok_bin: cfg.grok_bin.clone(),
+                omp_bin: cfg.omp_bin.clone(),
+                state_dir: cfg.state_dir.clone(),
                 mock_step_ms: cfg.mock_step_ms,
             },
             theme,
@@ -440,9 +442,10 @@ impl Manager {
         }
         self.health_at = Some(Instant::now());
         let dir = self.state_dir.join("health");
-        for engine in ["claude", "grok"].into_iter().filter(|e| self.registry.has(e)) {
+        for engine in ["claude", "grok", "omp"].into_iter().filter(|e| self.registry.has(e)) {
             let bin = match engine {
                 "claude" => crate::engines::claude::find_claude(self.registry.claude_bin.as_deref()),
+                "omp" => crate::engines::omp::find_omp(self.registry.omp_bin.as_deref()),
                 _ => crate::engines::grok::find_grok(self.registry.grok_bin.as_deref()),
             };
             self.health_pending += 1;
@@ -749,10 +752,26 @@ impl Manager {
                 if self.health_pending > 0 {
                     return Err("a check is already running".into());
                 }
-                if !["claude", "grok"].iter().any(|e| self.registry.has(e)) {
+                if !["claude", "grok", "omp"].iter().any(|e| self.registry.has(e)) {
                     return Err("no engine CLI to check (only the mock engine is on)".into());
                 }
                 self.start_health();
+            }
+            ClientOp::EngineSettings { engine, settings } => {
+                if engine != "omp" {
+                    return Err(format!("{engine} has no settings here"));
+                }
+                let mut cfg = crate::engines::omp_config::OmpConfig::load(&self.state_dir);
+                cfg.apply(&settings)?;
+                cfg.save(&self.state_dir).map_err(|e| format!("could not save the omp settings: {e}"))?;
+                let hello = self.hello();
+                self.emit(hello);
+                if settings.get("key").is_some() {
+                    // the key decides whether omp is ready: check again now
+                    if self.health_pending == 0 {
+                        self.start_health();
+                    }
+                }
             }
             ClientOp::NotifyTest => {
                 if !self.notify.active() {
@@ -792,8 +811,11 @@ impl Manager {
                 Some(p) => (Some(p), Some(tools::CONSOLE_PROMPT.to_string())),
                 None => (None, None),
             },
+            // omp writes the console's MCP server into the agent's own omp folder (omp.rs)
+            (Some(_), "omp") => (None, Some(tools::CONSOLE_PROMPT.to_string())),
             _ => (None, None),
         };
+        let console_mcp = if n.engine == "omp" { self.mcp.clone().map(|(u, t)| (u.to_string(), t.to_string())) } else { None };
         // The profile: Claude takes it as a system prompt; other engines get it in the
         // working context. Every session also gets the latest summary and the recent
         // turns: the console's history, never the engine's own session store. A resumed
@@ -817,7 +839,7 @@ impl Manager {
         profile.push_str(&format!("\n\n{memory}"));
         let resume = resume && n.session_id.is_some();
         let mut profile_in_context = Some(profile.clone());
-        if n.engine == "claude" {
+        if n.engine == "claude" || n.engine == "omp" {
             system_prompt_append = Some(match system_prompt_append {
                 Some(s) => format!("{s}\n\n{profile}"),
                 None => profile,
@@ -844,6 +866,7 @@ impl Manager {
                 resume_session_id: if resume { n.session_id.clone() } else { None },
                 system_prompt_append,
                 mcp_config,
+                console_mcp,
             },
         );
         let alive = handle.is_alive();

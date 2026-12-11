@@ -4,6 +4,8 @@
 pub mod claude;
 pub mod grok;
 pub mod mock;
+pub mod omp;
+pub mod omp_config;
 pub mod summarize;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -115,6 +117,9 @@ pub struct StartOpts {
     pub system_prompt_append: Option<String>,
     /// Path of a per-agent MCP config file pointing at the console's /mcp endpoint (Claude only).
     pub mcp_config: Option<String>,
+    /// The console's MCP endpoint and bearer token, for engines that write their own MCP
+    /// config (omp).
+    pub console_mcp: Option<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -177,6 +182,25 @@ pub fn default_env_unset(engine: &str) -> &'static [&'static str] {
             "CLAUDE_CODE_USE_VERTEX",
         ],
         "grok" => &["XAI_API_KEY", "XAI_BASE_URL", "GROK_API_KEY", "GROK_BASE_URL"],
+        // omp reads many providers' keys from the environment; it gets only the key of the
+        // provider an agent uses, handed over on purpose (omp.rs), never these.
+        "omp" => &[
+            "AI_GATEWAY_API_KEY",
+            "VERCEL_AI_GATEWAY_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "XAI_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "OPENROUTER_API_KEY",
+            "GROQ_API_KEY",
+            "MISTRAL_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "CLOUDFLARE_AI_GATEWAY_API_KEY",
+        ],
         _ => &[],
     }
 }
@@ -262,6 +286,9 @@ pub struct Registry {
     pub enabled: Vec<String>,
     pub claude_bin: Option<String>,
     pub grok_bin: Option<String>,
+    pub omp_bin: Option<String>,
+    /// The console's state folder (omp keeps its per-agent folders and settings there).
+    pub state_dir: std::path::PathBuf,
     pub mock_step_ms: u64,
 }
 
@@ -274,6 +301,7 @@ impl Registry {
         match name {
             "claude" => "Claude Code",
             "grok" => "Grok",
+            "omp" => "omp (Oh My Pi)",
             _ => "Mock (no keys)",
         }
     }
@@ -282,14 +310,30 @@ impl Registry {
         match name {
             "claude" => "sonnet",
             "grok" => "grok-4.7",
+            "omp" => omp_config::DEFAULT_MODEL,
             _ => "mock-1",
         }
     }
 
     pub fn infos(&self) -> Vec<EngineInfo> {
         let mut out = vec![];
-        for name in ["claude", "grok", "mock"] {
+        for name in ["claude", "grok", "omp", "mock"] {
             if !self.has(name) {
+                continue;
+            }
+            if name == "omp" {
+                let cfg = omp_config::OmpConfig::load(&self.state_dir);
+                let bin = omp::find_omp(self.omp_bin.as_deref());
+                out.push(EngineInfo {
+                    name: name.into(),
+                    label: Self::label(name).into(),
+                    models: cfg.model_names(),
+                    default_model: cfg.default_model(),
+                    available: bin.is_some(),
+                    note: Some(bin.unwrap_or_else(|| "omp CLI not found (set OMP_BIN)".into())),
+                    warning: env_warning(name, env_setting().as_deref(), env_present),
+                    settings: Some(cfg.public_json(|n| std::env::var(n).ok())),
+                });
                 continue;
             }
             let (available, note, models): (bool, Option<String>, Vec<&str>) = match name {
@@ -319,6 +363,7 @@ impl Registry {
                 available,
                 note,
                 warning: env_warning(name, env_setting().as_deref(), env_present),
+                settings: None,
             });
         }
         out
@@ -328,6 +373,7 @@ impl Registry {
         match engine {
             "claude" => claude::start(self.claude_bin.as_deref(), emitter, opts),
             "grok" => grok::start(self.grok_bin.as_deref(), emitter, opts),
+            "omp" => omp::start(self.omp_bin.as_deref(), &self.state_dir, emitter, opts),
             _ => mock::start(self.mock_step_ms, emitter, opts),
         }
     }

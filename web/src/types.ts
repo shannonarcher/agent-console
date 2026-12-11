@@ -216,6 +216,26 @@ export interface EngineInfo {
   note?: string;
   /** Provider credentials in the console environment: removed from sessions, or in use. */
   warning?: string;
+  /** Engine settings the console keeps (omp: providers, models; never a key itself). */
+  settings?: OmpSettings;
+}
+
+/** A model provider omp reaches through the console (Settings > Engines). */
+export interface OmpProvider {
+  id: string;
+  label: string;
+  kind: "openai" | "omp";
+  base_url?: string | null;
+  key_env?: string | null;
+  key_set: boolean;
+  key_source?: "settings" | "env" | null;
+  models: string[];
+}
+
+export interface OmpSettings {
+  default_model: string;
+  models: string[];
+  providers: OmpProvider[];
 }
 
 /** An engine CLI's login and connectors, from its own status commands (no secrets). */

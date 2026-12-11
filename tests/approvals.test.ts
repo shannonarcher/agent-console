@@ -53,8 +53,8 @@ describe("hard deny", () => {
     expect(hardDenyReason({ name: "Bash", kind: "execute", input: { command: "env" } })).toBe("prints the environment");
     expect(hardDenyReason({ name: "Bash", kind: "execute", input: { command: "bun run env-check" } })).toBeNull();
   });
-  test("writes under ~/.grok or ~/.claude", () => {
-    expect(hardDenyReason({ name: "Write", kind: "edit", input: { file_path: "C:/Users/x/.claude/settings.json" } })).toBe("writes under ~/.grok or ~/.claude");
+  test("writes under ~/.grok, ~/.claude or ~/.omp", () => {
+    expect(hardDenyReason({ name: "Write", kind: "edit", input: { file_path: "C:/Users/x/.claude/settings.json" } })).toBe("writes under ~/.grok, ~/.claude or ~/.omp");
     expect(hardDenyReason({ name: "Bash", kind: "execute", input: { command: "cat ~/.claude/settings.json" } })).toBeNull();
   });
   test("reads under ~/.claude, including a parse of saved tool results, do not ask (#14)", () => {
@@ -85,7 +85,7 @@ describe("hard deny", () => {
       `python3 -c "open('/home/x/.claude/settings.json','w').write('{}')"`,
       `python3 -c "print(open('/home/x/.claude/projects/p/tool-results/../../../settings.json').read())"`,
     ])
-      expect(hardDenyReason({ name: "Bash", kind: "execute", input: { command } })).toBe("writes under ~/.grok or ~/.claude");
+      expect(hardDenyReason({ name: "Bash", kind: "execute", input: { command } })).toBe("writes under ~/.grok, ~/.claude or ~/.omp");
   });
 });
 

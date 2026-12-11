@@ -57,7 +57,7 @@ const HARD_DENY: { test: (r: ToolRequest, t: ReturnType<typeof requestText>) => 
   { reason: "kills processes", test: (_r, t) => /\b(kill|pkill|killall|taskkill|Stop-Process)\b/i.test(t.command) },
   { reason: "prints the environment", test: (_r, t) => /\b(printenv|Get-ChildItem\s+env:|dir\s+env:)\b|(^|[;&|]\s*)env\s*($|[;&|])/i.test(t.command) },
   {
-    reason: "writes under ~/.grok or ~/.claude",
+    reason: "writes under ~/.grok, ~/.claude or ~/.omp",
     test: (r, t) =>
       r.kind === "edit"
         ? DOT_DIRS.test(t.all)
@@ -65,7 +65,7 @@ const HARD_DENY: { test: (r: ToolRequest, t: ReturnType<typeof requestText>) => 
   },
 ];
 
-const DOT_DIRS = /(^|[\\/~])\.(grok|claude)([\\/\s"');|&]|$)/i;
+const DOT_DIRS = /(^|[\\/~])\.(grok|claude|omp)([\\/\s"');|&]|$)|[\\/]omp[\\/]agents([\\/]|$)/i;
 const TOOL_RESULTS = /(^|[\\/~])\.claude[\\/]projects[\\/][^\\/\s"']+[\\/]tool-results([\\/\s"')]|$)/gi;
 const PARENT_DIR = /(^|[\\/\s"'])\.\.([\\/\s"']|$)/;
 const REDIRECT = /(?:^|[^<>&\d])\d*&?>>?\|?\s*([^\s;&|<>()]+)/g;
