@@ -24,15 +24,50 @@ impl NoWindow for Command {
 }
 
 pub struct Server {
-    pub _child: Child,
+    /// None: a console this test did not start itself (see update_flow.rs).
+    pub _child: Option<Child>,
     pub base: String,
     pub token: String,
 }
 
+/// A test that fails half way never reaches its own shutdown: the console it started is
+/// stopped here, engine host and agents too, so nothing outlives the test (a leftover host
+/// kept a failed test's process from ever exiting). At most a couple of seconds.
+impl Drop for Server {
+    fn drop(&mut self) {
+        if self._child.is_none() {
+            return;
+        }
+        use std::io::{Read as _, Write as _};
+        let host = self.base.trim_start_matches("http://").to_string();
+        let Ok(addr) = host.parse::<std::net::SocketAddr>() else { return };
+        let Ok(mut s) = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)) else { return };
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
+        let req = format!("POST /admin/shutdown HTTP/1.1\r\nHost: {host}\r\nx-console-admin: 1\r\nx-console-scope: all\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        if s.write_all(req.as_bytes()).is_ok() {
+            let mut sink = Vec::new();
+            let _ = s.read_to_end(&mut sink);
+        }
+    }
+}
+
 pub async fn start_server(state_dir: &std::path::Path, step_ms: &str) -> Server {
+    start_server_with(state_dir, step_ms, &[]).await
+}
+
+/// `start_server_with` under its other name.
+pub async fn start_server_env(state_dir: &std::path::Path, step_ms: &str, env: &[(&str, &str)]) -> Server {
+    start_server_with(state_dir, step_ms, env).await
+}
+
+/// A console with extra environment variables (e.g. a feature's setting).
+pub async fn start_server_with(state_dir: &std::path::Path, step_ms: &str, env: &[(&str, &str)]) -> Server {
     let exe = env!("CARGO_BIN_EXE_agent-console");
-    let mut child = Command::new(exe)
-        .env("PORT", "0")
+    let mut cmd = Command::new(exe);
+    // the daily update check is due on a fresh state: never against GitHub from a test
+    cmd.env("UPDATE_BASE_URL", state_dir.join("no-releases"));
+    cmd.env("PORT", "0")
         .env("HOST_PORT", "0")
         .env("STATE_DIR", state_dir)
         .env("PROJECTS_DIR", state_dir.join("projects"))
@@ -41,7 +76,12 @@ pub async fn start_server(state_dir: &std::path::Path, step_ms: &str) -> Server 
         .env("ENGINES", "mock")
         .env("MOCK_STEP_MS", step_ms)
         .env("IDLE_MINUTES", "0")
-        .env("STATIC_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/static"))
+        .env("STATIC_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/static"));
+    // the test's own settings win over the defaults above
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
@@ -64,7 +104,7 @@ pub async fn start_server(state_dir: &std::path::Path, step_ms: &str) -> Server 
     .expect("server start timeout");
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
     let token = std::fs::read_to_string(state_dir.join("mcp-token")).expect("token file").trim().to_string();
-    Server { _child: child, base, token }
+    Server { _child: Some(child), base, token }
 }
 
 pub async fn call(srv: &Server, node: Option<&str>, tool: &str, args: Value) -> Result<Value, String> {
@@ -80,10 +120,16 @@ pub async fn call(srv: &Server, node: Option<&str>, tool: &str, args: Value) -> 
     }
     req.push_str("\r\n");
     req.push_str(&body);
-    let mut s = TcpStream::connect(host).await.unwrap();
-    s.write_all(req.as_bytes()).await.unwrap();
-    let mut buf = Vec::new();
-    s.read_to_end(&mut buf).await.unwrap();
+    // never hangs a test: a call gets 30 s
+    let buf = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut s = TcpStream::connect(host).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        buf
+    })
+    .await
+    .unwrap_or_else(|_| panic!("MCP call {tool} timed out after 30 s"));
     let text = String::from_utf8_lossy(&buf).to_string();
     let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
     let r: Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("bad json {e}: {body}"));
@@ -105,6 +151,12 @@ impl Browser {
     pub async fn connect(base: &str) -> Browser {
         let (ws, _) = tokio_tungstenite::connect_async(base.replace("http://", "ws://") + "/ws").await.expect("ws connect");
         Browser { ws, buf: vec![], pos: 0 }
+    }
+    /// Drops the messages already looked at (a long test keeps its memory flat).
+    #[allow(dead_code)]
+    pub fn forget(&mut self) {
+        self.buf.drain(..self.pos);
+        self.pos = 0;
     }
     pub async fn send(&mut self, v: Value) {
         self.ws.send(Message::Text(v.to_string().into())).await.unwrap();
@@ -180,4 +232,25 @@ pub async fn post_status(base: &str, path: &str, headers: &[(&str, &str)], body:
     let mut buf = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut buf)).await;
     String::from_utf8_lossy(&buf).split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
+}
+
+/// GET `path` as JSON.
+pub async fn get_json(base: &str, path: &str) -> Value {
+    let host = base.trim_start_matches("http://").to_string();
+    let mut s = TcpStream::connect(&host).await.expect("connect");
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut buf)).await;
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+    serde_json::from_str(body).unwrap_or_else(|_| panic!("not JSON from {path}: {text}"))
+}
+
+/// Makes `dir` a git repository with everything in it committed: a project the console
+/// gives worktrees of (it never git-inits a folder of the user's files itself, B31).
+pub fn init_repo(dir: &std::path::Path) {
+    for args in [&["init", "-q", "-b", "main"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "init"]] {
+        let ok = std::process::Command::new("git").args(args).current_dir(dir).status().map(|s| s.success()).unwrap_or(false);
+        assert!(ok, "git {args:?} in {}", dir.display());
+    }
 }

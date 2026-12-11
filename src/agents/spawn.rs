@@ -16,7 +16,9 @@ use crate::workdir::{self, Workdir};
 /// Who to answer once the agent exists.
 pub(crate) enum SpawnReply {
     /// The browser: a toast, then the first prompt. `main`: it becomes the main bot.
-    Ui { client: Client, prompt: Option<String>, main: bool },
+    /// `request_id`: a script's tag, echoed in the `created` (or `error`) reply.
+    /// `section`: the sidebar section a new top-level agent goes into.
+    Ui { client: Client, prompt: Option<String>, main: bool, request_id: Option<Value>, section: Option<String> },
     /// An MCP `spawn_agent` call: the first prompt, then the node as the tool result.
     Mcp { prompt: Option<String>, reply: oneshot::Sender<Result<Value, String>> },
     /// An MCP `delegate` call: a reporting child gets the brief; the parent's chat gets a
@@ -40,6 +42,8 @@ pub(crate) struct SpawnReq {
     pub reply: SpawnReply,
     /// A chosen folder held for this spawn until it finishes (see `folder_owner`).
     pub reserved: Option<String>,
+    /// A plain folder outside git: the agent works in it directly (B31).
+    pub plain: bool,
 }
 
 pub(crate) struct SpawnDone {
@@ -50,7 +54,8 @@ pub(crate) struct SpawnDone {
 /// How the new agent's folder is made.
 enum Plan {
     Fresh { projects_dir: std::path::PathBuf, title: String, id: String },
-    Direct { path: String },
+    /// `init`: `git init` the folder if it is new or empty.
+    Direct { path: String, init: bool },
     Worktree { source: String, id: String, title: String },
 }
 
@@ -58,7 +63,7 @@ impl Plan {
     fn run(self) -> Result<Workdir, String> {
         match self {
             Plan::Fresh { projects_dir, title, id } => workdir::fresh_project(&projects_dir, &title, &id),
-            Plan::Direct { path } => workdir::direct(&path),
+            Plan::Direct { path, init } => workdir::direct(&path, init),
             Plan::Worktree { source, id, title } => workdir::worktree(&source, &id, &title),
         }
     }
@@ -76,12 +81,13 @@ impl Manager {
         effort: Option<String>,
         title: Option<String>,
         cwd: Option<String>,
+        git_init: bool,
         mode: Option<String>,
         origin: Option<&str>,
         profile: Option<crate::protocol::Profile>,
         reply: SpawnReply,
     ) {
-        if let Err(e) = self.try_begin_spawn(parent, engine, model, effort, title, cwd, mode, origin, profile, reply) {
+        if let Err(e) = self.try_begin_spawn(parent, engine, model, effort, title, cwd, git_init, mode, origin, profile, reply) {
             self.spawn_failed(e.1, e.0);
         }
     }
@@ -106,6 +112,7 @@ impl Manager {
         effort: Option<String>,
         title: Option<String>,
         cwd: Option<String>,
+        git_init: bool,
         mode: Option<String>,
         origin: Option<&str>,
         profile: Option<crate::protocol::Profile>,
@@ -120,23 +127,42 @@ impl Manager {
         let named = cwd.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
         let explicit = named.is_some();
         let mut reserved = None;
+        let mut plain = false;
         let main_home = matches!(reply, SpawnReply::Ui { main: true, .. }) && parent.is_none() && !explicit;
         let scratch = matches!(reply, SpawnReply::Routine { direct: true, .. });
         let plan = match named.or_else(|| parent.as_ref().map(|p| p.cwd.clone())) {
             // a routine run: the routine's own scratch folder, reused run after run
-            Some(path) if scratch => Plan::Direct { path },
+            Some(path) if scratch => Plan::Direct { path, init: true },
             // the main bot with no project: a home folder of its own under the state dir
             // (it delegates project work to children, which get worktrees of the projects)
-            None if main_home => Plan::Direct { path: self.state_dir.join("agents").join(&id).join("home").to_string_lossy().to_string() },
+            None if main_home => {
+                let home = self.state_dir.join("agents").join(&id).join("home");
+                if let Err(e) = std::fs::create_dir_all(&home) {
+                    return Err((format!("cannot create {}: {e}", home.display()), reply));
+                }
+                Plan::Direct { path: home.to_string_lossy().to_string(), init: true }
+            }
             // no project and no parent: a brand-new project folder
             None => Plan::Fresh { projects_dir: self.projects_dir.clone(), title: t, id: id.clone() },
             Some(source) => {
                 let path = std::path::Path::new(&self.default_cwd).join(&source).to_string_lossy().to_string();
                 let p = std::path::Path::new(&path);
-                // Always a worktree of an existing project. Only a folder named explicitly
-                // that is missing or empty is used directly: it becomes this agent's new project.
+                // A worktree of a git project. A folder named explicitly that is empty is used
+                // directly and becomes this agent's new project; a missing one is an error; a
+                // folder of files outside git is used as it is (B30, B31).
                 let empty = !p.exists() || std::fs::read_dir(p).map(|mut d| d.next().is_none()).unwrap_or(false);
-                if explicit && empty {
+                if workdir::is_workspace(&path) {
+                    // a folder of projects (not a repo itself): used as it is, like the main bot's home
+                    Plan::Direct { path, init: false }
+                } else if explicit && !p.exists() {
+                    // never made on the fly (B30): a typo would become a new project
+                    return Err((format!("no such folder: {path} (create it first, or leave the folder empty for a new project)"), reply));
+                } else if p.is_dir() && !empty && !workdir::in_repo(&path) {
+                    // a folder of the user's files outside git: the agent (or child) works in
+                    // it directly, never git init-ed and with no worktree; agents share it (B31)
+                    plain = true;
+                    Plan::Direct { path, init: false }
+                } else if explicit && empty {
                     if let Some(o) = self.folder_owner(&path, &id) {
                         let e = format!("{path} is in use by {} ({}); pick another folder", o.title, o.id);
                         return Err((e, reply));
@@ -146,7 +172,8 @@ impl Manager {
                         return Err((format!("{path} is being set up for another new agent"), reply));
                     }
                     reserved = Some(k);
-                    Plan::Direct { path }
+                    // git-initialised unless the caller asked for a plain folder
+                    Plan::Direct { path, init: git_init }
                 } else {
                     Plan::Worktree { source: path, id: id.clone(), title: t }
                 }
@@ -164,6 +191,7 @@ impl Manager {
             profile,
             reply,
             reserved,
+            plain,
         };
         let tx = self.spawn_tx.clone();
         tokio::task::spawn_blocking(move || {
@@ -198,6 +226,7 @@ impl Manager {
             effort: req.effort.filter(|e| !e.trim().is_empty()).unwrap_or_else(|| self.theme.default_effort.clone()),
             perm_mode: req.mode.or_else(|| parent.map(|p| p.perm_mode.clone())).unwrap_or_else(|| "auto".into()),
             allow_always: parent.map(|p| p.allow_always.clone()).unwrap_or_default(),
+            ask_rules: vec![],
             session_id: None,
             status: "idle".into(),
             archived: false,
@@ -220,6 +249,7 @@ impl Manager {
                 SpawnReply::Routine { run, .. } => Some(run.clone()),
                 _ => None,
             },
+            parked: None,
         };
         let id = n.id.clone();
         if n.main {
@@ -230,11 +260,27 @@ impl Manager {
         }
         self.store.add(n.clone());
         self.agent_count.store(self.store.tree.nodes.len(), Ordering::Relaxed);
+        let mut placed = false;
+        if let SpawnReply::Ui { section: Some(s), .. } = &req.reply {
+            if crate::sections::placeable(&n) {
+                // a section deleted meanwhile: the agent just lands unsectioned
+                placed = self.store.tree.layout.place(&id, Some(s), crate::sections::Pos::End).is_ok();
+            }
+        }
         self.emit_tree();
+        if placed {
+            self.store.mark_dirty();
+            self.emit_layout();
+        }
+        if req.plain {
+            let text = format!("Working directly in {}: it is not a git repository, so there is no worktree or branch (nothing was git-initialised), and other agents may work in it too.", n.cwd);
+            self.record(&id, json!({"kind": "status", "text": text}));
+        }
         self.start(&id, false);
         match req.reply {
-            SpawnReply::Ui { client, prompt, .. } => {
+            SpawnReply::Ui { client, prompt, request_id, .. } => {
                 client.send(&json!({"type": "toast", "level": "info", "text": format!("started {}", n.title)}));
+                client.send(&json!({"type": "created", "kind": "agent", "id": id, "request_id": request_id}));
                 if let Some(p) = prompt.filter(|p| !p.trim().is_empty()) {
                     if let Err(e) = self.send(&id, p.trim().to_string()) {
                         client.send(&json!({"type": "toast", "level": "error", "text": e}));
@@ -258,7 +304,12 @@ impl Manager {
 
 fn answer_err(reply: SpawnReply, e: String) {
     match reply {
-        SpawnReply::Ui { client, .. } => client.send(&json!({"type": "toast", "level": "error", "text": e})),
+        SpawnReply::Ui { client, request_id, .. } => {
+            client.send(&json!({"type": "toast", "level": "error", "text": e}));
+            if let Some(rid) = request_id {
+                client.send(&json!({"type": "error", "request_id": rid, "text": e}));
+            }
+        }
         SpawnReply::Mcp { reply, .. } | SpawnReply::Delegate { reply, .. } => {
             let _ = reply.send(Err(e));
         }

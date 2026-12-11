@@ -7,6 +7,7 @@ COPY Cargo.toml Cargo.lock ./
 # Build the dependencies once with a stub main, then drop every trace of the stub so
 # the real sources are compiled (COPY keeps host mtimes, which cargo would call fresh).
 RUN mkdir -p src/bin && echo 'fn main() {}' > src/main.rs && echo 'fn main() {}' > src/bin/host.rs && touch src/lib.rs && cargo build --release     && rm -rf src target/release/agent-console* target/release/deps/agent_console* target/release/deps/libagent_console* target/release/.fingerprint/agent-console-* target/release/deps/host-* target/release/.fingerprint/host-*
+COPY build.rs ./
 COPY src ./src
 RUN touch src/lib.rs src/main.rs src/bin/host.rs && cargo build --release && ls -la target/release/agent-console target/release/agent-console-host
 
@@ -23,6 +24,7 @@ RUN bun install --frozen-lockfile
 COPY server ./server
 COPY static ./static
 COPY e2e ./e2e
+RUN chmod +x e2e/fake-gh.sh
 
 ENV SERVER=rust \
     ENGINES=mock \
@@ -30,6 +32,7 @@ ENV SERVER=rust \
     PROJECTS_DIR=/tmp/projects \
     STATIC_DIR=/app/static \
     PORT=4810 \
+    GH_BIN=/app/e2e/fake-gh.sh \
     HOST=127.0.0.1 \
     MOCK_STEP_MS=8 \
     HOME=/tmp/home \

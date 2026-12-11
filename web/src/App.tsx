@@ -1,17 +1,23 @@
-import { For, onCleanup, onMount } from "solid-js";
+import { For, onCleanup, onMount, Show } from "solid-js";
 import { createMainBot, current, toasts } from "./store";
-import { Sidebar } from "./components/Sidebar";
+import { Sidebar, setSideOpen, sideOpen } from "./components/Sidebar";
 import { Chat } from "./components/Chat";
 import { Dialogs, openNewDialog } from "./components/Dialogs";
 import { Rail } from "./components/Profile";
 import { TaskPanel } from "./components/Tasks";
+import { Palette, openPalette } from "./components/Palette";
 import { Icon } from "./components/icons";
 
 export function App() {
   const onKey = (e: KeyboardEvent) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    const k = e.key.toLowerCase();
+    if (k === "n") {
       e.preventDefault();
       openNewDialog(null);
+    } else if (k === "k") {
+      e.preventDefault();
+      openPalette();
     }
   };
   onMount(() => document.addEventListener("keydown", onKey));
@@ -22,13 +28,17 @@ export function App() {
         <Sidebar />
         <main id="main">
           <section id="empty" class="empty" hidden={!!current()}>
-            <div>
-              <div class="mark">
-                <Icon name="bot" />
-              </div>
+            <header class="titlebar">
+              <Show when={!sideOpen()}>
+                <button class="icon-btn" title="Show the agent list" aria-label="Show the agent list" onClick={() => setSideOpen(true)}>
+                  <Icon name="sidebar" />
+                </button>
+              </Show>
+            </header>
+            <div class="empty-body">
               <h1>No agent open</h1>
               <p>
-                Start a Claude, Grok or mock agent with <b>+ New</b> (<kbd>Ctrl</kbd>+<kbd>N</kbd>). Every agent gets an avatar, a profile, its own notes and a full,
+                Start a Claude, Grok or mock agent with <kbd>Ctrl</kbd>+<kbd>N</kbd>, or find one with <kbd>Ctrl</kbd>+<kbd>K</kbd>. Every agent gets an avatar, a profile, its own notes and a full,
                 searchable history.
               </p>
               <div class="empty-actions">
@@ -46,7 +56,7 @@ export function App() {
             </div>
           </section>
           <Chat />
-          {/* toasts sit above the composer, inside the main column, so they never cover the send button */}
+          {/* compact toasts, bottom right of the thread, above the status bar */}
           <div id="toasts">
             <For each={toasts()}>{(t) => <div class={"toast " + t.level}>{t.text}</div>}</For>
           </div>
@@ -55,6 +65,7 @@ export function App() {
         <Rail />
       </div>
       <Dialogs />
+      <Palette />
     </>
   );
 }

@@ -27,6 +27,7 @@ async fn tasks_follow_children_with_progress_notes_and_needs_you() {
     let project = dir.path().join("projects").join("demo");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(project.join("README.md"), "# demo\n").unwrap();
+    init_repo(&project);
     let srv = start_server(dir.path(), "5").await;
     let mut ui = Browser::connect(&srv.base).await;
     let hello = ui.wait("hello", |m| m["type"] == "hello").await;

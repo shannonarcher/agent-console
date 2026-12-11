@@ -61,6 +61,11 @@ fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
     json!({"name": name, "description": desc, "inputSchema": {"type": "object", "properties": props, "required": required}})
 }
 
+/// The names of the console's MCP tools.
+pub fn tool_names() -> Vec<String> {
+    tools().as_array().map(|a| a.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
 fn tools() -> Value {
     let node = json!({"type": "string", "description": "Agent id, e.g. a3"});
     let s = |d: &str| json!({"type": "string", "description": d});
@@ -96,18 +101,19 @@ fn tools() -> Value {
             json!({
                 "prompt": s("First message for the agent"),
                 "title": s("Tab title"),
-                "engine": {"type": "string", "enum": ["claude", "grok", "mock"], "description": "Defaults to the caller's engine"},
+                "engine": {"type": "string", "enum": ["claude", "grok", "omp", "mock"], "description": "Defaults to the caller's engine"},
                 "model": s("Model name, engine specific"),
                 "effort": {"type": "string", "enum": ["low", "medium", "high"]},
-                "cwd": s("Project folder. The agent works in its own git worktree of it (default: the parent's folder; none and no parent: a new project folder)"),
+                "cwd": s("Project folder. The agent works in its own git worktree of it (default: the parent's folder; none and no parent: a new project folder). A missing or empty folder is used directly"),
+                "git_init": {"type": "boolean", "description": "Whether a missing or empty cwd is git-initialised (default true). false: use it as a plain folder"},
                 "mode": {"type": "string", "enum": ["auto", "ask"], "description": "Permission mode; defaults to the parent's"},
                 "parent": s("Parent agent id; defaults to the caller")
             }), &[]),
-        tool("delegate", "Hand a task to a new Claude Code child that works in its own git worktree of a project, and keep going: this returns at once. When the child's turn ends, its final message is posted into your chat as a [child finished] message and you get a turn to relay it. Do not wait or poll. The user can open the child from the tree and talk to it; you get a [note] when they do.",
+        tool("delegate", "Hand a task to a new Claude Code child that works in its own git worktree of a project, and keep going: this returns at once. When the child's turn ends, its final message is posted into your chat as a [child finished] message and you get a turn to relay it. Do not wait or watch. The user can open the child from the tree and talk to it; you get a [note] when they do.",
             json!({
                 "brief": s("The task, self-contained: goal, constraints, what done means. Ask it to commit on its branch and report."),
                 "project": s("Project folder: a name under the projects folder (see list_projects) or an absolute path. The child gets its own worktree; the main checkout is never touched. Default: your own project"),
-                "title": s("Tab title (default: the brief's first line)"),
+                "title": s("Short human title, a few words with the project first, e.g. \"units-cli: --list flag\". It names the child's tab and branch; always pass one"),
                 "model": s("Model, e.g. opus, sonnet, haiku (default: opus)"),
                 "effort": {"type": "string", "enum": ["low", "medium", "high"]},
                 "mode": {"type": "string", "enum": ["auto", "ask"], "description": "Permission mode; defaults to yours"}
@@ -140,6 +146,17 @@ fn tools() -> Value {
             json!({"node": node, "archived": {"type": "boolean"}}), &["node"]),
         tool("delete_agent", "Delete an agent and its children from the console. Only agents spawned through MCP can be deleted.",
             json!({"node": node}), &["node"]),
+        tool("list_sections", "The user's sidebar sections in order (id, name, collapsed, agents) and the top-level agents in no section. Only top-level agents are placed; children show under their parent, the main bot in Pinned.",
+            json!({}), &[]),
+        tool("section_create", "Create a sidebar section, optionally moving top-level agents into it. Returns its id.",
+            json!({"name": s("Section name"), "agents": {"type": "array", "items": {"type": "string"}, "description": "Top-level agent ids to move in"}, "position": {"type": "integer", "description": "0-based place among the sections (default: last)"}}), &["name"]),
+        tool("section_rename", "Rename a sidebar section.", json!({"section": s("Section id, or its name if unique"), "name": s("New name")}), &["section", "name"]),
+        tool("section_delete", "Delete a sidebar section. Its agents move to the unsectioned list; nothing is archived or deleted.",
+            json!({"section": s("Section id, or its name if unique")}), &["section"]),
+        tool("move_to_section", "Move a top-level agent into a section, or out of every section (section omitted or \"none\"). A child id is refused: children stay under their parent.",
+            json!({"node": node, "section": s("Section id or unique name; omit or \"none\" for no section"), "position": {"type": "integer", "description": "0-based place in that list (default: last)"}}), &["node"]),
+        tool("reorder_sections", "Put sidebar sections in this order; sections left out follow in their current order.",
+            json!({"order": {"type": "array", "items": {"type": "string"}, "description": "Section ids or unique names"}}), &["order"]),
         tool("rename_agent", "Change an agent's tab title.", json!({"node": node, "title": s("New title")}), &["node", "title"]),
         tool("set_mode", "Set permission mode for an agent and its children.",
             json!({"node": node, "mode": {"type": "string", "enum": ["auto", "ask"]}}), &["node", "mode"]),
@@ -152,7 +169,7 @@ fn tools() -> Value {
         tool("approve", "Answer a pending approval request of another agent. Hard-deny requests (git push, env files, rm -rf ...) can only be denied here; the user must allow them in the console.",
             json!({"node": node, "id": s("Approval id from list_pending_approvals"), "decision": {"type": "string", "enum": ["allow", "always", "deny"]}, "message": s("Optional note back to the agent on deny")}),
             &["node", "id", "decision"]),
-        tool("routine_create", "Create a routine: a saved prompt plus a trigger, owned by you (or `owner`). When it fires, a fresh short-lived child of the owner does the work with the owner's memory, and its final message lands in the owner's chat as a routine report (mode=direct instead sends the prompt into the owner's own conversation). Turn natural language into a trigger yourself: \"every weekday at 8am\" is schedule \"0 8 * * 1-5\"; \"every 10 minutes\" is \"*/10 * * * *\"; \"in 2 minutes\" is in_minutes 2; \"tomorrow at 9\" is at \"YYYY-MM-DD 09:00\". Times are in `timezone` (default America/Chicago). quiet=true lets a run end silently when there is nothing worth reporting. A webhook routine returns its URL, its secret (shown once) and a curl line.",
+        tool("routine_create", "Create a routine: a saved prompt plus a trigger, owned by you (or `owner`). When it fires, a fresh short-lived child of the owner does the work with the owner's memory, and its final message lands in the owner's chat as a routine report (mode=direct instead sends the prompt into the owner's own conversation). Turn natural language into a trigger yourself: \"every weekday at 8am\" is schedule \"0 8 * * 1-5\"; \"every 10 minutes\" is \"*/10 * * * *\"; \"in 2 minutes\" is in_minutes 2; \"tomorrow at 9\" is at \"YYYY-MM-DD 09:00\". Times are in `timezone` (default America/Chicago). quiet=true lets a run end silently when there is nothing worth reporting. A webhook routine returns its URL, its secret (shown once) and a curl line. A poll trigger (a command checked for new events) can only be set up by the user, in the console.",
             json!({
                 "name": s("Short name, e.g. pin-drop CI check"),
                 "prompt": s("What each run should do and report, self-contained"),
@@ -162,7 +179,10 @@ fn tools() -> Value {
                 "at": s("One-off time: \"YYYY-MM-DD HH:MM\" in the timezone, or RFC 3339"),
                 "in_minutes": {"type": "number", "description": "One-off, this many minutes from now"},
                 "webhook": {"type": "boolean", "description": "Fire on POST /hooks/{id}; the request body is passed into the run"},
+                "trigger": {"type": "object", "description": "A trigger object instead of schedule/at/webhook. Watch: {\"kind\": \"watch\", \"source\": \"http\", \"url\": \"https://...\", \"pointer\": \"/total_count\", \"every\": 5, \"on\": \"change\"|\"increase\"} or {\"kind\": \"watch\", \"source\": \"command\", \"command\": \"git -C C:/repo rev-parse main\", \"cwd\": \"...\", \"every\": 5}: checks every `every` minutes (default 5, at least 1) and fires when the value changes (or only goes up); the first watch only records a baseline; the run gets the old and new value. Message: {\"kind\": \"message\", \"node\": \"a1\", \"pattern\": \"deploy|release\", \"from\": \"user\"|\"agent\"|\"any\"}: fires when a matching message (case-insensitive regex) lands in that agent's chat; the run gets the message"},
+                "headers": s("Watch (http) only: request headers, \"Name: value\" per line, stored as a secret (never shown again); empty removes them"),
                 "quiet": {"type": "boolean", "description": "End silently when there is nothing to report"},
+                "card_timeout_minutes": {"type": "number", "description": "A run waiting this long on an approval card is stopped and fails (default 10; 0 waits for the user). Questions in a run are answered \"decide yourself\" at once"},
                 "mode": {"type": "string", "enum": ["child", "direct"], "description": "child (default): a fresh child reports into the chat; direct: a turn in the owner's conversation"},
                 "model": s("Model for run children (default: sonnet for Claude)"),
                 "project": s("Run in a git worktree of this project (default: the routine's scratch folder)"),
@@ -177,13 +197,45 @@ fn tools() -> Value {
                 "name": s("New name"), "prompt": s("New prompt"), "schedule": s("New cron"), "timezone": s("Timezone"),
                 "flexible_minutes": {"type": "integer"}, "at": s("New one-off time"), "in_minutes": {"type": "number"},
                 "webhook": {"type": "boolean"}, "quiet": {"type": "boolean"}, "mode": {"type": "string", "enum": ["child", "direct"]},
-                "model": s("Model (empty: default)"), "project": s("Project (empty: scratch folder)"), "expires": s("Expiry (empty: none)"), "enabled": {"type": "boolean"}
+                "trigger": {"type": "object", "description": "A trigger object instead of schedule/at/webhook. Watch: {\"kind\": \"watch\", \"source\": \"http\", \"url\": \"https://...\", \"pointer\": \"/total_count\", \"every\": 5, \"on\": \"change\"|\"increase\"} or {\"kind\": \"watch\", \"source\": \"command\", \"command\": \"git -C C:/repo rev-parse main\", \"cwd\": \"...\", \"every\": 5}: checks every `every` minutes (default 5, at least 1) and fires when the value changes (or only goes up); the first watch only records a baseline; the run gets the old and new value. Message: {\"kind\": \"message\", \"node\": \"a1\", \"pattern\": \"deploy|release\", \"from\": \"user\"|\"agent\"|\"any\"}: fires when a matching message (case-insensitive regex) lands in that agent's chat; the run gets the message"},
+                "headers": s("Watch (http) only: request headers, \"Name: value\" per line, stored as a secret (never shown again); empty removes them"),
+                "model": s("Model (empty: default)"), "project": s("Project (empty: scratch folder)"), "expires": s("Expiry (empty: none)"), "enabled": {"type": "boolean"},
+                "card_timeout_minutes": {"type": "number", "description": "Minutes a run may wait on an approval card (null: default 10; 0: no limit)"}
             }), &["id"]),
         tool("routine_pause", "Pause a routine (it keeps its settings and history).", json!({"id": s("Routine id")}), &["id"]),
         tool("routine_resume", "Resume a paused routine.", json!({"id": s("Routine id")}), &["id"]),
         tool("routine_delete", "Delete a routine.", json!({"id": s("Routine id")}), &["id"]),
         tool("routine_list", "Your routines (and your descendants'): trigger in plain words, next run, enabled, and the last few runs with their outcome (reported, quiet, failed, skipped) and summary.", json!({}), &[]),
         tool("routine_run", "Run a routine now (its schedule is unchanged).", json!({"id": s("Routine id")}), &["id"]),
+        tool("list_skills", "The shared skills library: reusable how-tos every agent can load (name, description, when to use). `query` filters by words.",
+            json!({"query": s("Optional words to filter by")}), &[]),
+        tool("load_skill", "Load a skill before doing a task it fits: returns its steps (body), its folder and its helper files (read them with your file tools). Recorded as a use.",
+            json!({"name": s("Skill name, e.g. repo-status-check")}), &["name"]),
+        tool("save_skill", "Create or rewrite a skill in the shared library (every agent sees it in its catalog from its next start, and the main chat gets a card). Save a procedure that worked and will be needed again; improve one that was wrong or incomplete. Fields left out keep their old value.",
+            json!({
+                "name": s("Kebab-case name, e.g. release-notes (a name with spaces is turned into one)"),
+                "title": s("Human title (default: the name)"),
+                "description": s("One line: what it does"),
+                "when_to_use": s("One line: when an agent should load it"),
+                "body": s("The steps, in Markdown: concrete commands, checks, pitfalls, what to report"),
+                "files": {"type": "object", "description": "Helper files to write in the skill's folder: relative path -> text (null removes one)"},
+                "why": s("Why you are saving or changing it (shown to the user)")
+            }), &["name", "why"]),
+        tool("delete_skill", "Delete a skill from the shared library.", json!({"name": s("Skill name"), "why": s("Why")}), &["name", "why"]),
+        tool("archive_finished", "Tidy up: archive your descendants whose job is done (task done after their report, or a draft PR opened and pushed). Archiving stops the child's process; its branch, transcript and memory stay, its worktree is removed only if nothing in it would be lost (all on a remote, or the repo has no remote and it is clean), and the user can restore it. Never archives one that is working, waiting on the user, has messages queued or children still working, or (in a repo with a remote) has uncommitted or unpushed changes; those are listed under `kept` with the reason. Pass node for one child; dry_run to only see what would happen.",
+            json!({"node": s("One descendant (default: all your finished descendants)"), "dry_run": {"type": "boolean"}}), &[]),
+        tool("open_draft_pr", "Close out finished coding work as a DRAFT pull request. For an agent in its own git worktree (a delegated coding child): commits anything uncommitted, runs the package's checks (its `check` script, else lint/typecheck/test, else cargo test; `checks` overrides), pushes only your own agent/* branch and opens a draft PR into the branch your work started from (or updates your open PR). Returns when done (checks can take minutes). Never marks the PR ready and never merges. Failing checks: nothing is pushed. Push or gh problems are reported plainly; the branch is kept.",
+            json!({
+                "title": s("Readable title saying what the change does, e.g. \"Show the country next to each capital\" (no bare numbers or branch names)"),
+                "summary": s("Two or three sentences: the problem and the fix"),
+                "changes": {"type": "array", "items": {"type": "string"}, "description": "What changed, one line each"},
+                "follow_ups": {"type": "array", "items": {"type": "string"}, "description": "Left for later, open questions, risks"},
+                "dir": s("Package folder to run the checks in (default: your working folder; the nearest package.json or Cargo.toml up from it)"),
+                "checks": {"type": "array", "items": {"type": "string"}, "description": "Commands to run instead of the detected checks"},
+                "base": s("Branch to open the PR against (default: the branch your worktree started from)"),
+                "allow_failing": {"type": "boolean", "description": "Open the draft even if checks fail (say why in follow_ups)"},
+                "node": s("Agent id (default: you; a parent may close out a descendant)")
+            }), &["title", "summary"]),
         tool("answer_question", "Answer another agent's pending question (from list_pending_approvals, kind \"question\"). An agent cannot answer its own.",
             json!({"node": node, "id": s("Question id from list_pending_approvals"), "answers": {"type": "object", "description": "Question text -> chosen option label (a list of labels for multi-select, or free text)"}}),
             &["node", "id", "answers"]),

@@ -4,9 +4,15 @@
 export const esc = (s: unknown): string =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
+// Code spans are literal: emphasis and links apply only to the text between them.
 export function inline(s: string): string {
-  s = esc(s);
-  s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+  return esc(s)
+    .split(/(`[^`]+`)/)
+    .map((part, i) => (i % 2 ? `<code>${part.slice(1, -1)}</code>` : emphasis(part)))
+    .join("");
+}
+
+function emphasis(s: string): string {
   s = s.replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
   s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,;:!?]|$)/g, "$1<i>$2</i>");
   s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');

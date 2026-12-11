@@ -1,11 +1,12 @@
 // Every agent has a profile: an animated avatar, persona, instructions and rules, plus a
-// notes file (memory). Top-level agents also have schedules and webhooks. All of it is
-// edited in the right rail; the New dialog can set the profile at spawn.
+// notes file (memory). The rail also has the agent's routines and the shared skills
+// library. All of it is edited in the right rail; the New dialog can set the profile at spawn.
 import { createEffect, createSignal, For, on, Show } from "solid-js";
-import { current, memory, node, send } from "../store";
+import { current, memory, node, send, tree, userName } from "../store";
 import type { Avatar, Profile, TreeNode } from "../types";
-import { stripeColor } from "./icons";
+import { Icon, stripeColor } from "./icons";
 import { RoutinesTab } from "./Routines";
+import { setOpenSkill, SkillsTab } from "./Skills";
 
 export const SHAPES = ["round", "square", "antenna", "visor"] as const;
 export const COLORS = ["#7c5cff", "#ff8800", "#22aa66", "#e0457b", "#2f80ed", "#c9a227"];
@@ -19,6 +20,15 @@ export function AgentAvatar(p: { avatar: Avatar; id?: string; class?: string; ti
     <span id={p.id} class={`avatar face ${p.avatar.shape} ${p.class ?? ""}`} style={{ "--face": p.avatar.color }} aria-hidden="true" title={p.title}>
       <i class="eye l" />
       <i class="eye r" />
+    </span>
+  );
+}
+
+/** The user's round avatar: the first letter of their name (Settings > General). */
+export function UserAvatar(p: { class?: string }) {
+  return (
+    <span class={"avatar user-av " + (p.class ?? "")} aria-hidden="true">
+      {(userName().trim()[0] ?? "Y").toUpperCase()}
     </span>
   );
 }
@@ -80,8 +90,14 @@ export function setRailOpen(v: boolean) {
     localStorage.setItem(RAIL_KEY, v ? "1" : "0");
   } catch {}
 }
-type Tab = "profile" | "memory" | "routines";
+type Tab = "profile" | "memory" | "routines" | "skills";
 const [tab, setTab] = createSignal<Tab>("profile");
+/** Opens the rail on the Skills tab with one skill open (a skill card's Open). */
+export function showSkill(slug: string) {
+  setOpenSkill(slug);
+  setTab("skills");
+  setRailOpen(true);
+}
 
 function ProfileTab(p: { n: TreeNode }) {
   const [avatar, setAvatar] = createSignal<Avatar>(avatarOf(p.n));
@@ -121,7 +137,8 @@ function ProfileTab(p: { n: TreeNode }) {
           Save profile
         </button>
       </div>
-      <p class="hint">Applies when the agent next starts.</p>
+      <p class="hint">The agent gets it with its next message.</p>
+      <AskRules n={p.n} />
       <div class="rail-sec">
         <div class="rail-sec-title">Context</div>
         <p class="hint">
@@ -132,6 +149,47 @@ function ProfileTab(p: { n: TreeNode }) {
         </button>
       </div>
     </form>
+  );
+}
+
+/** The ask rules of an agent's ancestors, which apply to it too. */
+const inheritedRules = (n: TreeNode) => {
+  const out: string[] = [];
+  for (let p = n.parent ? tree.nodes[n.parent] : undefined; p; p = p.parent ? tree.nodes[p.parent] : undefined) out.push(...(p.ask_rules ?? []));
+  return [...new Set(out)];
+};
+
+/** "Ask before": requests matching these always get a card, in auto mode too. */
+function AskRules(p: { n: TreeNode }) {
+  let ta!: HTMLTextAreaElement;
+  createEffect(on(() => [p.n.id, (p.n.ask_rules ?? []).join("\n")] as const, ([, text]) => {
+    if (ta && document.activeElement !== ta) ta.value = text;
+  }));
+  return (
+    <div class="rail-sec" id="ask-rules">
+      <div class="rail-sec-title">Ask before</div>
+      <textarea
+        ref={ta}
+        name="ask_rules"
+        rows={3}
+        spellcheck={false}
+        aria-label="Ask before rules"
+        placeholder={"\\bgh\\s+pr\\s+(create|merge|comment|review)\nmcp__*__create_*\ntool:WebFetch"}
+      />
+      <div class="dlg-actions">
+        <button type="button" class="btn small" id="btn-ask-rules" onClick={() => send({ op: "ask_rules", node: p.n.id, rules: rulesOf(ta.value) })}>
+          Save rules
+        </button>
+      </div>
+      <p class="hint">
+        One rule per line. Matching requests always show a card, even in auto mode; everything else follows the mode. A shell command rule is a regular expression; <code>mcp__…</code> and <code>tool:Name</code> match tool names (<code>*</code> wildcards). Children and routine runs follow these rules too.
+      </p>
+      <Show when={inheritedRules(p.n).length}>
+        <p class="hint">
+          Also applies, from above: <For each={inheritedRules(p.n)}>{(r) => <code class="rule">{r}</code>}</For>
+        </p>
+      </Show>
+    </div>
   );
 }
 
@@ -166,19 +224,26 @@ export function Rail() {
     ["profile", "Profile"],
     ["memory", "Memory"],
     ["routines", "Routines"],
+    ["skills", "Skills"],
   ];
   const shown = () => (tabs().some(([id]) => id === tab()) ? tab() : "profile");
   return (
     <aside id="rail" hidden={!railOpen() || !n() || !!n()?.readonly} aria-label="Agent details">
       <Show when={n()}>
-        <div class="rail-tabs" role="tablist">
-          <For each={tabs()}>
-            {([id, label]) => (
-              <button type="button" role="tab" id={`rail-tab-${id}`} aria-selected={shown() === id} class={"tab" + (shown() === id ? " sel" : "")} onClick={() => setTab(id)}>
-                {label}
-              </button>
-            )}
-          </For>
+        <div class="rail-bar">
+          <div class="rail-tabs" role="tablist">
+            <For each={tabs()}>
+              {([id, label]) => (
+                <button type="button" role="tab" id={`rail-tab-${id}`} aria-selected={shown() === id} class={"tab" + (shown() === id ? " sel" : "")} onClick={() => setTab(id)}>
+                  {label}
+                </button>
+              )}
+            </For>
+          </div>
+          <span class="grow" />
+          <button type="button" class="icon-btn" id="rail-close" title="Close the right pane" aria-label="Close the right pane" onClick={() => setRailOpen(false)}>
+            <Icon name="panel" />
+          </button>
         </div>
         <div class="rail-body" role="tabpanel" aria-labelledby={`rail-tab-${shown()}`}>
           <Show when={shown() === "profile"}>
@@ -189,6 +254,9 @@ export function Rail() {
           </Show>
           <Show when={shown() === "routines"}>
             <RoutinesTab n={n()!} />
+          </Show>
+          <Show when={shown() === "skills"}>
+            <SkillsTab />
           </Show>
         </div>
       </Show>

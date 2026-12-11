@@ -9,8 +9,10 @@ use tokio::sync::mpsc;
 
 use crate::ipc::OutFrame;
 
-const RING_MAX_FRAMES: usize = 50_000;
-const RING_MAX_BYTES: usize = 64 << 20;
+// The replay ring only bridges short reconnects (a browser further back gets a resync),
+// and it is held for the life of the host: kept small (B24).
+const RING_MAX_FRAMES: usize = 10_000;
+const RING_MAX_BYTES: usize = 8 << 20;
 
 /// One browser tab, as seen from the host: its id on the web server plus that
 /// server's connection writer.

@@ -9,7 +9,7 @@ async function agentMenu(page: Page) {
 }
 
 async function newAgent(page: Page, o: { title: string; prompt?: string; mode?: "auto" | "ask" }) {
-  await page.getByRole("button", { name: "+ New", exact: true }).click();
+  await page.locator("#btn-new").click();
   const dlg = page.locator("#dlg-new");
   await expect(dlg).toBeVisible();
   await dlg.locator('[name="title"]').fill(o.title);
@@ -34,10 +34,10 @@ test("main flow: new agent, streaming, approval card, subagent, final answer", a
   await expect(page.locator("#live .row.live")).toBeVisible();
   await page.screenshot({ path: `${SHOT}/02-streaming.png`, animations: "disabled" });
 
-  // a run of >= 3 tool calls collapses into one line
+  // a run of >= 3 tool calls collapses into one summary line, in Delta's words
   const group = page.locator(".row.toolgroup");
   await expect(group).toBeVisible();
-  await expect(group.locator(".sum")).toContainText("4 tool calls");
+  await expect(group.locator(".sum")).toContainText("Read 2 files, ran 2 searches");
   await group.locator(".sum").click();
   await expect(group).toHaveClass(/open/);
   await expect(group.locator(".row.tool")).toHaveCount(4);
@@ -75,12 +75,34 @@ test("hard-deny command shows a card with the reason even in auto mode", async (
   await newAgent(page, { title: "Danger", mode: "auto", prompt: "danger" });
   const card = page.locator(".card:not(.decided)");
   await expect(card).toBeVisible();
-  await expect(card.locator(".why")).toContainText("recursive delete");
+  await expect(card.locator(".hard-why")).toContainText("recursive delete");
   await expect(card).toContainText("rm -rf node_modules");
+  // only Allow once / Deny: "don't ask again" would allow every execute tool
+  await expect(card.getByRole("button", { name: "Allow once" })).toBeVisible();
+  await expect(card.getByRole("button", { name: /don't ask again/ })).toHaveCount(0);
   await page.screenshot({ path: `${SHOT}/06-hard-deny.png`, animations: "disabled" });
   await card.getByRole("button", { name: "Deny" }).click();
   await expect(page.locator(".card.decided")).toContainText("Denied by you");
   await expect(page.locator(".row.text", { hasText: "will not run" })).toBeVisible();
+});
+
+test("a long command waits in its card only, and its row stays inside the thread column", async ({ page }) => {
+  await page.goto("/");
+  await newAgent(page, { title: "Wide", mode: "ask", prompt: "approve wide" });
+  const card = page.locator(".card.approval:not(.decided)");
+  await expect(card).toBeVisible();
+  // the command waiting on the card shows once, in the card
+  await expect(page.locator(".row.tool.term")).toHaveCount(0);
+  await card.getByRole("button", { name: "Allow", exact: true }).click();
+  const term = page.locator(".row.tool.term").last();
+  await expect(term).toBeVisible();
+  const measure = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--measure")));
+  for (const el of [term, page.locator(".row.text").last()]) {
+    const box = (await el.boundingBox())!;
+    expect(box.width).toBeLessThanOrEqual(measure + 1);
+  }
+  const cmd = term.locator(".cmd");
+  expect(await cmd.evaluate((e) => e.scrollWidth > e.clientWidth)).toBe(true); // cut with an ellipsis
 });
 
 test("composer: slash menu, queue chips, interrupt", async ({ page }) => {
@@ -98,7 +120,7 @@ test("composer: slash menu, queue chips, interrupt", async ({ page }) => {
   await expect(page.locator("#queue .chip")).toHaveCount(1);
   await page.screenshot({ path: `${SHOT}/07-queue.png`, animations: "disabled" });
   await page.locator("#btn-interrupt").click();
-  await expect(page.locator(".row.stop", { hasText: "interrupted" })).toBeVisible();
+  await expect(page.locator(".row.stop", { hasText: "stopped" })).toBeVisible();
   // the queued message went out as its own turn
   await expect(page.locator(".row.user", { hasText: "second message" })).toBeVisible();
   await expect(page.locator("#queue")).toBeHidden();
@@ -110,13 +132,13 @@ test("settings: theme switch persists across reload", async ({ page }) => {
   await expect(page.locator("#dlg-settings")).toBeVisible();
   await page.locator('.swatch[data-theme-id="tokyo-night"]').click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "tokyo-night");
-  await page.getByRole("button", { name: "Done" }).click();
+  await page.getByRole("button", { name: "Done", exact: true }).click();
   await page.screenshot({ path: `${SHOT}/08-tokyo-night.png`, animations: "disabled" });
   await page.reload();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "tokyo-night");
   await page.locator("#btn-settings").click();
   await page.locator('.swatch[data-theme-id="github-light"]').click();
-  await page.getByRole("button", { name: "Done" }).click();
+  await page.getByRole("button", { name: "Done", exact: true }).click();
   await page.screenshot({ path: `${SHOT}/09-github-light.png`, animations: "disabled" });
 });
 

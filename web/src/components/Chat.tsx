@@ -1,13 +1,13 @@
 import { createEffect, createRoot, createSignal, For, on, onCleanup, onMount, Show, type JSX } from "solid-js";
 import {
-  asking, current, engineLabel, engines, jumpTo, logFor, logsGen, node, openNode, scroll, searchHistory, searchHits, send, setSearchHits, tree, turn, view, type NodeLog,
+  asking, current, inTurnOf, jumpTo, logFor, logsGen, modelsOf, node, openNode, scroll, searchHistory, searchHits, send, setSearchHits, tree, view, type NodeLog, type Row,
 } from "../store";
-import { Live, RowView } from "./rows";
-import { Composer } from "./Composer";
+import { Gutter, Live, RowView, sideOf } from "./rows";
+import { Composer, StatusBar } from "./Composer";
 import { confirmDialog, openNewDialog } from "./Dialogs";
 import { setSideOpen, sideOpen } from "./Sidebar";
 import { Icon } from "./icons";
-import { AgentAvatar, avatarOf, railOpen, setRailOpen } from "./Profile";
+import { railOpen, setRailOpen } from "./Profile";
 import { TaskStatus } from "./Tasks";
 
 // ---------- cached per-agent log views ----------
@@ -24,10 +24,21 @@ function LogView(p: { log: NodeLog }) {
         </button>
       </Show>
       <For each={p.log.rows()}>
-        {(row) => {
+        {(row, i) => {
           const el = <RowView row={row} node={p.log.id} />;
           if (row.fresh && el instanceof HTMLElement) el.classList.add("enter");
-          return el;
+          // Delta's gutter: the user's avatar on each message, the agent's once per turn
+          const side = sideOf(row);
+          const prev = (): Row | undefined => p.log.rows()[i() - 1];
+          const gutter = () => side === "user" || (side === "agent" && (!prev() || sideOf(prev()!) !== "agent"));
+          return (
+            <>
+              <Show when={gutter()}>
+                <Gutter row={row} node={p.log.id} />
+              </Show>
+              {el}
+            </>
+          );
         }}
       </For>
       <Live log={p.log} />
@@ -53,7 +64,7 @@ export function dropView(id: string) {
 
 // ---------- history search (FTS5 on the server, same path as the history_search tool) ----------
 const [searchOpen, setSearchOpen] = createSignal(false);
-const KIND_LABEL: Record<string, string> = { user: "you", text: "agent", thinking: "thinking", tool_call: "tool", compaction: "summary", question: "question", error: "error" };
+const KIND_LABEL: Record<string, string> = { user: "you", text: "agent", thinking: "thinking", tool_call: "tool", compaction: "summary", question: "question", error: "error", child_report: "child report", routine_report: "routine report" };
 const when = (ms: number) => new Date(ms).toLocaleString([], { dateStyle: "short", timeStyle: "short" });
 
 /** A snippet with «matches» as <mark>. */
@@ -148,17 +159,23 @@ function SearchBar() {
   );
 }
 
-const fmtTokens = (n: number) => (n >= 1000 ? (n / 1000).toFixed(n >= 100000 ? 0 : 1) + "k" : String(n));
-
 function Head() {
   const n = () => node(current());
   let title!: HTMLInputElement;
   let model!: HTMLSelectElement;
   let effort!: HTMLSelectElement;
-  // the title field hugs its text, like an inline heading
+  // the title field hugs its text, like Delta's title bar title
+  // the title is as wide as its text (measured: `ch` overshoots a proportional font), so the
+  // status sits right after it
+  const measure = document.createElement("canvas").getContext("2d");
   const fit = () => {
-    title.style.width = Math.min(48, Math.max(8, title.value.length + 2)) + "ch";
+    const cs = getComputedStyle(title);
+    if (!measure) return void (title.style.width = Math.min(56, Math.max(6, title.value.length + 1)) + "ch");
+    measure.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+    const pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight) + parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth);
+    title.style.width = Math.ceil(measure.measureText(title.value || " ").width + pad + 2) + "px";
   };
+  document.fonts?.ready.then(() => fit());
   createEffect(() => {
     const t = n()?.title ?? "";
     if (document.activeElement !== title) {
@@ -166,12 +183,7 @@ function Head() {
       fit();
     }
   });
-  const models = () => {
-    const x = n();
-    if (!x) return [];
-    const eng = engines().find((e) => e.name === x.engine);
-    return [...new Set([...(eng?.models ?? []), x.model])];
-  };
+  const models = () => modelsOf(n());
   createEffect(() => {
     models();
     const m = n()?.model;
@@ -181,15 +193,7 @@ function Head() {
     const e = n()?.effort;
     if (e !== undefined) effort.value = e;
   });
-  const inTurn = () => {
-    const x = n();
-    return !!x && (!!turn[x.id] || x.status === "working" || x.status === "waiting");
-  };
-  const usage = () => n()?.usage || { context: 0, window: 200000 };
-  const pct = () => {
-    const u = usage();
-    return u.window ? Math.min(100, (u.context / u.window) * 100) : 0;
-  };
+  const inTurn = () => inTurnOf(n());
   const ro = () => !!n()?.readonly;
   const status = () => {
     const x = n();
@@ -226,110 +230,65 @@ function Head() {
   };
   return (
     <header id="chat-head">
-      <div class="head-row">
+      <div class="titlebar head-row">
         <Show when={!sideOpen()}>
           <button id="btn-side-open" class="icon-btn" title="Show the agent list" aria-label="Show the agent list" onClick={() => setSideOpen(true)}>
             <Icon name="sidebar" />
           </button>
         </Show>
-        <Show when={n()}>
-          <AgentAvatar id="head-avatar" avatar={avatarOf(n()!)} />
+        <input
+          id="head-title"
+          ref={title}
+          class="title-input"
+          aria-label="Agent title"
+          spellcheck={false}
+          onInput={fit}
+          onChange={() => n() && send({ op: "rename", node: n()!.id, title: title.value })}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              title.blur();
+            }
+          }}
+        />
+        <Show when={n()?.main}>
+          <span class="main-chip" title="The main bot: the chat that opens first. It delegates work to children.">
+            Main
+          </span>
         </Show>
-        <div class="head-titles">
-          <div class="title-line">
-            <input
-              id="head-title"
-              ref={title}
-              class="title-input"
-              aria-label="Agent title"
-              spellcheck={false}
-              onInput={fit}
-              onChange={() => n() && send({ op: "rename", node: n()!.id, title: title.value })}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  title.blur();
-                }
-              }}
-            />
-            <Show when={n()?.main}>
-              <span class="main-chip" title="The main bot: the chat that opens first. It delegates work to children.">
-                <Icon name="star" />
-                Main
-              </span>
-            </Show>
-            <span id="head-status" class={"status-chip pill " + (n()?.status ?? "")}>
-              {status()}
-            </span>
-          </div>
-          <div class="head-meta" id="head-meta">
-            <Show when={n()?.parent && tree.nodes[n()!.parent!]}>
-              <a
-                id="head-parent"
-                href={"?chat=" + n()!.parent}
-                title={n()!.delegated ? "Delegated by this agent: each finished turn is reported to it" : "Parent agent"}
-                onClick={(e) => {
-                  e.preventDefault();
-                  openNode(n()!.parent!);
-                }}
-              >
-                <Icon name="up" />
-                {(n()!.delegated ? "reports to " : "child of ") + tree.nodes[n()!.parent!].title}
-              </a>
-            </Show>
-            <span id="head-engine">{n() ? engineLabel(n()!.engine) : ""}</span>
-            <span class="model">{n() ? `${n()!.model} · ${n()!.effort}` : ""}</span>
-            <span class={"mode " + (n()?.perm_mode ?? "")} title={n()?.perm_mode === "ask" ? "Ask mode: approvals come to you" : "Auto mode: the console answers approvals"}>
-              <Icon name={n()?.perm_mode === "auto" ? "zap" : "shield"} />
-              {n()?.perm_mode}
-            </span>
-            <span id="head-cwd" class="path" title={(n()?.cwd ?? "") + (n()?.project ? `\nworktree of ${n()!.project}` : "")}>
-              {n()?.cwd}
-            </span>
-            <span id="head-branch" class="path branch" title="Git branch in this agent's folder" hidden={!n()?.branch}>
-              {n()?.branch}
-            </span>
-          </div>
-        </div>
+        <Show when={n()?.parent && tree.nodes[n()!.parent!]}>
+          <a
+            id="head-parent"
+            href={"?chat=" + n()!.parent}
+            title={n()!.delegated ? "Delegated by this agent: each finished turn is reported to it" : "Parent agent"}
+            onClick={(e) => {
+              e.preventDefault();
+              openNode(n()!.parent!);
+            }}
+          >
+            {(n()!.delegated ? "reports to " : "child of ") + tree.nodes[n()!.parent!].title}
+          </a>
+        </Show>
+        <span id="head-status" class={"status-text " + (n()?.status ?? "")}>
+          {status()}
+        </span>
         <span class="grow" />
-        <button id="btn-interrupt" class="btn small danger" hidden={!inTurn()} onClick={() => send({ op: "interrupt", node: current() })}>
+        <button id="btn-interrupt" class="ghost-btn danger" hidden={!inTurn()} title="Stop the current turn" onClick={() => send({ op: "interrupt", node: current() })}>
           <Icon name="stop" />
           Stop
         </button>
         <TaskStatus />
-        <div
-          id="ctx-meter"
-          class={"ctx" + (pct() >= 90 ? " hot" : pct() >= 70 ? " warn" : "")}
-          title={(() => {
-            const u = usage();
-            return `${u.context.toLocaleString()} tokens in context of ${u.window.toLocaleString()} (${pct().toFixed(0)}%)` + (u.turns ? ` · ${u.turns} turns` : "") + (u.cost ? ` · $${u.cost.toFixed(4)}` : "");
-          })()}
+        <button
+          id="btn-search"
+          class={"icon-btn" + (searchOpen() ? " on" : "")}
+          title="Search this agent's history"
+          aria-label="Search this agent's history"
+          aria-pressed={searchOpen()}
+          onClick={() => (searchOpen() ? (setSearchOpen(false), setSearchHits(null)) : setSearchOpen(true))}
         >
-          <span class="ctx-bar">
-            <span class="ctx-fill" style={{ width: pct().toFixed(1) + "%" }} />
-          </span>
-          <span class="ctx-label">{`${fmtTokens(usage().context)} / ${fmtTokens(usage().window)}`}</span>
-        </div>
+          <Icon name="search" />
+        </button>
         <div class="head-tools">
-          <button
-            id="btn-search"
-            class={"icon-btn" + (searchOpen() ? " on" : "")}
-            title="Search this agent's history"
-            aria-pressed={searchOpen()}
-            onClick={() => (searchOpen() ? (setSearchOpen(false), setSearchHits(null)) : setSearchOpen(true))}
-          >
-            <Icon name="search" />
-          </button>
-          <button
-            id="btn-rail"
-            class={"icon-btn" + (railOpen() ? " on" : "")}
-            title={n()?.parent ? "Profile and memory" : "Profile, memory, schedules and webhooks"}
-            aria-pressed={railOpen()}
-            hidden={ro()}
-            onClick={() => setRailOpen(!railOpen())}
-          >
-            <Icon name="panel" />
-          </button>
           <button
             id="btn-agent-menu"
             ref={menuBtn}
@@ -343,39 +302,38 @@ function Head() {
             <Icon name="more" />
           </button>
           <div id="agent-pop" class="popover" ref={pop} hidden={!menuOpen()} role="dialog" aria-label="Agent settings">
-            <div class="pop-sec">
-              <label class="pop-field">
-                <span>Model</span>
-                <span class="select">
-                  <select id="head-model" ref={model} title="Model" disabled={ro()} onChange={(e) => send({ op: "model", node: current(), model: e.currentTarget.value })}>
-                    <For each={models()}>{(m) => <option value={m}>{m}</option>}</For>
-                  </select>
-                </span>
-              </label>
-              <label class="pop-field">
-                <span>Effort</span>
-                <span class="select">
-                  <select id="head-effort" ref={effort} title="Effort" disabled={ro()} onChange={(e) => send({ op: "model", node: current(), effort: e.currentTarget.value })}>
-                    <option value="low">low</option>
-                    <option value="medium">medium</option>
-                    <option value="high">high</option>
-                  </select>
-                </span>
-              </label>
-              <div class="pop-field">
-                <span>Approvals</span>
-                <button
-                  id="btn-mode"
-                  type="button"
-                  class={"seg " + (n()?.perm_mode ?? "")}
-                  title="Approval mode for this agent and everything under it"
-                  disabled={ro()}
-                  onClick={() => n() && send({ op: "mode", node: n()!.id, mode: n()!.perm_mode === "auto" ? "ask" : "auto" })}
-                >
-                  <Icon name={n()?.perm_mode === "auto" ? "zap" : "shield"} />
-                  {n()?.perm_mode === "auto" ? "auto" : "ask"}
-                </button>
-              </div>
+            <div class="pop-title">Agent</div>
+            <label class="pop-field">
+              <span>Model</span>
+              <span class="select">
+                <select id="head-model" ref={model} title="Model" disabled={ro()} onChange={(e) => send({ op: "model", node: current(), model: e.currentTarget.value })}>
+                  <For each={models()}>{(m) => <option value={m}>{m}</option>}</For>
+                </select>
+              </span>
+            </label>
+            <label class="pop-field">
+              <span>Effort</span>
+              <span class="select">
+                <select id="head-effort" ref={effort} title="Effort" disabled={ro()} onChange={(e) => send({ op: "model", node: current(), effort: e.currentTarget.value })}>
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                </select>
+              </span>
+            </label>
+            <div class="pop-field">
+              <span>Approvals</span>
+              <button
+                id="btn-mode"
+                type="button"
+                class={"seg " + (n()?.perm_mode ?? "")}
+                title="Approval mode for this agent and everything under it"
+                disabled={ro()}
+                onClick={() => n() && send({ op: "mode", node: n()!.id, mode: n()!.perm_mode === "auto" ? "ask" : "auto" })}
+              >
+                <Icon name={n()?.perm_mode === "auto" ? "zap" : "shield"} />
+                {n()?.perm_mode === "auto" ? "auto" : "ask"}
+              </button>
             </div>
             <div class="pop-sep" />
             <button id="btn-end" type="button" class="pop-item" hidden={n()?.status === "ended" || ro()} onClick={() => send({ op: "end", node: current() })}>
@@ -400,6 +358,7 @@ function Head() {
               <Icon name="archive" />
               {n()?.archived ? "Restore" : "Archive"}
             </button>
+            <div class="pop-sep" />
             <button
               id="btn-delete"
               type="button"
@@ -421,6 +380,18 @@ function Head() {
             </button>
           </div>
         </div>
+        <span class="bar-sep" />
+        <button
+          id="btn-rail"
+          class={"icon-btn" + (railOpen() ? " on" : "")}
+          title={n()?.parent ? "Profile and memory" : "Profile, memory, routines and skills"}
+          aria-label="Toggle the right pane"
+          aria-pressed={railOpen()}
+          hidden={ro()}
+          onClick={() => setRailOpen(!railOpen())}
+        >
+          <Icon name="panel" />
+        </button>
       </div>
       <SearchBar />
     </header>
@@ -466,15 +437,16 @@ export function Chat(): JSX.Element {
         id="log-wrap"
         ref={wrap}
         onClick={(e) => {
-          // Clicking the log focuses the composer (unless selecting text or clicking a control).
-          if ((e.target as HTMLElement).closest("button, a, details, .out, pre, input, .card")) return;
+          // Clicking the document focuses the composer (unless selecting text or clicking a control).
+          if ((e.target as HTMLElement).closest("button, a, details, .out, pre, input, select, textarea, .card, .xcard")) return;
           if (String(getSelection())) return;
           view.focusInput();
         }}
       >
         <div id="log" ref={log} role="log" aria-live="polite" />
+        <Composer />
       </div>
-      <Composer />
+      <StatusBar />
     </section>
   );
 }

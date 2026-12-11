@@ -33,7 +33,7 @@ impl Manager {
     }
 
     /// The top-level agent above `id` (itself if it is one): the chat its progress notes go to.
-    fn root_of(&self, id: &str) -> Option<String> {
+    pub(super) fn root_of(&self, id: &str) -> Option<String> {
         let mut cur = self.store.get(id)?;
         while let Some(p) = cur.parent.as_deref().and_then(|p| self.store.get(p)) {
             cur = p;
@@ -155,6 +155,15 @@ impl Manager {
     /// The child's report went up: the task is done (or failed).
     pub(super) fn task_reported(&mut self, id: &str, ok: bool, report: &str) {
         let Some(t) = self.own_task(id) else { return };
+        // its draft PR is still open: the task goes back to waiting in review (a question
+        // or a revision since does not close it); merged or closed comes from GitHub
+        if let Some(pr) = t.pr.as_ref().filter(|p| matches!(p["state"].as_str(), Some("draft" | "ready"))) {
+            let n = pr["number"].as_u64().unwrap_or(0);
+            if t.status != "review" {
+                self.move_task(&t.id, "review", &format!("draft PR #{n} open for review"));
+            }
+            return;
+        }
         let first = report.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
         self.move_task(&t.id, if ok { "done" } else { "failed" }, first);
     }
@@ -372,7 +381,7 @@ impl Manager {
     /// Stops what the child is doing and gives it a replacement brief: the interrupted turn
     /// does not report, its busy children are stopped too, the old and new briefs go into its
     /// history, and the new brief starts its next turn.
-    fn redirect(&mut self, caller: Option<&str>, id: &str, brief: &str) -> Result<Value, String> {
+    pub(super) fn redirect(&mut self, caller: Option<&str>, id: &str, brief: &str) -> Result<Value, String> {
         let from = caller.and_then(|c| self.store.get(c)).map(|c| c.title.clone()).unwrap_or_else(|| "the console".into());
         let task = self.own_task(id);
         let old = task.as_ref().map(|t| t.brief.clone()).filter(|b| !b.is_empty()).unwrap_or_else(|| "(no brief on record)".into());

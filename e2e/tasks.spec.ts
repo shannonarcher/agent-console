@@ -4,7 +4,14 @@
 // chat, and finished tasks collapse into "Recently closed".
 // The bot's tool calls are made here over MCP with the bot's node id, as Claude Code would.
 import { test, expect, type Page } from "@playwright/test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+
+/** A git project: children get worktrees and branches of it (a plain folder is used as it is, B31). */
+function gitProject(dir: string) {
+  if (existsSync(`${dir}/.git`)) return;
+  for (const args of [["init", "-q", "-b", "main"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "init"]]) execFileSync("git", args, { cwd: dir });
+}
 
 const SHOT = "/tmp/results";
 const STATE = process.env.STATE_DIR ?? "/tmp/state";
@@ -27,7 +34,7 @@ async function mcp(caller: string, tool: string, args: Record<string, unknown>) 
 async function openMain(page: Page): Promise<string> {
   await page.goto("/");
   if (!(await page.locator(".main-chip").isVisible().catch(() => false))) {
-    await page.getByRole("button", { name: "+ New", exact: true }).click();
+    await page.locator("#btn-new").click();
     const dlg = page.locator("#dlg-new");
     await dlg.locator('[name="title"]').fill("Main bot");
     await dlg.locator('[name="engine"]').selectOption("mock");
@@ -35,13 +42,14 @@ async function openMain(page: Page): Promise<string> {
     await dlg.getByRole("button", { name: "Start" }).click();
   }
   await expect(page.locator(".main-chip")).toBeVisible();
-  await page.evaluate(() => document.documentElement.setAttribute("data-theme", "console-dark"));
+  await page.evaluate(() => document.documentElement.setAttribute("data-theme", "delta-dark"));
   return new URL(page.url()).searchParams.get("chat")!;
 }
 
 test("tasks: panel, needs you, open the agent, redirect, recently closed", async ({ page }) => {
   mkdirSync(`${PROJECTS}/demo`, { recursive: true });
   writeFileSync(`${PROJECTS}/demo/README.md`, "# demo\n");
+  gitProject(`${PROJECTS}/demo`);
   const mainId = await openMain(page);
   const panel = page.locator("#tasks");
   await expect(panel).toBeVisible();
@@ -72,7 +80,7 @@ test("tasks: panel, needs you, open the agent, redirect, recently closed", async
   await page.evaluate(() => document.documentElement.setAttribute("data-theme", "console-light"));
   await page.mouse.move(640, 400);
   await page.screenshot({ path: `${SHOT}/33-light-main.png`, animations: "disabled" });
-  await page.evaluate(() => document.documentElement.setAttribute("data-theme", "console-dark"));
+  await page.evaluate(() => document.documentElement.setAttribute("data-theme", "delta-dark"));
 
   // click the task: the agent's own chat, where the approval waits
   await askRow.locator(".task-title").click();

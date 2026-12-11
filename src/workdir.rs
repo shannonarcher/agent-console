@@ -5,7 +5,8 @@
 //!   A project that is not a git repository yet is `git init`ed first.
 //! - No project (a brand-new top-level agent): a fresh folder `<projects dir>/<slug>`,
 //!   `git init`ed.
-//! - An explicitly chosen folder used directly (empty, missing, or not owned by anyone).
+//! - An explicitly chosen folder used directly (empty, missing, or not owned by anyone),
+//!   `git init`ed unless the spawn asked for a plain folder.
 //!
 //! Plain `git` through std::process; nothing here deletes or rewrites existing work.
 use std::path::{Path, PathBuf};
@@ -83,12 +84,23 @@ pub fn branch_of(dir: &str) -> Option<String> {
     git(Path::new(dir), &["rev-parse", "--abbrev-ref", "HEAD"]).ok().filter(|b| !b.is_empty() && b != "HEAD")
 }
 
-/// `git init` (if needed) and make sure HEAD has a commit, so worktrees can branch from it.
-/// A folder initialised here gets its existing files in that first commit, so a worktree
-/// of it starts with them.
-fn ensure_repo(dir: &Path) -> Result<PathBuf, String> {
+/// Whether `path` is inside a git repository.
+pub fn in_repo(path: &str) -> bool {
+    git(Path::new(path), &["rev-parse", "--show-toplevel"]).is_ok()
+}
+
+/// `git init` (if needed and `may_init`) and make sure HEAD has a commit, so worktrees can
+/// branch from it. Only a folder the console made, or an empty one, may be initialised
+/// (B31): a folder of the user's files is never turned into a repository.
+fn ensure_repo(dir: &Path, may_init: bool) -> Result<PathBuf, String> {
     let mut fresh = false;
     if git(dir, &["rev-parse", "--show-toplevel"]).is_err() {
+        if holds_repos(dir) {
+            return Err(format!("{} holds git repositories; the console never turns it into one", display(dir)));
+        }
+        if !may_init && !is_empty_dir(dir) {
+            return Err(format!("{} is not a git repository; the console never turns a folder of yours into one", display(dir)));
+        }
         git(dir, &["init", "-q"])?;
         fresh = true;
     }
@@ -165,6 +177,58 @@ fn keep_out_of_git(root: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot write .git/info/exclude: {e}"))
 }
 
+/// Whether the absolute path `p` (which may not exist yet) is inside `dir`. Compared by
+/// canonical folder identity (see `key`); a path with `..` in it is never inside.
+pub fn inside(dir: &Path, p: &str) -> bool {
+    let path = Path::new(p);
+    if !path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return false;
+    }
+    // the nearest folder that exists, canonicalised, plus the rest of the path as written
+    let mut base = path;
+    let mut rest = vec![];
+    while !base.exists() {
+        let (Some(parent), Some(name)) = (base.parent(), base.file_name()) else { return false };
+        rest.push(name.to_string_lossy().to_string());
+        base = parent;
+    }
+    let mut k = key(&base.to_string_lossy());
+    for name in rest.iter().rev() {
+        k.push('/');
+        k.push_str(&if cfg!(windows) { name.to_lowercase() } else { name.clone() });
+    }
+    let d = key(&dir.to_string_lossy());
+    k.len() > d.len() && k.starts_with(&d) && k.as_bytes()[d.len()] == b'/'
+}
+
+/// A folder with git repositories (or worktrees) in it, up to two levels down.
+fn holds_repos(dir: &Path) -> bool {
+    let skip = ["node_modules", "target", ".git"];
+    let mut stack = vec![(dir.to_path_buf(), 0)];
+    while let Some((d, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) || skip.contains(&e.file_name().to_string_lossy().as_ref()) {
+                continue;
+            }
+            if e.path().join(".git").exists() {
+                return true;
+            }
+            if depth < 1 {
+                stack.push((e.path(), depth + 1));
+            }
+        }
+    }
+    false
+}
+
+/// A workspace folder: not inside a repository, but holding repositories (like a folder
+/// of projects). An agent works in it directly; it is never `git init`ed or worktreed.
+pub fn is_workspace(path: &str) -> bool {
+    let p = Path::new(path);
+    p.is_dir() && git(p, &["rev-parse", "--show-toplevel"]).is_err() && holds_repos(p)
+}
+
 fn is_empty_dir(p: &Path) -> bool {
     std::fs::read_dir(p).map(|mut d| d.next().is_none()).unwrap_or(false)
 }
@@ -184,19 +248,22 @@ pub fn fresh_project(projects_dir: &Path, title: &str, id: &str) -> Result<Workd
     std::fs::create_dir_all(projects_dir).map_err(|e| format!("cannot create {}: {e}", projects_dir.display()))?;
     let dir = unique(&projects_dir.join(name));
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    ensure_repo(&dir)?;
+    ensure_repo(&dir, true)?;
     let cwd = display(&canon(&dir));
     Ok(Workdir { branch: branch_of(&cwd), cwd, project: None })
 }
 
-/// Use a chosen folder as the agent's own. A missing or empty folder becomes a new git project.
-pub fn direct(path: &str) -> Result<Workdir, String> {
+/// Use a chosen folder as the agent's own, as it is. An empty folder becomes a new git
+/// project when `init` is set, and stays a plain folder otherwise; a folder that does not
+/// exist is an error, never made (B30); a folder of files outside git stays a plain folder (B31).
+pub fn direct(path: &str, init: bool) -> Result<Workdir, String> {
     let dir = PathBuf::from(path);
-    if !dir.exists() || is_empty_dir(&dir) {
-        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        ensure_repo(&dir)?;
+    if !dir.exists() {
+        return Err(format!("no such folder: {path} (create it first, or leave the folder empty for a new project)"));
     } else if !dir.is_dir() {
         return Err(format!("not a directory: {path}"));
+    } else if init && is_empty_dir(&dir) {
+        ensure_repo(&dir, true)?;
     }
     let cwd = display(&canon(&dir));
     Ok(Workdir { branch: branch_of(&cwd), cwd, project: None })
@@ -210,7 +277,7 @@ pub fn worktree(source: &str, id: &str, title: &str) -> Result<Workdir, String> 
     if !src.is_dir() {
         return Err(format!("not a directory: {source}"));
     }
-    let root = ensure_repo(&src)?;
+    let root = ensure_repo(&src, false)?;
     let root = canon(&root);
     let src_c = canon(&src);
     let rel = src_c.strip_prefix(&root).map(Path::to_path_buf).unwrap_or_default();
@@ -246,6 +313,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn paths_inside() {
+        let t = tempfile::tempdir().unwrap();
+        let shared = t.path().join("agents").join("a1").join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let s = |p: std::path::PathBuf| p.to_string_lossy().to_string();
+        assert!(inside(&shared, &s(shared.join("log.md"))));
+        assert!(inside(&shared, &s(shared.join("new").join("deeper").join("x.md"))), "folders that do not exist yet");
+        assert!(!inside(&shared, &s(shared.clone())), "the folder itself is not a file in it");
+        assert!(!inside(&shared, &s(shared.join("..").join("memory.md"))));
+        assert!(!inside(&shared, &s(t.path().join("agents").join("a1").join("shared-not").join("x"))));
+        assert!(!inside(&shared, &s(t.path().join("agents").join("a2").join("shared").join("x"))));
+        assert!(!inside(&shared, "shared/log.md"), "relative paths never count");
+        if cfg!(windows) {
+            assert!(inside(&shared, &s(shared.join("log.md")).to_uppercase()), "case-insensitive on Windows");
+        }
+    }
+
+    #[test]
     fn slugs() {
         assert_eq!(slug("Fix the rename bug!"), "fix-the-rename-bug");
         assert_eq!(slug("  ** "), "");
@@ -278,13 +363,18 @@ mod tests {
         let c = worktree(&w1.cwd, "a5", "child").unwrap();
         assert!(Path::new(&c.cwd).join("f.txt").exists());
 
-        // a plain folder with files becomes a repo (its files in the first commit), then a worktree
+        // a plain folder of the user's files is never turned into a repo (B31): no worktree of
+        // it, and direct use leaves it as it is; a missing folder is never made (B30)
         let plain = t.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         std::fs::write(plain.join("readme.md"), "hi").unwrap();
-        let p = worktree(&plain.to_string_lossy(), "a6", "").unwrap();
-        assert!(p.cwd.replace('\\', "/").ends_with("plain-worktrees/a6"), "{}", p.cwd);
-        assert!(Path::new(&p.cwd).join("readme.md").exists(), "existing files are in the worktree");
+        let e = worktree(&plain.to_string_lossy(), "a6", "").unwrap_err();
+        assert!(e.contains("not a git repository"), "{e}");
+        let p = direct(&plain.to_string_lossy(), true).unwrap();
+        assert!(p.branch.is_none() && !plain.join(".git").exists(), "{p:?}");
+        let gone = t.path().join("nope");
+        assert!(direct(&gone.to_string_lossy(), true).unwrap_err().contains("no such folder"));
+        assert!(!gone.exists());
         // pointed at a subfolder of a repository: same subfolder inside the worktree
         std::fs::create_dir_all(Path::new(&w1.cwd).join("web")).unwrap();
         std::fs::write(Path::new(&w1.cwd).join("web/app.ts"), "x").unwrap();
@@ -294,33 +384,46 @@ mod tests {
         assert!(s.cwd.replace('\\', "/").ends_with("tic-tac-toe-worktrees/a7-web/web"), "{}", s.cwd);
         assert!(Path::new(&s.cwd).join("app.ts").exists());
 
-        // initialising a folder never commits secrets, build output or large files
+        // a folder of the user's files (secrets, build output) is refused untouched: no
+        // .git, no .gitignore written into it (B31)
         let app = t.path().join("app");
-        for (f, body) in [("readme.md", "keep"), (".env", "TOKEN=x"), ("node_modules/pkg/index.js", "x"), ("dist/app.js", "x"), ("src/main.ts", "keep")] {
+        for (f, body) in [("readme.md", "keep"), (".env", "TOKEN=x"), ("node_modules/pkg/index.js", "x"), ("src/main.ts", "keep")] {
             std::fs::create_dir_all(app.join(f).parent().unwrap()).unwrap();
             std::fs::write(app.join(f), body).unwrap();
         }
-        let w = worktree(&app.to_string_lossy(), "a8", "app").unwrap();
-        let wp = Path::new(&w.cwd);
-        assert!(wp.join("readme.md").exists() && wp.join("src/main.ts").exists() && wp.join(".gitignore").exists());
-        assert!(!wp.join(".env").exists() && !wp.join("node_modules").exists() && !wp.join("dist").exists());
-        assert!(app.join(".env").exists(), "the user's files stay where they are");
-        // a folder with its own .gitignore keeps it unchanged; secrets and large files still stay out
-        let own = t.path().join("own");
-        std::fs::create_dir_all(&own).unwrap();
-        std::fs::write(own.join(".gitignore"), "custom\n").unwrap();
-        std::fs::write(own.join(".env.local"), "x").unwrap();
-        std::fs::write(own.join("ok.txt"), "x").unwrap();
-        std::fs::File::create(own.join("huge.dat")).unwrap().set_len(LARGE + 1).unwrap();
-        let w = worktree(&own.to_string_lossy(), "a9", "own").unwrap();
-        let wp = Path::new(&w.cwd);
-        assert_eq!(std::fs::read_to_string(own.join(".gitignore")).unwrap(), "custom\n");
-        assert!(wp.join("ok.txt").exists());
-        assert!(!wp.join(".env.local").exists() && !wp.join("huge.dat").exists());
+        assert!(worktree(&app.to_string_lossy(), "a8", "app").is_err());
+        assert!(!app.join(".git").exists() && !app.join(".gitignore").exists());
+        // an empty folder may become a new project, with the console's .gitignore
+        let empty = t.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let w = direct(&empty.to_string_lossy(), true).unwrap();
+        assert!(w.branch.is_some() && empty.join(".gitignore").exists(), "{w:?}");
 
-        // direct use: a missing folder is created and initialised
-        let d = direct(&t.path().join("mine").to_string_lossy()).unwrap();
+        // a folder of repositories is a workspace: never initialised, never worktreed
+        let ws = t.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("notes.md"), "x").unwrap();
+        let inner = fresh_project(&ws, "inner", "b1").unwrap();
+        assert!(is_workspace(&ws.to_string_lossy()));
+        assert!(!is_workspace(&inner.cwd), "a repository is not a workspace");
+        assert!(!is_workspace(&plain.to_string_lossy()));
+        let e = worktree(&ws.to_string_lossy(), "b2", "x").unwrap_err();
+        assert!(e.contains("holds git repositories"), "{e}");
+        assert!(!ws.join(".git").exists() && !ws.join(".gitignore").exists());
+        let deep = t.path().join("deep");
+        fresh_project(&deep.join("group"), "proj", "b3").unwrap();
+        assert!(is_workspace(&deep.to_string_lossy()), "repos two levels down count");
+
+        // direct use: an empty folder is initialised (a missing one is refused, above)
+        std::fs::create_dir_all(t.path().join("mine")).unwrap();
+        let d = direct(&t.path().join("mine").to_string_lossy(), true).unwrap();
         assert!(Path::new(&d.cwd).join(".git").exists());
         assert!(d.project.is_none());
+        // ... or left a plain folder when asked: no git init, no branch
+        let plain = t.path().join("plain-empty");
+        std::fs::create_dir_all(&plain).unwrap();
+        let d = direct(&plain.to_string_lossy(), false).unwrap();
+        assert!(!plain.join(".git").exists() && std::fs::read_dir(&plain).unwrap().next().is_none());
+        assert!(d.branch.is_none() && d.project.is_none());
     }
 }

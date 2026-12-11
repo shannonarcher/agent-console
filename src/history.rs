@@ -106,6 +106,10 @@ pub fn index_text(ev: &Value) -> Option<String> {
             t
         }
         "subagent" => s("title"),
+        "child_report" => format!("{}
+{}", s("title"), s("text")),
+        "routine_report" => format!("{}
+{}", s("name"), s("text")),
         _ => return None,
     };
     let text = text.trim();
@@ -220,6 +224,12 @@ fn schema(conn: &Connection) -> rusqlite::Result<()> {
             "ALTER TABLE files ADD COLUMN mtime INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE files ADD COLUMN tail INTEGER NOT NULL DEFAULT 0;",
         )?;
+    }
+    // Version 1 indexes child and routine reports: forget the fingerprints so every
+    // transcript is read again once.
+    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v < 1 {
+        conn.execute_batch("DELETE FROM files; PRAGMA user_version = 1;")?;
     }
     Ok(())
 }
@@ -508,6 +518,8 @@ mod tests {
         assert!(search(&h, &["a2"], "frobnicator").is_empty());
         // status noise is not indexed
         h.put("a1", &json!({"seq": 2, "ts": 6, "kind": "status", "text": "frobnicator resumed"}));
+        assert!(index_text(&json!({"kind": "child_report", "title": "units-cli", "text": "added --list"})).unwrap().contains("--list"));
+        assert!(index_text(&json!({"kind": "routine_report", "name": "md count", "text": "2 .md files"})).unwrap().contains("md count"));
         assert_eq!(search(&h, &["a1"], "frobnicator").len(), 1);
         // a patched tool call is re-indexed with its output
         h.put("a1", &json!({"seq": 3, "ts": 7, "kind": "tool_call", "name": "Bash", "title": "run", "input": {"command": "ls"}, "status": "running"}));

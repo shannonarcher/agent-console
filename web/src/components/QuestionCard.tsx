@@ -26,11 +26,11 @@ export function QuestionCard(p: { q: Ev; node: string }) {
               <div class="qa">
                 <span class="q">{q.question}</span>
                 {" → "}
-                <b>{answers()[q.question] ?? (p.q.status === "cancelled" ? "no answer" : "")}</b>
+                <b>{answers()[q.question] ?? (p.q.status === "cancelled" || p.q.status === "interrupted" ? "no answer" : "")}</b>
               </div>
             )}
           </For>
-          <div class="outcome">{p.q.status === "cancelled" ? "Question cancelled" : `Answered by ${BY[String(p.q.by)] ?? String(p.q.by ?? "you")}`}</div>
+          <div class="outcome">{p.q.status === "interrupted" ? "Interrupted by a console restart" : p.q.status === "cancelled" ? "Question cancelled" : `Answered by ${BY[String(p.q.by)] ?? String(p.q.by ?? "you")}`}</div>
         </div>
       }
     >

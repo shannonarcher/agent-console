@@ -1,17 +1,28 @@
 //! Tasks: one record per piece of work in the tree. Every `delegate` makes one (owned by the
 //! new child, its status following the child: queued, working, needs you, done, failed,
 //! stopped), and an agent can make tasks for work it does itself (`task_create`). Each has a
-//! one-line update that its owner or an ancestor can rewrite. Saved in `state/tasks.json`.
+//! one-line update that its owner or an ancestor can rewrite. A task whose agent opened a
+//! draft PR waits in "review" (with the PR on the task) until the PR is merged or closed.
+//! Saved in `state/tasks.json`.
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::now_ms;
 
-pub const STATUSES: [&str; 6] = ["queued", "working", "needs_you", "done", "failed", "stopped"];
+/// Closed run tasks kept per routine (by title).
+const KEEP_ROUTINE_TASKS: usize = 5;
 
+pub const STATUSES: [&str; 7] = ["queued", "working", "needs_you", "review", "done", "failed", "stopped"];
+
+/// Its agent is (or should be) at work on it.
 pub fn is_open(status: &str) -> bool {
     matches!(status, "queued" | "working" | "needs_you")
+}
+
+/// Not closed: open, or waiting in review on a draft PR.
+pub fn is_live(status: &str) -> bool {
+    is_open(status) || status == "review"
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -47,6 +58,9 @@ pub struct Task {
     /// When the last progress note from an update went to the main chat (throttle).
     #[serde(default)]
     pub noted: u64,
+    /// The draft PR its agent opened: {url, number, repo, branch, base, title, state}.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -121,9 +135,10 @@ impl Tasks {
             needs: None,
             created: now,
             updated: now,
-            closed: (!is_open(status)).then_some(now),
+            closed: (!is_live(status)).then_some(now),
             mentioned: false,
             noted: 0,
+            pr: None,
         };
         self.next += 1;
         self.list.push(t.clone());
@@ -153,17 +168,32 @@ impl Tasks {
         let old = std::mem::replace(&mut t.status, status.into());
         let now = now_ms();
         t.updated = now;
-        t.closed = if is_open(status) { None } else { Some(t.closed.unwrap_or(now)) };
+        t.closed = if is_live(status) { None } else { Some(t.closed.unwrap_or(now)) };
         if status != "needs_you" {
             t.needs = None;
         }
         Some(old)
     }
 
-    /// Drops tasks closed more than a week ago (the panel only shows recent ones).
+    /// Drops tasks closed more than a week ago (the panel only shows recent ones), and of
+    /// each routine's run tasks keeps only the last few closed ones (B24: a routine every
+    /// minute would otherwise keep a week of them).
     pub fn prune(&mut self, now: u64) -> bool {
         let n = self.list.len();
         self.list.retain(|t| t.closed.is_none_or(|c| now.saturating_sub(c) < 7 * 24 * 3600 * 1000));
+        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut drop: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // newest first: the list is in creation order, and the sort below is stable
+        let mut closed: Vec<&Task> = self.list.iter().rev().filter(|t| t.closed.is_some() && t.auto && t.title.starts_with("Routine: ")).collect();
+        closed.sort_by_key(|t| std::cmp::Reverse(t.closed));
+        for t in closed {
+            let k = seen.entry(t.title.clone()).or_default();
+            *k += 1;
+            if *k > KEEP_ROUTINE_TASKS {
+                drop.insert(t.id.clone());
+            }
+        }
+        self.list.retain(|t| !drop.contains(&t.id));
         n != self.list.len()
     }
 }
@@ -197,6 +227,26 @@ mod tests {
         assert_eq!(t2.get(&b.id).unwrap().status, "working");
         let mut t2 = t2;
         assert_eq!(t2.create("next", None, None, false, "queued", "").id, "t3", "ids keep counting");
+    }
+
+    /// B24: only the last few closed run tasks of each routine are kept.
+    #[test]
+    fn routine_run_tasks_are_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = Tasks::open(dir.path());
+        for i in 0..8 {
+            let a = t.create("Routine: Log watch", Some(&format!("a{i}")), Some("a1"), true, "working", "");
+            t.set_status(&a.id, "done");
+        }
+        let live = t.create("Routine: Log watch", Some("a9"), Some("a1"), true, "working", "").id;
+        let other = t.create("Routine: Other", Some("a10"), Some("a1"), true, "working", "").id;
+        t.set_status(&other, "done");
+        assert!(t.prune(now_ms()));
+        let closed = t.list.iter().filter(|x| x.title == "Routine: Log watch" && x.closed.is_some()).count();
+        assert_eq!(closed, KEEP_ROUTINE_TASKS);
+        assert!(t.get(&live).is_some() && t.get(&other).is_some());
+        assert!(t.get("t1").is_none() && t.get("t8").is_some(), "the oldest go");
+        assert!(!t.prune(now_ms()));
     }
 
     #[test]

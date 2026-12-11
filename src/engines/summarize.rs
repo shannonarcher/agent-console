@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use super::{claude, grok, Registry};
+use super::{claude, grok, omp, omp_config, Registry};
 
 pub struct SummaryJob {
     pub engine: String,
@@ -29,6 +29,8 @@ impl Registry {
         }
         match engine {
             "claude" => "haiku".into(),
+            // through the AI Gateway: its cheap fast Claude
+            "omp" if agent_model.starts_with("vercel/") => "vercel/anthropic/claude-haiku-5.5".into(),
             _ => agent_model.to_string(),
         }
     }
@@ -55,8 +57,30 @@ impl Registry {
                 c.args(["-p", "-m", &job.model, "--output-format", "plain", "--tools", ""]);
                 (c, format!("{}\n\n{}", job.system, job.prompt))
             }
+            "omp" => {
+                let bin = omp::find_omp(self.omp_bin.as_deref()).ok_or("omp CLI not found")?;
+                let cfg = omp_config::OmpConfig::load(&self.state_dir);
+                let model = if job.model.is_empty() { cfg.default_model() } else { job.model.clone() };
+                let r = cfg.resolve(&model);
+                let mut c = Command::new(bin);
+                // one print-mode call: no tools, no session, no extensions, no MCP servers
+                let dir = omp_config::dir(&self.state_dir).join("summary").join("agent");
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                std::fs::write(dir.join("models.yml"), cfg.models_yml()).map_err(|e| e.to_string())?;
+                c.args(["-p", "--no-tools", "--no-session", "--no-extensions", "--no-title", "--no-skills", "--no-rules", "--no-context-files", "--model", &r.omp_model, "--system-prompt", &job.system]);
+                super::scrub_env(&mut c, "omp");
+                c.env("PI_CODING_AGENT_DIR", &dir).env_remove("OMP_PROFILE").env_remove("PI_PROFILE");
+                if let Some(p) = r.provider.as_ref().filter(|p| p.needs_key()) {
+                    let (k, _) = cfg.key(p, |n| std::env::var(n).ok()).ok_or("no key for the omp provider")?;
+                    c.env(p.key_env.clone().unwrap_or_default(), k);
+                }
+                (c, job.prompt)
+            }
             _ => return mock_summary(self.mock_step_ms, &job).await,
         };
+        if job.engine != "omp" {
+            super::scrub_env(&mut cmd, &job.engine);
+        }
         let _ = std::fs::create_dir_all(&job.cwd);
         cmd.current_dir(&job.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         #[cfg(windows)]

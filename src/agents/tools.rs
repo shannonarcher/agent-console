@@ -12,6 +12,10 @@ your chat as a [child finished] message when it is done, so you never wait for i
 your children; inspect_child shows what one is doing right now, redirect_child stops it and replaces its brief. Delegations are tasks in \
 the user's task panel (task_list, task_update; task_create for your own longer work). Each child is a real, interactive agent in the user's console tree, and the user can open it and talk to it. The \
 built-in Task/Agent subagent tool is disabled here. spawn_agent plus wait_for_agent is the blocking alternative for quick questions. To act on a timetable or on outside events, use routines (routine_create: a cron schedule, a one-off time or a webhook; each run's report lands in the owner's chat). \
+The skills library (list_skills, load_skill, save_skill) holds reusable how-tos shared by every agent: load one before a task it fits, \
+and save a procedure that worked and will be needed again. A coding child in its own worktree closes out with open_draft_pr: the console runs \
+the checks, pushes its agent/* branch and opens a draft PR (agents never push themselves). archive_finished tidies up children whose job is \
+done (report delivered or draft PR pushed): it stops them and archives them, keeping branch, transcript and memory. \
 The console keeps your full history: when your context is compacted you continue from a summary plus the recent turns, and history_search (full-text) and \
 history_read (raw events by seq) find any earlier detail, also in your children's histories. Keep durable notes with memory_read / memory_write. compact asks for a compaction at the end of your turn.";
 
@@ -196,7 +200,8 @@ impl Manager {
             return;
         }
         let r = super::spawn::SpawnReply::Mcp { prompt: s("prompt"), reply };
-        self.begin_spawn(parent, &engine, s("model"), s("effort"), s("title"), s("cwd"), mode, Some("mcp"), None, r);
+        let git_init = args.get("git_init").and_then(Value::as_bool).unwrap_or(true);
+        self.begin_spawn(parent, &engine, s("model"), s("effort"), s("title"), s("cwd"), git_init, mode, Some("mcp"), None, r);
     }
 
     pub(super) fn mcp_call(&mut self, caller: Option<&str>, tool: &str, args: &Value) -> Result<Value, String> {
@@ -236,6 +241,10 @@ impl Manager {
             "spawn_agent" | "delegate" => Err(format!("{tool} is answered when the agent's folder is ready")),
             "message_child" | "stop_child" | "resume_child" | "list_projects" => self.child_call(caller, tool, args),
             "task_create" | "task_update" | "task_list" | "inspect_child" | "redirect_child" => self.task_call(caller, tool, args),
+            "list_skills" | "load_skill" | "save_skill" | "delete_skill" => self.skill_call(caller, tool, args),
+            "list_sections" | "section_create" | "section_rename" | "section_delete" | "move_to_section" | "reorder_sections" => self.layout_call(tool, args),
+            "open_draft_pr" => Err("open_draft_pr is answered when the close-out is done".into()),
+            "archive_finished" => Err("archive_finished is answered when its checks are done".into()),
             "history_read" => {
                 let id = s("node").or_else(|| caller.map(String::from)).ok_or("missing required argument: node")?;
                 self.visible(caller, &id)?;
@@ -368,7 +377,10 @@ impl Manager {
                 if hard && decision != "deny" {
                     return Err("this request is on the hard-deny list; only the user can allow it, in the console".into());
                 }
-                self.approve(&id, &req, &decision, s("message"));
+                // a bot's "no" is the bot's, not the user's
+                let who = caller.and_then(|c| self.store.get(c)).map(|c| format!("The agent \"{}\"", c.title)).unwrap_or_else(|| "A supervising agent".into());
+                let message = s("message").or_else(|| (decision == "deny").then(|| format!("{who} denied this request on the user's behalf. Do not retry it.")));
+                self.approve(&id, &req, &decision, message)?;
                 Ok(json!({"ok": true}))
             }
             "routine_create" | "routine_update" | "routine_pause" | "routine_resume" | "routine_delete" | "routine_list" | "routine_run" => self.routine_call(caller, tool, args),

@@ -2,7 +2,8 @@
 // and variables on <html>; themes.css and style.css do the rest.
 
 export const THEMES: { grp: string; items: [string, string][] }[] = [
-  { grp: "System", items: [["system", "System (follows OS)"], ["console-dark", "Console Dark"], ["console-light", "Console Light"]] },
+  { grp: "Delta", items: [["system", "System (follows OS)"], ["delta-dark", "Delta Dark"], ["delta-light", "Delta Light"]] },
+  { grp: "Console", items: [["console-dark", "Console Dark"], ["console-light", "Console Light"]] },
   { grp: "Light", items: [["github-light", "GitHub Light"], ["catppuccin-latte", "Catppuccin Latte"], ["solarized-light", "Solarized Light"]] },
   {
     grp: "Dark",
@@ -16,7 +17,7 @@ export const THEMES: { grp: string; items: [string, string][] }[] = [
 ];
 
 export const THEME_ALIASES: Record<string, string> = {
-  light: "console-light", dark: "console-dark", chrome: "github-light", monokai: "monokai-pro",
+  light: "delta-light", dark: "delta-dark", chrome: "github-light", monokai: "monokai-pro",
   "one-dark": "one-dark-pro", catppuccin: "catppuccin-mocha", gruvbox: "gruvbox-dark",
 };
 

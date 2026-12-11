@@ -24,6 +24,11 @@ use crate::engines::Registry;
 use crate::protocol::now_ms;
 use crate::store::seq_of;
 
+/// The start of the answer when every turn is still in the verbatim tail.
+const NOTHING_YET: &str = "nothing to compact yet";
+/// The summary written from the events alone, with no model.
+const MECHANICAL: &str = "mechanical";
+
 /// What a compaction covers, fixed when it starts.
 pub(super) struct CompactJob {
     token: u64,
@@ -99,8 +104,17 @@ impl Manager {
             r.compact_requested = false;
         }
         let why = if asked { "requested".to_string() } else { format!("context at {pct}%") };
-        if let Err(e) = self.compact(id, &why) {
-            self.record(id, json!({"kind": "error", "text": format!("compaction failed: {e}")}));
+        match self.compact(id, &why) {
+            // too early to summarize: said when it was asked for, quiet when automatic
+            Err(e) if e.starts_with(NOTHING_YET) => {
+                if asked {
+                    self.record(id, json!({"kind": "status", "text": e}));
+                }
+            }
+            Err(e) => {
+                self.record(id, json!({"kind": "error", "text": format!("compaction failed: {e}")}));
+            }
+            Ok(_) => {}
         }
     }
 
@@ -135,21 +149,30 @@ impl Manager {
         let prev = self.latest_compaction(id);
         let prev_up = prev.as_ref().map(|c| c.up_to_seq).unwrap_or(0);
         let k = prev.as_ref().map(|c| c.n).unwrap_or(0) + 1;
-        let (state, up_to_seq, tail_from_seq, turns) = {
+        let (state, up_to_seq, tail_from_seq, turns, nothing_older) = {
             let events = self.store.all(id);
             if !events.iter().any(|e| e.get("kind").and_then(|k| k.as_str()) == Some("user")) {
-                return Err("nothing to compact yet".into());
+                return Err(NOTHING_YET.into());
             }
             let i = choose_tail(events, window);
             // never re-show what an earlier compaction already summarized
             let tail_from_seq = events.get(i).map(seq_of).unwrap_or_else(|| events.last().map(seq_of).unwrap_or(0) + 1).max(prev.as_ref().map(|c| c.tail_from_seq).unwrap_or(0));
             let slice: Vec<Value> = events.iter().filter(|e| seq_of(e) > prev_up && seq_of(e) < tail_from_seq).cloned().collect();
+            // A summary covers the turns before the verbatim tail. With none there, asking a
+            // model only gets a summary of nothing (describing its own folder). Asked for:
+            // there is nothing to do yet. Over the threshold: the session still restarts on
+            // the tail, with the mechanical summary and no model call.
+            let nothing_older = !slice.iter().any(|e| e.get("kind").and_then(|k| k.as_str()) == Some("user"));
+            if nothing_older && why == "requested" {
+                let kept = events.iter().filter(|e| seq_of(e) >= tail_from_seq && e.get("kind").and_then(|k| k.as_str()) == Some("user")).count();
+                return Err(format!("{NOTHING_YET}: all {kept} recent {} still kept word for word", if kept == 1 { "turn is" } else { "turns are" }));
+            }
             let state = merge(prev.as_ref().map(|c| &c.state), &slice);
             let up_to_seq = prev_up.max(tail_from_seq.saturating_sub(1));
-            (state, up_to_seq, tail_from_seq, render_tail(&slice))
+            (state, up_to_seq, tail_from_seq, render_tail(&slice), nothing_older)
         };
         let mechanical = render_summary(&state, k, up_to_seq);
-        let model = Registry::summary_model(&n.engine, &n.model, self.compact_model.as_deref());
+        let model = if nothing_older { MECHANICAL.to_string() } else { Registry::summary_model(&n.engine, &n.model, self.compact_model.as_deref()) };
         self.compact_token += 1;
         let token = self.compact_token;
         let sj = SummaryJob {
@@ -160,10 +183,15 @@ impl Manager {
             prompt: context::summary_prompt(&n.title, prev.as_ref().map(|c| c.summary.as_str()), &mechanical, &turns),
         };
         let reply = json!({"compacting": true, "n": k, "up_to_seq": up_to_seq, "tail_from_seq": tail_from_seq, "turns_summarized": state.turns, "summary_model": model});
-        self.record(id, json!({"kind": "status", "text": format!("compacting context ({why}); {model} is writing the summary")}));
+        let doing = if nothing_older { "no earlier turns to summarize".to_string() } else { format!("{model} is writing the summary") };
+        self.record(id, json!({"kind": "status", "text": format!("compacting context ({why}); {doing}")}));
         let job = CompactJob { token, why: why.to_string(), n: k, prev_up, up_to_seq, tail_from_seq, state, mechanical, usage_before: n.usage.context, model };
         self.rt.entry(id.to_string()).or_default().compacting = Some(job);
         let (reg, tx, node, timeout) = (self.registry.clone(), self.compact_tx.clone(), id.to_string(), Duration::from_secs(self.compact_timeout_secs));
+        if nothing_older {
+            let _ = tx.send(CompactDone { node, token, result: Err(String::new()) });
+            return Ok(reply);
+        }
         tokio::spawn(async move {
             let result = reg.summarize(sj, timeout).await;
             let _ = tx.send(CompactDone { node, token, result });
@@ -190,9 +218,10 @@ impl Manager {
         };
         let (summary, by) = match model_text {
             Ok(s) => (s, job.model.clone()),
+            Err(_) if job.model == MECHANICAL => (job.mechanical.clone(), MECHANICAL.to_string()),
             Err(e) => {
                 self.record(id, json!({"kind": "status", "text": format!("the summary model ({}) failed: {e}; used the mechanical summary", job.model)}));
-                (job.mechanical.clone(), "mechanical".to_string())
+                (job.mechanical.clone(), MECHANICAL.to_string())
             }
         };
         let ready = ReadyCompaction { job, summary, by };
@@ -268,7 +297,7 @@ impl Manager {
     }
 
     pub(super) fn has_console_tools(&self, engine: &str) -> bool {
-        self.mcp.is_some() && engine == "claude"
+        self.mcp.is_some() && (engine == "claude" || engine == "omp")
     }
 
     /// The compaction number the working context is built from (0: none yet).

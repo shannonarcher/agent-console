@@ -52,6 +52,9 @@ export function TaskStatus() {
   useClock();
   const text = () => statusLine(mine().open) || "no open tasks";
   const needs = () => mine().open.some((t) => t.status === "needs_you");
+  // only drafts waiting for review: nothing is at work
+  const review = () => mine().open.length > 0 && mine().open.every((t) => t.status === "review");
+  const ico = () => (needs() ? "needs_you" : review() ? "review" : mine().open.length ? "working" : "done");
   return (
     <Show when={hasPanel()}>
       <button
@@ -68,8 +71,8 @@ export function TaskStatus() {
           } else setPanelOpen(!panelOpen());
         }}
       >
-        <span class={"tico " + (needs() ? "needs_you" : mine().open.length ? "working" : "done")}>
-          <Icon name={needs() ? "st-needs_you" : mine().open.length ? "st-working" : "st-done"} />
+        <span class={"tico " + ico()}>
+          <Icon name={mine().open.length ? (`st-${ico()}` as IconName) : "checklist"} />
         </span>
         {text()}
       </button>
@@ -109,6 +112,13 @@ function TaskRow(p: { t: Task; closed?: boolean }) {
         <div class="task-line" title={line()}>
           {line()}
         </div>
+      </Show>
+      <Show when={p.t.pr?.url}>
+        <a class="task-pr" href={p.t.pr!.url!} target="_blank" rel="noopener" title={p.t.pr!.title ?? "Open the pull request"}>
+          <Icon name="pr" />
+          {`PR #${p.t.pr!.number ?? ""}`}
+          <span class={"pr-state " + (p.t.pr!.state ?? "")}>{p.t.pr!.state ?? ""}</span>
+        </a>
       </Show>
       <div class="task-meta">{meta()}</div>
     </li>
