@@ -1,6 +1,6 @@
 {
   "name": "agent-console",
-  "version": "0.1.0",
+  "version": "0.1.19",
   "private": true,
   "type": "module",
   "scripts": {
@@ -28,5 +28,8 @@
     "typescript": "^7.0.2",
     "vite": "^8.4.0",
     "vite-plugin-solid": "^2.11.17"
+  },
+  "dependencies": {
+    "@tanstack/solid-virtual": "^3.13.61"
   }
 }

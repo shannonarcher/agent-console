@@ -22,11 +22,50 @@ fn progress(m: &Value, node: &str, state: &str) -> bool {
 }
 
 #[tokio::test]
+async fn project_roadmap_edits_stay_queued_across_turns_and_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start_server(dir.path(), "5").await;
+    let mut ui = Browser::connect(&srv.base).await;
+    let main = call(&srv, None, "spawn_agent", json!({"engine": "mock", "title": "Main"})).await.unwrap();
+    let caller = main["id"].as_str();
+    let project = call(&srv, caller, "spawn_agent", json!({"engine": "mock", "title": "Demo"})).await.unwrap();
+    let owner = project["id"].as_str().unwrap();
+    let item = call(&srv, caller, "task_create", json!({
+        "title": "Demo offline mode", "owner": owner, "scope": "self", "status": "queued"
+    })).await.unwrap();
+    let id = item["id"].as_str().unwrap();
+    assert_eq!(item["owner"], owner);
+    assert_eq!(item["auto"], false);
+    ui.wait("queued in Tasks", |m| task_is(m, id, "queued")).await;
+    let mine = call(&srv, caller, "task_list", json!({"scope": "user"})).await.unwrap();
+    assert_eq!(mine["tasks"], json!([]));
+
+    // A repeat request edits the existing row, with or without an explicit queued status.
+    let list = call(&srv, caller, "task_list", json!({"scope": "tree"})).await.unwrap();
+    assert_eq!(list["tasks"], json!([item]));
+    let edit = call(&srv, caller, "task_update", json!({"task": id, "update": "Cache maps"})).await.unwrap();
+    assert_eq!(edit["status"], "queued");
+    let revised = call(&srv, caller, "task_update", json!({"task": id, "status": "queued", "update": "Cache maps and routes"})).await.unwrap();
+    ui.wait("edited in Tasks", |m| task_is(m, id, "queued") && m["tasks"][0]["update"] == "Cache maps and routes").await;
+
+    ui.send(json!({"op": "send", "node": owner, "text": "fast unrelated question"})).await;
+    ui.wait("project turn ends", |m| turn_end(m, owner)).await;
+    assert!(ui.seen(|m| task_is(m, id, "working")).is_empty());
+    let list = call(&srv, Some(owner), "task_list", json!({"scope": "tree"})).await.unwrap();
+    assert_eq!(list["tasks"], json!([revised]));
+    let saved = agent_console::tasks::Tasks::open(dir.path());
+    assert_eq!(saved.list.len(), 1);
+    assert_eq!(saved.list[0].status, "queued");
+    assert_eq!(saved.list[0].update, "Cache maps and routes");
+}
+
+#[tokio::test]
 async fn tasks_follow_children_with_progress_notes_and_needs_you() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("projects").join("demo");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(project.join("README.md"), "# demo\n").unwrap();
+    init_repo(&project);
     let srv = start_server(dir.path(), "5").await;
     let mut ui = Browser::connect(&srv.base).await;
     let hello = ui.wait("hello", |m| m["type"] == "hello").await;

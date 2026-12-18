@@ -262,7 +262,8 @@ async fn bot_drives_the_console() {
     assert_eq!(st["status"], "idle");
     let t = call(&srv, None, "read_transcript", json!({"node": dg})).await.unwrap();
     assert!(t["events"].as_array().unwrap().iter().any(|e| e["text"].as_str().map(|s| s.contains("will not run")).unwrap_or(false)), "{t}");
-    assert!(!t["events"].as_array().unwrap().iter().any(|e| e["name"] == "Bash" && e["kind"] == "tool_call"), "the denied command must not run");
+    // the announced call ends failed (denied), never done
+    assert!(!t["events"].as_array().unwrap().iter().any(|e| e["name"] == "Bash" && e["kind"] == "tool_call" && e["status"] != "failed"), "the denied command must not run");
 
     // ---- spawn cap (MCP_MAX_AGENTS=4): a, c, dg are open; one more fits, the next does not ----
     call(&srv, None, "spawn_agent", json!({"engine": "mock", "title": "Fourth"})).await.unwrap();
@@ -364,7 +365,14 @@ async fn history_tools_and_subtree_visibility() {
     assert!(call(&srv, Some(&s), "routine_pause", json!({"id": rid})).await.unwrap_err().contains("outside your subtree"));
     call(&srv, Some(&p), "routine_delete", json!({"id": rid})).await.unwrap();
 
-    // compact: self now (idle); a descendant only when it is over the threshold itself
+    // compact: self now (idle); a descendant only when it is over the threshold itself.
+    // With every turn still in the verbatim tail there is nothing to summarize yet.
+    let err = call(&srv, Some(&p), "compact", json!({})).await.unwrap_err();
+    assert!(err.starts_with("nothing to compact yet: all 1 recent turn is"), "{err}");
+    for i in 0..16 {
+        call(&srv, None, "send_message", json!({"node": p, "text": format!("fast turn {i}")})).await.unwrap();
+        call(&srv, None, "wait_for_agent", json!({"node": p, "timeout_seconds": 20})).await.unwrap();
+    }
     let started = call(&srv, Some(&p), "compact", json!({})).await.unwrap();
     assert_eq!(started["compacting"], true, "{started}");
     assert_eq!(started["summary_model"], "mock-1");

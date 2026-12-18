@@ -3,7 +3,14 @@
 // step in on a child (the parent gets a note, and the report still arrives).
 // The bot's `delegate` call is made here over MCP with the bot's node id, as Claude Code would.
 import { test, expect } from "@playwright/test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+
+/** A git project: children get worktrees and branches of it (a plain folder is used as it is, B31). */
+function gitProject(dir: string) {
+  if (existsSync(`${dir}/.git`)) return;
+  for (const args of [["init", "-q", "-b", "main"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "init"]]) execFileSync("git", args, { cwd: dir });
+}
 
 const SHOT = "/tmp/results";
 const STATE = process.env.STATE_DIR ?? "/tmp/state";
@@ -25,10 +32,11 @@ async function mcp(caller: string, tool: string, args: Record<string, unknown>) 
 test("main bot: default chat, child cards, open a child, step in, report", async ({ page }) => {
   mkdirSync(`${PROJECTS}/demo`, { recursive: true });
   writeFileSync(`${PROJECTS}/demo/README.md`, "# demo\n");
+  gitProject(`${PROJECTS}/demo`);
 
   await page.goto("/");
-  await page.evaluate(() => document.documentElement.setAttribute("data-theme", "console-dark"));
-  await page.getByRole("button", { name: "+ New", exact: true }).click();
+  await page.evaluate(() => document.documentElement.setAttribute("data-theme", "delta-dark"));
+  await page.locator("#btn-new").click();
   const dlg = page.locator("#dlg-new");
   await dlg.locator('[name="title"]').fill("Main bot");
   await dlg.locator('[name="engine"]').selectOption("mock");
@@ -36,7 +44,8 @@ test("main bot: default chat, child cards, open a child, step in, report", async
   await dlg.getByRole("button", { name: "Start" }).click();
   await expect(page.locator("#head-title")).toHaveValue("Main bot");
   await expect(page.locator(".main-chip")).toBeVisible();
-  await expect(page.locator("#tree .node", { hasText: "Main bot" }).locator(".main-mark")).toBeVisible();
+  // the main bot is pinned at the top of the list
+  await expect(page.locator("#tree-pinned .node", { hasText: "Main bot" })).toBeVisible();
   const mainId = new URL(page.url()).searchParams.get("chat")!;
 
   // the bot delegates: a card with the child's live status

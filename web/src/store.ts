@@ -11,20 +11,66 @@
 //   only moves the cached element into #log and asks the server for newer events.
 import { batch, createSignal, type Accessor, type Setter } from "solid-js";
 import { createStore, reconcile, type SetStoreFunction } from "solid-js/store";
-import type { EngineInfo, Ev, Routine, SearchHit, ServerMsg, Task, ThemeSettings, TreeNode } from "./types";
+import { appendTail } from "./standing";
+import type { CleanupItem, CodexLogin, CodexUsage, Fact, EngineHealth, EngineInfo, Ev, Layout, NotifySettings, Routine, RoutineRun, SearchHit, ServerMsg, Skill, Task, ThemeSettings, TreeNode, UpdateStatus, DocConfirm, DocRunState, StandingDoc } from "./types";
 import { contrast, luminance, parseColor, themeId } from "./themes";
 
 // ---------- tree, engines, settings ----------
 export const [tree, setTree] = createStore<{ nodes: Record<string, TreeNode>; order: string[] }>({ nodes: {}, order: [] });
+/** Sidebar sections and the manual agent order (host state; `layout` frames keep every tab in step). */
+export const [layout, setLayoutStore] = createStore<Layout>({ sections: [], order: [] });
+const setLayout = (l: Layout | undefined) => {
+  if (!l) return;
+  batch(() => {
+    setLayoutStore("sections", reconcile(l.sections, { key: "id" }));
+    setLayoutStore("order", reconcile(l.order));
+    setLayoutStore("projects", reconcile(l.projects ?? []));
+  });
+};
 export const [engines, setEngines] = createSignal<EngineInfo[]>([]);
 export const [cwd, setCwd] = createSignal("");
 export const [theme, setThemeState] = createSignal<ThemeSettings>({ theme: "system", accent: null, stripe: false });
 export const [accentWarn, setAccentWarn] = createSignal({ text: "", warn: false });
+/** Each engine CLI's login and connectors (health.rs), checked on start and hourly. */
+export const [health, setHealth] = createSignal<EngineHealth[]>([]);
+/** Host-wide usage for the current Codex login, separate from every chat's context. */
+export const [codexUsage, setCodexUsage] = createSignal<CodexUsage | null>(null);
+export const [quotaOnline, setQuotaOnline] = createSignal(false);
+/** The Codex sign-in under way (Settings > Engines > Codex). */
+export const [codexLogin, setCodexLogin] = createSignal<CodexLogin>({ state: "idle" });
+export const [notifySettings, setNotifySettings] = createSignal<NotifySettings>({ desktop: false, webhook: null, reports: true, needs_you: true });
+/** The preset actually on <html> (data-theme), which the settings radio shows as selected.
+ *  Watched rather than derived from theme(), so anything that sets the attribute is reflected. */
+export const [appliedTheme, setAppliedTheme] = createSignal(themeId(document.documentElement.getAttribute("data-theme") ?? undefined));
+new MutationObserver(() => setAppliedTheme(themeId(document.documentElement.getAttribute("data-theme") ?? undefined))).observe(document.documentElement, {
+  attributes: true,
+  attributeFilter: ["data-theme"],
+});
 export const [current, setCurrent] = createSignal<string | null>(null);
 export const [connected, setConnected] = createSignal(false);
 export const [turn, setTurn] = createStore<Record<string, boolean>>({});
 export const [openTools, setOpenTools] = createStore<Record<string, boolean>>({});
 export const [archivedOpen, setArchivedOpen] = createSignal(false);
+/** Agents that finished a turn while another chat was open (a blue dot in the list until opened). */
+export const [unread, setUnread] = createStore<Record<string, boolean>>({});
+/** The name shown next to the user's avatar (per browser; Settings > General). */
+const USER_KEY = "ac.userName";
+export const [userName, setUserNameState] = createSignal(
+  (() => {
+    try {
+      return localStorage.getItem(USER_KEY) || "You";
+    } catch {
+      return "You";
+    }
+  })(),
+);
+export function setUserName(v: string) {
+  const name = v.trim() || "You";
+  setUserNameState(name);
+  try {
+    localStorage.setItem(USER_KEY, name);
+  } catch {}
+}
 /** History search results for the open agent's search box (null: none asked). */
 export const [searchHits, setSearchHits] = createSignal<{ node: string; query: string; hits: SearchHit[] } | null>(null);
 /** Routines (all agents, reconciled by id), an agent's memory file per agent, and the
@@ -33,12 +79,50 @@ const [routineStore, setRoutineStore] = createStore<{ list: Routine[] }>({ list:
 export const routines = () => routineStore.list;
 const setRoutines = (list: Routine[]) => setRoutineStore("list", reconcile(list, { key: "id" }));
 export const [memory, setMemory] = createStore<Record<string, { text: string; path: string }>>({});
+/** The Memory tab's facts (the last list asked for) and a counter that moves on every change. */
+export const [facts, setFacts] = createSignal<{ node: string | null; query: string; list: Fact[]; total: number } | null>(null);
+export const [factsVersion, setFactsVersion] = createSignal(0);
 export const [routineSecret, setRoutineSecret] = createSignal<{ id: string; secret: string; url: string } | null>(null);
+/** A routine's whole run history, asked for when its History opens (routines carry only their last few runs). */
+export const [routineRuns, setRoutineRuns] = createStore<Record<string, RoutineRun[]>>({});
+/** An agent asked for with node_get, to open once it arrives. */
+let openWhenFetched: string | null = null;
+
+/** Opens an agent, fetching it first if the tree left it out (an ended routine run). */
+export function openOrFetch(id: string) {
+  if (tree.nodes[id]) return openNode(id);
+  openWhenFetched = id;
+  send({ op: "node_get", node: id });
+}
 /** Every task (delegations and agents' own work), for the task panel. Reconciled by id, so
  * a broadcast only touches the rows whose task changed. */
 const [taskStore, setTaskStore] = createStore<{ list: Task[] }>({ list: [] });
 export const tasks = () => taskStore.list;
 const setTasks = (list: Task[]) => setTaskStore("list", reconcile(list, { key: "id" }));
+/** Standing docs by agent id, the latest run of each action ("node/action"), and the action
+ * waiting for the user's confirmation. Pushed by the server; nothing here polls. */
+export const [docs, setDocs] = createStore<Record<string, StandingDoc | undefined>>({});
+export const [docRuns, setDocRuns] = createStore<Record<string, DocRunState | undefined>>({});
+export const [docConfirm, setDocConfirm] = createSignal<DocConfirm | null>(null);
+function applyDocRun(node: string, action: string, run: DocRunState, append?: string) {
+  const k = node + "/" + action;
+  const prev = docRuns[k];
+  let out = run.out ?? (prev && prev.started === run.started ? prev.out ?? "" : "");
+  if (append) out = appendTail(out, append);
+  setDocRuns(k, { ...run, out });
+}
+/** The skills library (reconciled by slug), and the full SKILL.md of skills opened in the
+ * Skills view. */
+const [skillStore, setSkillStore] = createStore<{ list: Skill[] }>({ list: [] });
+export const skills = () => skillStore.list;
+const setSkills = (list: Skill[]) => setSkillStore("list", reconcile(list, { key: "slug" }));
+export const [skillText, setSkillText] = createStore<Record<string, { text: string; files: string[]; dir: string }>>({});
+/** The slug of a skill this browser just saved (the view opens it). */
+export const [savedSkill, setSavedSkill] = createSignal<string | null>(null);
+/** The "Clean up finished" preview (null while it is being checked). */
+export const [cleanupPreview, setCleanupPreview] = createSignal<CleanupItem[] | null>(null);
+/** Settings > Updates, as the server last reported it. */
+export const [updateStatus, setUpdateStatus] = createSignal<UpdateStatus | null>(null);
 /** Agents with an open question card (seqs of pending "question" events per agent). */
 export const [asking, setAsking] = createStore<Record<string, boolean>>({});
 const openQuestions = new Map<string, Set<number>>();
@@ -56,11 +140,18 @@ export const node = (id: string | null) => (id ? tree.nodes[id] : undefined);
 export const mainBot = () => tree.order.find((id) => tree.nodes[id]?.main && !tree.nodes[id]?.archived);
 /** Start the main bot: a top-level agent on the default engine that delegates to children. */
 export function createMainBot() {
-  const t = theme();
-  const eng = engines().find((e) => e.name === (t.default_engine || "claude") && e.available) ?? engines().find((e) => e.available);
-  send({ op: "spawn", engine: eng?.name ?? "claude", title: "Main", main: true });
+  // The server resolves the current defaults, just like an untouched New dialog.
+  send({ op: "spawn", title: "Main", main: true });
   expectNewAgent();
 }
+/** In a turn: working, or waiting on the user mid-turn. */
+export const inTurnOf = (x: TreeNode | undefined) => !!x && (!!turn[x.id] || x.status === "working" || x.status === "waiting");
+/** The models offered for an agent: its engine's list plus its current one. */
+export const modelsOf = (x: TreeNode | undefined) => {
+  if (!x) return [];
+  const eng = engines().find((e) => e.name === x.engine);
+  return [...new Set([...(eng?.models ?? []), x.model])];
+};
 export const engineLabel = (name: string) => engines().find((e) => e.name === name)?.label ?? name;
 
 // ---------- toasts ----------
@@ -230,6 +321,7 @@ export function connect() {
     sock.send(JSON.stringify({ op: "attach", since: seq }));
   };
   sock.onclose = () => {
+    setQuotaOnline(false);
     setConnected(false);
     setTimeout(connect, retry);
     retry = Math.min(retry * 2, 5000);
@@ -323,7 +415,12 @@ function applyNow(msg: ServerMsg) {
       seq = 0;
       if (current()) openNode(current()!, true);
       break;
+    case "codex_usage":
+      setCodexUsage(msg.usage);
+      setQuotaOnline(true);
+      break;
     case "host_down":
+      setQuotaOnline(false);
       toast("engine host disconnected; reconnecting", "error");
       break;
     case "reload":
@@ -332,11 +429,55 @@ function applyNow(msg: ServerMsg) {
     case "routines":
       setRoutines(msg.routines);
       break;
+    case "health":
+      setHealth(msg.engines);
+      break;
+    case "codex_login":
+      setCodexLogin(msg.login);
+      break;
+    case "layout":
+      setLayout(msg.layout);
+      break;
+    case "doc":
+      setDocs(msg.node, reconcile(msg.doc));
+      break;
+    case "doc_run":
+      applyDocRun(msg.node, msg.action, msg.run, msg.append);
+      break;
+    case "doc_confirm":
+      setDocConfirm({ node: msg.node, action: msg.action, label: msg.label, command: msg.command, cwd: msg.cwd, by: msg.by, reason: msg.reason, changed: msg.changed });
+      break;
     case "tasks":
       setTasks(msg.tasks);
       break;
+    case "skills":
+      setSkills(msg.skills);
+      break;
+    case "cleanup_preview":
+      setCleanupPreview(msg.items);
+      break;
+    case "update_status": {
+      const { type: _t, s: _s, ...st } = msg;
+      setUpdateStatus(st as UpdateStatus);
+      break;
+    }
+    case "skill":
+      setSkillText(msg.slug, { text: msg.text, files: msg.files, dir: msg.dir });
+      break;
+    case "skill_saved":
+      setSavedSkill(msg.slug);
+      break;
     case "memory":
       setMemory(msg.node, { text: msg.text, path: msg.path });
+      break;
+    case "facts":
+      setFacts({ node: msg.node, query: msg.query, list: msg.facts, total: msg.total });
+      break;
+    case "facts_changed":
+      setFactsVersion(msg.version);
+      break;
+    case "routine_runs":
+      setRoutineRuns(msg.id, reconcile(msg.runs));
       break;
     case "routine_secret":
       setRoutineSecret({ id: msg.id, secret: msg.secret, url: msg.url });
@@ -348,9 +489,18 @@ function applyNow(msg: ServerMsg) {
       batch(() => {
         setRoutines(msg.routines ?? []);
         setTasks(msg.tasks ?? []);
+        setDocs(reconcile(msg.docs ?? {}));
+        for (const r of msg.doc_runs ?? []) applyDocRun(r.node, r.action, r.run);
+        setSkills(msg.skills ?? []);
         setTreeFrom(msg.tree);
+        setLayout(msg.layout);
         setEngines(msg.engines);
         setCwd(msg.cwd);
+        if (msg.notify) setNotifySettings(msg.notify);
+        setHealth(msg.health ?? []);
+        setCodexUsage(msg.codex_usage ?? null);
+        setQuotaOnline(true);
+        setCodexLogin(msg.codex_login ?? { state: "idle" });
       });
       applyTheme(msg.theme);
       if (!current()) {
@@ -365,6 +515,7 @@ function applyNow(msg: ServerMsg) {
       }
       break;
     case "tree":
+      if (msg.last_agent) setThemeState((t) => ({ ...t, last_agent: msg.last_agent }));
       setTreeFrom(msg.tree);
       if (current() && !tree.nodes[current()!]) showEmpty();
       openNewestIfPending();
@@ -377,6 +528,10 @@ function applyNow(msg: ServerMsg) {
           setTree("order", tree.order.length, n.id);
         } else setTree("nodes", n.id, reconcile(n));
       });
+      if (openWhenFetched === n.id) {
+        openWhenFetched = null;
+        openNode(n.id);
+      }
       break;
     }
     case "removed":
@@ -410,7 +565,9 @@ function applyNow(msg: ServerMsg) {
       });
       if (isCur) {
         if (keep) scroll.toBottom();
-        else scroll.setTop(top);
+        // an earlier page goes in above: the virtualized log keeps the rows in view where they
+        // were (anchorTo "end"), so the old scrollTop is not put back
+        else if (!msg.before) scroll.setTop(top);
         notePerf(msg.node, "tab_switch");
         if (restoreScroll && restoreScroll.chat === msg.node) {
           if (!restoreScroll.atBottom) scroll.setTop(restoreScroll.scrollTop);
@@ -432,6 +589,7 @@ function applyNow(msg: ServerMsg) {
       const keep = msg.node === current() && scroll.atBottom();
       batch(() => {
         setTurn(msg.node, msg.state === "start");
+        if (msg.state !== "start" && msg.node !== current()) setUnread(msg.node, true);
         if (msg.state !== "start") liveBuf.delete(msg.node);
         if (msg.node === current()) syncLive(msg.node);
       });
@@ -446,6 +604,10 @@ function applyNow(msg: ServerMsg) {
 
 function setTreeFrom(list: TreeNode[]) {
   const nodes: Record<string, TreeNode> = {};
+  // ended routine runs are left out of the tree the server sends (fetched one by one with
+  // node_get): keep those this tab fetched; a deleted one comes as "removed"
+  const kept = tree.order.map((id) => tree.nodes[id]).filter((n) => n && n.routine && n.archived && !list.some((x) => x.id === n.id));
+  list = [...list, ...kept];
   for (const n of list) nodes[n.id] = n;
   batch(() => {
     setTree("nodes", reconcile(nodes));
@@ -515,6 +677,7 @@ function notePerf(id: string, name: string) {
 
 export function openNode(id: string, keep?: boolean) {
   if (!tree.nodes[id]) return showEmpty();
+  if (unread[id]) setUnread(id, false);
   const t0 = performance.now();
   const url = new URL(location.href);
   url.searchParams.set("chat", id);

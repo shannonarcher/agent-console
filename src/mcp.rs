@@ -12,7 +12,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, Extension, State};
+use crate::server::client_tokens::Store;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
@@ -48,7 +49,7 @@ fn ct_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn host_ok(headers: &HeaderMap, port: u16) -> bool {
+pub(crate) fn host_ok(headers: &HeaderMap, port: u16) -> bool {
     let Some(h) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else { return false };
     let (name, p) = match h.rsplit_once(':') {
         Some((n, p)) if !p.contains(']') => (n, p.parse::<u16>().ok()),
@@ -59,6 +60,11 @@ fn host_ok(headers: &HeaderMap, port: u16) -> bool {
 
 fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
     json!({"name": name, "description": desc, "inputSchema": {"type": "object", "properties": props, "required": required}})
+}
+
+/// The names of the console's MCP tools.
+pub fn tool_names() -> Vec<String> {
+    tools().as_array().map(|a| a.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
 fn tools() -> Value {
@@ -90,25 +96,46 @@ fn tools() -> Value {
             json!({"node": s("Agent id (default: you)")}), &[]),
         tool("memory_write", "Replace an agent's notes file (default: yours) with `text`. Read it first and keep what is still true.",
             json!({"node": s("Agent id (default: you)"), "text": s("The whole new file")}), &["text"]),
-        tool("compact", "Compact the working context: older turns are folded into a summary, the recent turns stay verbatim, and the next message starts a fresh engine session from that. Starts at the end of the current turn (or now, if the agent is idle); a model writes the summary in the background and the switch to the new session happens at the next turn boundary. The full history stays searchable. Another agent can be compacted only if it is at or above the compaction threshold itself.",
+        tool("memory_remember", "Save one typed memory fact, shared by every agent and every harness (Claude, Codex, omp, grok). One short statement per fact. scope user (default; top-level agents and routine runs only) is seen by every agent; scope agent is yours alone. Pass id to rewrite a fact, or supersedes to replace an outdated one. An identical fact is not duplicated.",
+            json!({"text": s("The fact, one short statement"), "type": {"type": "string", "enum": ["user_profile", "behavior", "person", "workstream", "note"], "description": "user_profile: a fact about the user; behavior: how they want work done; person: someone in their life or work; workstream: a project and its state; note: anything else"}, "scope": {"type": "string", "enum": ["user", "agent"], "description": "Default user (agent for notes)"}, "id": s("Rewrite this fact (f12) instead of adding one"), "supersedes": s("A fact id this one replaces (it is forgotten)")}), &["text", "type"]),
+        tool("memory_recall", "Search the typed memory facts you can see (the user's and your own) with full-text search, best match first. Use it before asking the user something another agent may already know. An empty query lists the newest.",
+            json!({"query": s("Words or \"a phrase\"; the last word matches as a prefix"), "type": {"type": "string", "enum": ["user_profile", "behavior", "person", "workstream", "note"], "description": "user_profile: a fact about the user; behavior: how they want work done; person: someone in their life or work; workstream: a project and its state; note: anything else"}, "scope": {"type": "string", "enum": ["all", "user", "agent"], "description": "Default all"}, "limit": {"type": "integer", "description": "1-50, default 10"}}), &[]),
+        tool("memory_list", "List typed memory facts you can see, newest first, optionally of one type.",
+            json!({"type": {"type": "string", "enum": ["user_profile", "behavior", "person", "workstream", "note"], "description": "user_profile: a fact about the user; behavior: how they want work done; person: someone in their life or work; workstream: a project and its state; note: anything else"}, "scope": {"type": "string", "enum": ["all", "user", "agent"], "description": "Default all"}, "limit": {"type": "integer", "description": "1-200, default 50"}}), &[]),
+        tool("memory_forget", "Drop a memory fact that is wrong or stale (by id, from memory_recall or your prompt). User facts: top-level agents and routine runs only.",
+            json!({"id": s("Fact id, e.g. f12")}), &["id"]),
+        tool("standing_doc", "Your standing doc: a small document pinned above your chat that the user comes back to instead of asking you again. It holds Markdown notes, links (label + url: the localhost preview, the Vercel preview, a dashboard) and actions (label + command + folder: \"Start game\", \"Restart dev server\") the user runs with one click. Keep it current: add the link when you start a server or get a preview URL, add the action that starts or restarts what you build, remove what is stale. Ops: read; set_notes (notes: the whole Markdown text, read first); upsert_link (label, url; id to change one, else matched by label); remove_link (id or label); upsert_action (label, command, cwd; id or label to change one); remove_action (id or label). Actions run in PowerShell on Windows (sh elsewhere) in cwd (default: your folder); the user confirms an action you add before it first runs and again when its command changes. Commands that would stop the console or the protected dev servers and ports are refused.",
+            json!({
+                "op": {"type": "string", "enum": ["read", "set_notes", "upsert_link", "remove_link", "upsert_action", "remove_action"]},
+                "node": s("Agent id (default: you; a descendant's doc is editable too)"),
+                "notes": s("set_notes: the whole Markdown text (empty clears it)"),
+                "id": s("Link or action id to change or remove (l1, x2 ...)"),
+                "label": s("Link or action label, e.g. Local preview, Start game"),
+                "url": s("upsert_link: http(s) url; localhost:5173 becomes http://localhost:5173"),
+                "command": s("upsert_action: the shell command, e.g. bun run dev"),
+                "cwd": s("upsert_action: folder it runs in, absolute or relative to your folder (default: your folder)")
+            }), &["op"]),
+        tool("compact", "Compact the working context: older turns are folded into a summary, recent user instructions take priority over bulky tool results, and the next message starts a fresh engine session from that. Starts at the end of the current turn (or now, if the agent is idle); a model writes the summary in the background and the switch to the new session happens at the next turn boundary. The full history stays searchable. Another agent can be compacted only if it is at or above the compaction threshold itself.",
             json!({"node": s("Agent id (default: you)")}), &[]),
         tool("spawn_agent", "Start a new interactive agent in the console and optionally give it a first prompt. It appears as a child of the calling agent (or of `parent`) and the user can open and steer it. Use wait_for_agent to collect its reply.",
             json!({
                 "prompt": s("First message for the agent"),
                 "title": s("Tab title"),
-                "engine": {"type": "string", "enum": ["claude", "grok", "mock"], "description": "Defaults to the caller's engine"},
+                "engine": {"type": "string", "enum": ["claude", "codex", "grok", "omp", "mock"], "description": "Defaults to the caller's engine"},
                 "model": s("Model name, engine specific"),
                 "effort": {"type": "string", "enum": ["low", "medium", "high"]},
-                "cwd": s("Project folder. The agent works in its own git worktree of it (default: the parent's folder; none and no parent: a new project folder)"),
+                "cwd": s("Project folder. The agent works in its own git worktree of it (default: the parent's folder; none and no parent: a new project folder). A missing or empty folder is used directly"),
+                "git_init": {"type": "boolean", "description": "Whether a missing or empty cwd is git-initialised (default true). false: use it as a plain folder"},
                 "mode": {"type": "string", "enum": ["auto", "ask"], "description": "Permission mode; defaults to the parent's"},
                 "parent": s("Parent agent id; defaults to the caller")
             }), &[]),
-        tool("delegate", "Hand a task to a new Claude Code child that works in its own git worktree of a project, and keep going: this returns at once. When the child's turn ends, its final message is posted into your chat as a [child finished] message and you get a turn to relay it. Do not wait or poll. The user can open the child from the tree and talk to it; you get a [note] when they do.",
+        tool("delegate", "Hand a task to a new child that works in its own git worktree of a project, and keep going: this returns at once. When the child's turn ends, its final message is posted into your chat as a [child finished] message and you get a turn to relay it. Do not wait or watch. The user can open the child from the tree and talk to it; you get a [note] when they do.",
             json!({
                 "brief": s("The task, self-contained: goal, constraints, what done means. Ask it to commit on its branch and report."),
                 "project": s("Project folder: a name under the projects folder (see list_projects) or an absolute path. The child gets its own worktree; the main checkout is never touched. Default: your own project"),
-                "title": s("Tab title (default: the brief's first line)"),
-                "model": s("Model, e.g. opus, sonnet, haiku (default: opus)"),
+                "title": s("Short human title, a few words with the project first, e.g. \"units-cli: --list flag\". It names the child's tab and branch; always pass one"),
+                "engine": {"type": "string", "enum": ["claude", "codex", "grok", "omp", "mock"], "description": "Defaults to the console's fixed or last-used choice, then the parent's engine"},
+                "model": s("Optional model for that engine"),
                 "effort": {"type": "string", "enum": ["low", "medium", "high"]},
                 "mode": {"type": "string", "enum": ["auto", "ask"], "description": "Permission mode; defaults to yours"}
             }), &["brief"]),
@@ -123,12 +150,12 @@ fn tools() -> Value {
             json!({"node": node, "tools": {"type": "integer", "description": "Recent tool calls to list, 1-40, default 8"}, "log": {"type": "integer", "description": "Recent log events, 1-60, default 12"}}), &["node"]),
         tool("redirect_child", "Change a child's course in one go: stops its current turn (it does not report; its busy children stop too) and gives it a replacement brief, which starts its next turn. The old and new brief are recorded in its history and its task keeps going under the new brief. An ended child is resumed.",
             json!({"node": node, "brief": s("The replacement brief, self-contained")}), &["node", "brief"]),
-        tool("task_list", "Tasks of you and your descendants: every delegation is one (status queued, working, needs_you, done, failed, stopped, plus a one-line update). Open ones and those closed in the last day; closed=true for all.",
-            json!({"closed": {"type": "boolean"}}), &[]),
-        tool("task_create", "Create a task for work you do yourself (delegations get one automatically), shown in the user's task panel. Set it done with task_update when finished.",
-            json!({"title": s("Short title"), "update": s("One-line status update"), "status": {"type": "string", "enum": ["queued", "working"], "description": "Default working"}}), &["title"]),
-        tool("task_update", "Rewrite a task's one-line update and/or status. Without task: your own delegated task (children: use this for progress updates at real milestones, not every step). A parent may update its descendants' tasks.",
-            json!({"task": s("Task id, e.g. t3 (default: your own task)"), "update": s("One-line status update"), "status": {"type": "string", "enum": ["queued", "working", "needs_you", "done", "failed", "stopped"]}, "title": s("New title")}), &[]),
+        tool("task_list", "List open tasks and those closed in the last day (closed=true includes all retained tasks). Before adding a roadmap item, use scope='tree' to find matching work by project and intent. Use task_update on a match to avoid duplicates.",
+            json!({"closed": {"type": "boolean"}, "scope": {"type": "string", "enum": ["all", "user", "tree"], "description": "tree covers you and your descendants, user is personal Mine, all (default) includes both"}}), &[]),
+        tool("task_create", "Add work to the Tasks panel. For a new project roadmap item after checking task_list, use scope='self' and status='queued'. Do not start or delegate work for a planning request. Delegations get tasks automatically. Mark your own work done with task_update when finished.",
+            json!({"title": s("Short title including the project for roadmap items"), "update": s("One-line detail or status update"), "owner": s("Agent id for this project in your subtree (defaults to you, scope self only)"), "status": {"type": "string", "enum": ["queued", "working"], "description": "Set queued explicitly for roadmap items. Defaults to working for self and queued for user."}, "scope": {"type": "string", "enum": ["self", "user"], "description": "self (default) for project tasks and roadmap items. user only for the user's personal Mine list shared by all agents."}, "due": s("Due date, YYYY-MM-DD")}), &["title"]),
+        tool("task_update", "Edit a task's title, one-line update, due date or status. For matching roadmap work, pass the existing task id and omit status to keep queued items queued and preserve other progress. Parents can edit descendants' tasks. Omit task only for your own delegation's milestone updates.",
+            json!({"task": s("Task id, e.g. t3 (default: your own task)"), "update": s("One-line status update"), "status": {"type": "string", "enum": ["queued", "working", "needs_you", "done", "failed", "stopped"]}, "title": s("New title"), "due": s("Due date, YYYY-MM-DD (empty clears it)")}), &[]),
         tool("send_message", "Send a message to an agent. If it is mid-turn the message is queued and goes out when the turn ends. Ended agents are resumed.",
             json!({"node": node, "text": s("Message text")}), &["node", "text"]),
         tool("wait_for_agent", "Block until an agent stops working (idle, waiting for approval, or ended) or the timeout passes, then return get_agent's result.",
@@ -140,6 +167,17 @@ fn tools() -> Value {
             json!({"node": node, "archived": {"type": "boolean"}}), &["node"]),
         tool("delete_agent", "Delete an agent and its children from the console. Only agents spawned through MCP can be deleted.",
             json!({"node": node}), &["node"]),
+        tool("list_sections", "The user's sidebar sections in order (id, name, collapsed, agents) and unsectioned agents outside Pinned. Children follow their parent. The main bot appears in Pinned unless placed in a section.",
+            json!({}), &[]),
+        tool("section_create", "Create a sidebar section, optionally moving top-level agents into it. Returns its id.",
+            json!({"name": s("Section name"), "agents": {"type": "array", "items": {"type": "string"}, "description": "Top-level agent ids to move in"}, "position": {"type": "integer", "description": "0-based place among the sections (default: last)"}}), &["name"]),
+        tool("section_rename", "Rename a sidebar section.", json!({"section": s("Section id, or its name if unique"), "name": s("New name")}), &["section", "name"]),
+        tool("section_delete", "Delete a sidebar section. The main bot returns to Pinned and other agents become unsectioned. No agents are archived or deleted.",
+            json!({"section": s("Section id, or its name if unique")}), &["section"]),
+        tool("move_to_section", "Move a top-level agent (including the main bot) into a section, or out of every section (section omitted or \"none\"). Removing the main bot from a section returns it to Pinned without changing its role. Children stay under their parent.",
+            json!({"node": node, "section": s("Section id or unique name; omit or \"none\" for no section"), "position": {"type": "integer", "description": "0-based place in that list (default: last)"}}), &["node"]),
+        tool("reorder_sections", "Put sidebar sections in this order; sections left out follow in their current order.",
+            json!({"order": {"type": "array", "items": {"type": "string"}, "description": "Section ids or unique names"}}), &["order"]),
         tool("rename_agent", "Change an agent's tab title.", json!({"node": node, "title": s("New title")}), &["node", "title"]),
         tool("set_mode", "Set permission mode for an agent and its children.",
             json!({"node": node, "mode": {"type": "string", "enum": ["auto", "ask"]}}), &["node", "mode"]),
@@ -152,7 +190,7 @@ fn tools() -> Value {
         tool("approve", "Answer a pending approval request of another agent. Hard-deny requests (git push, env files, rm -rf ...) can only be denied here; the user must allow them in the console.",
             json!({"node": node, "id": s("Approval id from list_pending_approvals"), "decision": {"type": "string", "enum": ["allow", "always", "deny"]}, "message": s("Optional note back to the agent on deny")}),
             &["node", "id", "decision"]),
-        tool("routine_create", "Create a routine: a saved prompt plus a trigger, owned by you (or `owner`). When it fires, a fresh short-lived child of the owner does the work with the owner's memory, and its final message lands in the owner's chat as a routine report (mode=direct instead sends the prompt into the owner's own conversation). Turn natural language into a trigger yourself: \"every weekday at 8am\" is schedule \"0 8 * * 1-5\"; \"every 10 minutes\" is \"*/10 * * * *\"; \"in 2 minutes\" is in_minutes 2; \"tomorrow at 9\" is at \"YYYY-MM-DD 09:00\". Times are in `timezone` (default America/Chicago). quiet=true lets a run end silently when there is nothing worth reporting. A webhook routine returns its URL, its secret (shown once) and a curl line.",
+        tool("routine_create", "Create a routine: a saved prompt plus a trigger, owned by you (or `owner`). When it fires, a fresh short-lived child of the owner does the work with the owner's memory, and its final message lands in the owner's chat as a routine report (mode=direct instead sends the prompt into the owner's own conversation). Turn natural language into a trigger yourself: \"every weekday at 8am\" is schedule \"0 8 * * 1-5\"; \"every 10 minutes\" is \"*/10 * * * *\"; \"in 2 minutes\" is in_minutes 2; \"tomorrow at 9\" is at \"YYYY-MM-DD 09:00\". Times are in `timezone` (default America/Chicago). quiet=true lets a run end silently when there is nothing worth reporting. A webhook routine returns its URL, its secret (shown once) and a curl line. A poll trigger (a command checked for new events) can only be set up by the user, in the console.",
             json!({
                 "name": s("Short name, e.g. pin-drop CI check"),
                 "prompt": s("What each run should do and report, self-contained"),
@@ -162,7 +200,10 @@ fn tools() -> Value {
                 "at": s("One-off time: \"YYYY-MM-DD HH:MM\" in the timezone, or RFC 3339"),
                 "in_minutes": {"type": "number", "description": "One-off, this many minutes from now"},
                 "webhook": {"type": "boolean", "description": "Fire on POST /hooks/{id}; the request body is passed into the run"},
+                "trigger": {"type": "object", "description": "A trigger object instead of schedule/at/webhook. Watch: {\"kind\": \"watch\", \"source\": \"http\", \"url\": \"https://...\", \"pointer\": \"/total_count\", \"every\": 5, \"on\": \"change\"|\"increase\"} or {\"kind\": \"watch\", \"source\": \"command\", \"command\": \"git -C C:/repo rev-parse main\", \"cwd\": \"...\", \"every\": 5}: checks every `every` minutes (default 5, at least 1) and fires when the value changes (or only goes up); the first watch only records a baseline; the run gets the old and new value. Message: {\"kind\": \"message\", \"node\": \"a1\", \"pattern\": \"deploy|release\", \"from\": \"user\"|\"agent\"|\"any\"}: fires when a matching message (case-insensitive regex) lands in that agent's chat; the run gets the message"},
+                "headers": s("Watch (http) only: request headers, \"Name: value\" per line, stored as a secret (never shown again); empty removes them"),
                 "quiet": {"type": "boolean", "description": "End silently when there is nothing to report"},
+                "card_timeout_minutes": {"type": "number", "description": "A run waiting this long on an approval card is stopped and fails (default 10; 0 waits for the user). Questions in a run are answered \"decide yourself\" at once"},
                 "mode": {"type": "string", "enum": ["child", "direct"], "description": "child (default): a fresh child reports into the chat; direct: a turn in the owner's conversation"},
                 "model": s("Model for run children (default: sonnet for Claude)"),
                 "project": s("Run in a git worktree of this project (default: the routine's scratch folder)"),
@@ -177,13 +218,45 @@ fn tools() -> Value {
                 "name": s("New name"), "prompt": s("New prompt"), "schedule": s("New cron"), "timezone": s("Timezone"),
                 "flexible_minutes": {"type": "integer"}, "at": s("New one-off time"), "in_minutes": {"type": "number"},
                 "webhook": {"type": "boolean"}, "quiet": {"type": "boolean"}, "mode": {"type": "string", "enum": ["child", "direct"]},
-                "model": s("Model (empty: default)"), "project": s("Project (empty: scratch folder)"), "expires": s("Expiry (empty: none)"), "enabled": {"type": "boolean"}
+                "trigger": {"type": "object", "description": "A trigger object instead of schedule/at/webhook. Watch: {\"kind\": \"watch\", \"source\": \"http\", \"url\": \"https://...\", \"pointer\": \"/total_count\", \"every\": 5, \"on\": \"change\"|\"increase\"} or {\"kind\": \"watch\", \"source\": \"command\", \"command\": \"git -C C:/repo rev-parse main\", \"cwd\": \"...\", \"every\": 5}: checks every `every` minutes (default 5, at least 1) and fires when the value changes (or only goes up); the first watch only records a baseline; the run gets the old and new value. Message: {\"kind\": \"message\", \"node\": \"a1\", \"pattern\": \"deploy|release\", \"from\": \"user\"|\"agent\"|\"any\"}: fires when a matching message (case-insensitive regex) lands in that agent's chat; the run gets the message"},
+                "headers": s("Watch (http) only: request headers, \"Name: value\" per line, stored as a secret (never shown again); empty removes them"),
+                "model": s("Model (empty: default)"), "project": s("Project (empty: scratch folder)"), "expires": s("Expiry (empty: none)"), "enabled": {"type": "boolean"},
+                "card_timeout_minutes": {"type": "number", "description": "Minutes a run may wait on an approval card (null: default 10; 0: no limit)"}
             }), &["id"]),
         tool("routine_pause", "Pause a routine (it keeps its settings and history).", json!({"id": s("Routine id")}), &["id"]),
         tool("routine_resume", "Resume a paused routine.", json!({"id": s("Routine id")}), &["id"]),
         tool("routine_delete", "Delete a routine.", json!({"id": s("Routine id")}), &["id"]),
         tool("routine_list", "Your routines (and your descendants'): trigger in plain words, next run, enabled, and the last few runs with their outcome (reported, quiet, failed, skipped) and summary.", json!({}), &[]),
         tool("routine_run", "Run a routine now (its schedule is unchanged).", json!({"id": s("Routine id")}), &["id"]),
+        tool("list_skills", "The shared skills library: reusable how-tos every agent can load (name, description, when to use). `query` filters by words.",
+            json!({"query": s("Optional words to filter by")}), &[]),
+        tool("load_skill", "Load a skill before doing a task it fits: returns its steps (body), its folder and its helper files (read them with your file tools). Recorded as a use.",
+            json!({"name": s("Skill name, e.g. repo-status-check")}), &["name"]),
+        tool("save_skill", "Create or rewrite a skill in the shared library (every agent sees it in its catalog from its next start, and the main chat gets a card). Save a procedure that worked and will be needed again; improve one that was wrong or incomplete. Fields left out keep their old value.",
+            json!({
+                "name": s("Kebab-case name, e.g. release-notes (a name with spaces is turned into one)"),
+                "title": s("Human title (default: the name)"),
+                "description": s("One line: what it does"),
+                "when_to_use": s("One line: when an agent should load it"),
+                "body": s("The steps, in Markdown: concrete commands, checks, pitfalls, what to report"),
+                "files": {"type": "object", "description": "Helper files to write in the skill's folder: relative path -> text (null removes one)"},
+                "why": s("Why you are saving or changing it (shown to the user)")
+            }), &["name", "why"]),
+        tool("delete_skill", "Delete a skill from the shared library.", json!({"name": s("Skill name"), "why": s("Why")}), &["name", "why"]),
+        tool("archive_finished", "Tidy up: archive your descendants whose job is done (task done after their report, or a draft PR opened and pushed). Archiving stops the child's process; its branch, transcript and memory stay, its worktree is removed only if nothing in it would be lost (all on a remote, or the repo has no remote and it is clean), and the user can restore it. Never archives one that is working, waiting on the user, has messages queued or children still working, or (in a repo with a remote) has uncommitted or unpushed changes; those are listed under `kept` with the reason. Pass node for one child; dry_run to only see what would happen.",
+            json!({"node": s("One descendant (default: all your finished descendants)"), "dry_run": {"type": "boolean"}}), &[]),
+        tool("open_draft_pr", "Close out finished coding work as a DRAFT pull request. For an agent in its own git worktree (a delegated coding child): commits anything uncommitted, runs the package's checks (its `check` script, else lint/typecheck/test, else cargo test; `checks` overrides), pushes only your own agent/* branch and opens a draft PR into the branch your work started from (or updates your open PR). Returns when done (checks can take minutes). Never marks the PR ready and never merges. Failing checks: nothing is pushed. Push or gh problems are reported plainly; the branch is kept.",
+            json!({
+                "title": s("Readable title saying what the change does, e.g. \"Show the country next to each capital\" (no bare numbers or branch names)"),
+                "summary": s("Two or three sentences: the problem and the fix"),
+                "changes": {"type": "array", "items": {"type": "string"}, "description": "What changed, one line each"},
+                "follow_ups": {"type": "array", "items": {"type": "string"}, "description": "Left for later, open questions, risks"},
+                "dir": s("Package folder to run the checks in (default: your working folder; the nearest package.json or Cargo.toml up from it)"),
+                "checks": {"type": "array", "items": {"type": "string"}, "description": "Commands to run instead of the detected checks"},
+                "base": s("Branch to open the PR against (default: the branch your worktree started from)"),
+                "allow_failing": {"type": "boolean", "description": "Open the draft even if checks fail (say why in follow_ups)"},
+                "node": s("Agent id (default: you; a parent may close out a descendant)")
+            }), &["title", "summary"]),
         tool("answer_question", "Answer another agent's pending question (from list_pending_approvals, kind \"question\"). An agent cannot answer its own.",
             json!({"node": node, "id": s("Question id from list_pending_approvals"), "answers": {"type": "object", "description": "Question text -> chosen option label (a list of labels for multi-select, or free text)"}}),
             &["node", "id", "answers"]),
@@ -252,15 +325,27 @@ async fn handle_one(s: &AppState, caller: Option<String>, msg: &Value) -> Option
     })
 }
 
-pub async fn handle(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+pub(crate) async fn handle(State(s): State<AppState>, Extension(store): Extension<Store>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
     if headers.contains_key(header::ORIGIN) || !host_ok(&headers, s.port) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let bearer = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
-    if !ct_eq(bearer, &s.mcp_token) {
+    let internal = ct_eq(bearer, &s.mcp_token);
+    if headers.get_all(header::AUTHORIZATION).iter().count() != 1 ||
+        (!internal && !store.authenticate(peer, &headers, bearer).await) {
         return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")]).into_response();
     }
-    let caller = headers.get("x-console-node").and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    // Only the internal transport can supply an agent identity. A client always
+    // takes the existing external caller path, including for JSON-RPC batches.
+    let caller = if internal {
+        headers.get("x-console-node").and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    } else {
+        if headers.contains_key("x-console-node") {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        None
+    };
     let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
         return json_response(&rpc_err(&Value::Null, -32700, "parse error"));
     };
@@ -318,6 +403,20 @@ mod tests {
         assert!(host_ok(&mk("localhost:4810"), 4810));
         assert!(!host_ok(&mk("evil.example:4810"), 4810));
         assert!(!host_ok(&mk("127.0.0.1:4811"), 4810));
+    }
+
+    #[test]
+    fn task_tools_explain_the_project_roadmap() {
+        let tools = tools();
+        let find = |name: &str| tools.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
+        for name in ["task_list", "task_create", "task_update"] {
+            assert!(find(name)["description"].as_str().unwrap().contains("roadmap"), "{name}");
+        }
+        let create = find("task_create");
+        let props = &create["inputSchema"]["properties"];
+        assert_eq!(props["owner"]["type"], "string");
+        assert!(props["status"]["enum"].as_array().unwrap().contains(&json!("queued")));
+        assert!(props["scope"]["enum"].as_array().unwrap().contains(&json!("self")));
     }
 
     #[test]

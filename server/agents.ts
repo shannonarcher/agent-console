@@ -18,6 +18,8 @@ interface Runtime {
   approvals: Map<string, { seq: number; toolKind: string; input: unknown }>;
   idleTimer: ReturnType<typeof setTimeout> | null;
   liveIndex: number;
+  // the current turn was stopped (Stop, or a message sent now): its footer says "stopped"
+  stopped?: boolean;
   // bumped on every start; events from an older process are ignored
   gen: number;
   lastStop: { seq: number; reason: string; count: number } | null;
@@ -154,6 +156,7 @@ export class AgentManager {
     const r = this.runtime(id);
     if (!n.queue.length) return;
     if (r.turn) {
+      r.stopped = true;
       r.session?.interrupt();
       // The queued text goes out when the interrupted turn stops.
       return;
@@ -180,6 +183,7 @@ export class AgentManager {
 
   interrupt(id: string) {
     const r = this.runtime(id);
+    if (r.turn) r.stopped = true;
     r.session?.interrupt();
   }
 
@@ -407,11 +411,13 @@ export class AgentManager {
         r.turn = false;
         r.liveIndex++;
         // Any tool still marked running is finished as far as the turn goes.
+        const stopped = !!r.stopped;
+        r.stopped = false;
         for (const [tid, t] of r.tools) {
-          this.update(t.node, t.seq, { status: "failed" });
+          this.update(t.node, t.seq, { status: stopped ? "stopped" : "failed" });
           r.tools.delete(tid);
         }
-        this.record(id, { kind: "stop", reason: e.reason, cost: e.cost, duration_ms: e.duration_ms });
+        this.record(id, { kind: "stop", reason: stopped ? "stopped" : e.reason, cost: e.cost, duration_ms: e.duration_ms });
         this.broadcast({ type: "turn", node: id, state: "end" });
         this.setStatus(n, r.session?.alive ? "idle" : "ended");
         this.armIdle(id);

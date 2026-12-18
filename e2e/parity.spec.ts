@@ -15,7 +15,7 @@ async function newAgent(page: Page, o: { title: string; prompt?: string; mode?: 
     await agentMenu(page);
     await page.locator("#btn-child").click();
   }
-  else await page.getByRole("button", { name: "+ New", exact: true }).click();
+  else await page.locator("#btn-new").click();
   const dlg = page.locator("#dlg-new");
   await expect(dlg).toBeVisible();
   await dlg.locator('[name="title"]').fill(o.title);
@@ -36,11 +36,13 @@ test("header: rename, effort and model selects, child dialog", async ({ page }) 
   await page.locator("#head-title").press("Enter");
   await expect(treeNode(page, "Renamed agent")).toBeVisible();
   await agentMenu(page);
-  await page.locator("#head-effort").selectOption("high");
-  await expect(treeNode(page, "Renamed agent").locator(".badge")).toHaveText("high");
-  const models = await page.locator("#head-model option").allTextContents();
-  expect(models.length).toBeGreaterThan(0);
-  await expect(page.locator("#head-engine")).toHaveText("Mock (no keys)");
+  await page.locator("#head-effort").click();
+  await page.locator(".dd-pop .dd-row", { hasText: "High" }).click();
+  await expect(treeNode(page, "Renamed agent")).toHaveAttribute("title", /@high\b/);
+  await page.locator("#head-model").click();
+  expect(await page.locator(".dd-pop .dd-row").count()).toBeGreaterThan(0);
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#head-engine")).toContainText("Mock (no keys)");
   await agentMenu(page);
   await page.locator("#btn-child").click();
   await expect(page.locator("#dlg-new-title")).toHaveText('New child of "Renamed agent"');
@@ -65,7 +67,7 @@ test("slash commands", async ({ page }) => {
   await expect(input).toHaveValue("/effort ");
   await input.pressSequentially("medium");
   await input.press("Enter");
-  await expect(treeNode(page, "Slash test").locator(".badge")).toHaveText("medium");
+  await expect(treeNode(page, "Slash test")).toHaveAttribute("title", /@medium\b/);
   await input.fill("/mode ask");
   await input.press("Enter");
   await expect(page.locator("#btn-mode")).toContainText("ask");
@@ -80,7 +82,7 @@ test("slash commands", async ({ page }) => {
   await expect(page.locator("html")).toHaveAttribute("data-theme", "nord");
   await input.fill("/theme dark");
   await input.press("Enter");
-  await expect(page.locator("html")).toHaveAttribute("data-theme", "console-dark");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "delta-dark");
   // arrow keys move the selection in the menu
   await input.fill("/");
   await input.press("ArrowDown");
@@ -220,7 +222,7 @@ test("deep link, load earlier, reconnect", async ({ page }) => {
 test("settings: accent, contrast note, stripe", async ({ page }) => {
   await page.goto("/");
   await page.locator("#btn-settings").click();
-  await expect(page.locator("#theme-grid .swatch")).toHaveCount(20);
+  await expect(page.locator("#theme-grid .swatch")).toHaveCount(22);
   await page.locator('.swatch[data-theme-id="github-light"]').click();
   await page.locator("#set-accent").fill("#ffff00");
   await expect(page.locator("html")).toHaveAttribute("style", /--accent: #ffff00/);
@@ -233,7 +235,7 @@ test("settings: accent, contrast note, stripe", async ({ page }) => {
   await stripe.click();
   expect(await page.evaluate(() => document.documentElement.classList.contains("stripe"))).toBe(!had);
   await stripe.click();
-  await page.getByRole("button", { name: "Done" }).click();
+  await page.getByRole("button", { name: "Done", exact: true }).click();
   await expect(page.locator("#dlg-settings")).toBeHidden();
 });
 
@@ -359,7 +361,7 @@ test("agents: profile and avatar from the New dialog, rail, memory, routines", a
   // no separate bot type any more
   await expect(page.locator("#btn-new-bot")).toHaveCount(0);
   await expect(page.locator("#bots-empty, #dlg-bot, #btn-create-bot, #btn-empty-create-bot")).toHaveCount(0);
-  await page.getByRole("button", { name: "+ New", exact: true }).click();
+  await page.locator("#btn-new").click();
   const dlg = page.locator("#dlg-new");
   await expect(dlg).toBeVisible();
   await dlg.locator('[name="title"]').fill("Pixel");
@@ -372,12 +374,12 @@ test("agents: profile and avatar from the New dialog, rail, memory, routines", a
   await dlg.getByRole("button", { name: "Start" }).click();
   await expect(page.locator("#head-title")).toHaveValue("Pixel");
   await expect(page.locator("#tree .node", { hasText: "Pixel" }).locator(".avatar.face.antenna")).toBeVisible();
-  await expect(page.locator("#chat-head .avatar.face.antenna")).toBeVisible();
 
-  // the rail: profile
+  // the rail: profile (Delta's title bar has no avatar; the profile shows the chosen one)
   if (!(await page.locator("#rail").isVisible())) await page.locator("#btn-rail").click();
   await expect(page.locator("#rail")).toBeVisible();
   await page.locator("#rail-tab-profile").click();
+  await expect(page.locator("#rail .avatar-picker .pick.sel .avatar.face.antenna")).toBeVisible();
   await expect(page.locator('#rail [name="persona"]')).toHaveValue("Cheerful and brief");
   await expect(page.locator('#rail [name="rules"]')).toHaveValue("Never push\nKeep diffs small");
 
@@ -439,12 +441,11 @@ test("agents: profile and avatar from the New dialog, rail, memory, routines", a
   expect(status).toEqual([401, 202]);
   await expect(card("CI")).toBeVisible({ timeout: 30_000 });
   await expect(card("CI").locator(".facts")).toContainText("webhook");
-  await page.locator("#routine-secret").getByRole("button", { name: "Done" }).click();
+  await page.locator("#routine-secret").getByRole("button", { name: "Done", exact: true }).click();
   await expect(page.locator("#routine-secret")).toHaveCount(0);
 
   // a child with a blank profile: its own default avatar, profile, memory and routines
   await newAgent(page, { title: "Pixel helper", child: true });
-  await expect(page.locator("#chat-head .avatar.face")).toBeVisible();
   await expect(treeNode(page, "Pixel helper").locator(".avatar.face")).toBeVisible();
   await expect(page.locator("#rail-tab-profile")).toBeVisible();
   await expect(page.locator("#rail-tab-memory")).toBeVisible();
@@ -514,6 +515,9 @@ test("history: search and jump, visible compaction divider", async ({ page }) =>
   await page.locator("#input").fill("fast fill the context");
   await page.locator("#input").press("Enter");
   const divider = page.locator(".row.compaction");
+  // the jump above left the view at the top; the divider is the newest row, at the bottom
+  // (the virtualized log only mounts rows near the viewport)
+  await page.locator("#log-wrap").evaluate((w) => (w.scrollTop = w.scrollHeight));
   await expect(divider).toBeVisible();
   await expect(divider).toContainText(/Context compacted · .* · \d+ earlier turns summarized/);
   await expect(page.locator("dialog[open]")).toHaveCount(0);
@@ -532,33 +536,33 @@ test("history: search and jump, visible compaction divider", async ({ page }) =>
 test("agent folders: new project, worktrees, last project, one owner", async ({ page }) => {
   await page.goto("/");
   await newAgent(page, { title: "Folder test" });
-  await expect(page.locator("#head-cwd")).toHaveText("/tmp/projects/folder-test");
+  await expect(page.locator("#head-cwd")).toHaveAttribute("data-path", "/tmp/projects/folder-test");
   await expect(page.locator("#head-branch")).toBeVisible();
 
   // a child: a worktree of the parent's folder on its own branch
   await newAgent(page, { title: "Child folder", child: true });
-  await expect(page.locator("#head-cwd")).toHaveText(/^\/tmp\/projects\/folder-test-worktrees\/a\d+-child-folder$/);
+  await expect(page.locator("#head-cwd")).toHaveAttribute("data-path", /^\/tmp\/projects\/folder-test-worktrees\/a\d+-child-folder$/);
   await expect(page.locator("#head-branch")).toHaveText(/^agent\/a\d+-child-folder$/);
 
   // a top-level agent on an existing project gets its own worktree; the folder is remembered
-  await page.getByRole("button", { name: "+ New", exact: true }).click();
+  await page.locator("#btn-new").click();
   const dlg = page.locator("#dlg-new");
   await dlg.locator('[name="title"]').fill("On project");
   await dlg.locator('[name="engine"]').selectOption("mock");
   await dlg.locator('[name="cwd"]').fill("/tmp/projects/folder-test");
   await dlg.getByRole("button", { name: "Start" }).click();
   await expect(page.locator("#head-title")).toHaveValue("On project");
-  await expect(page.locator("#head-cwd")).toHaveText(/^\/tmp\/projects\/folder-test-worktrees\/a\d+-on-project$/);
+  await expect(page.locator("#head-cwd")).toHaveAttribute("data-path", /^\/tmp\/projects\/folder-test-worktrees\/a\d+-on-project$/);
 
   // the dialog remembers the project; a second agent on it gets another worktree, never the folder itself
-  await page.getByRole("button", { name: "+ New", exact: true }).click();
+  await page.locator("#btn-new").click();
   await expect(dlg.locator('[name="cwd"]')).toHaveValue("/tmp/projects/folder-test");
   await expect(dlg.locator('[name="worktree"]')).toHaveCount(0);
   await dlg.locator('[name="title"]').fill("Second on project");
   await dlg.locator('[name="engine"]').selectOption("mock");
   await dlg.getByRole("button", { name: "Start" }).click();
   await expect(page.locator("#head-title")).toHaveValue("Second on project");
-  await expect(page.locator("#head-cwd")).toHaveText(/^\/tmp\/projects\/folder-test-worktrees\/a\d+-second-on-project$/);
+  await expect(page.locator("#head-cwd")).toHaveAttribute("data-path", /^\/tmp\/projects\/folder-test-worktrees\/a\d+-second-on-project$/);
 });
 
 // UI pass: a long markdown answer, a multi-line draft, the rail, the tree context menu
@@ -585,9 +589,11 @@ test("ui pass: long answer, composer draft, rail, context menu, model select", a
   await row.click({ button: "right" });
   const menu = page.locator(".menu[role=menu]");
   await expect(menu).toBeVisible();
-  // a top-level agent also offers the main bot role
-  await expect(menu.getByRole("menuitem")).toHaveCount(7);
+  // a top-level agent also offers the main bot role and Move to section (alone in its
+  // folder, so no Move up / Move down)
+  await expect(menu.getByRole("menuitem")).toHaveCount(8);
   await expect(menu.getByRole("menuitem", { name: /main bot/ })).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: "Move to section" })).toBeVisible();
   await page.screenshot({ path: `${SHOT}/17-context-menu.png`, animations: "disabled" });
   await page.keyboard.press("Escape");
   await expect(menu).toBeHidden();
@@ -637,25 +643,100 @@ test("ui pass: long answer, composer draft, rail, context menu, model select", a
 
 // Settings > New agents: default engine, model and effort feed the New dialog and persist.
 // Runs last: it changes the server-wide default (restores the effort at the end).
+// B21: deterministic. Each save is awaited (the server answers a settings change with a
+// hello), the dialog opens only after the reloaded page has its hello, and the settings
+// are put back as they were even when an assertion fails, so no later test sees them.
 test("settings: new agent defaults", async ({ page }) => {
+  // every frame from every socket of this page, from the moment it opens
+  let frames: string[] = [];
+  page.on("websocket", (ws) => ws.on("framereceived", (f) => typeof f.payload === "string" && frames.push(f.payload)));
+  const helloWith = (...needles: string[]) =>
+    expect.poll(() => frames.some((p) => p.includes('"type":"hello"') && needles.every((n) => p.includes(n))), { timeout: 15_000 }).toBe(true);
   await page.goto("/");
+  await helloWith();
   await page.locator("#btn-settings").click();
-  await expect(page.locator("#set-default-effort")).toHaveValue("high");
-  await page.locator("#set-default-engine").selectOption("mock");
-  await page.locator("#set-default-model").selectOption("mock-fast");
-  await page.locator("#set-default-effort").selectOption("low");
-  await page.getByRole("button", { name: "Done" }).click();
-  await page.reload();
-  await page.keyboard.press("Control+n");
-  const dlg = page.locator("#dlg-new");
-  await expect(dlg.locator('[name="engine"]')).toHaveValue("mock");
-  await expect(dlg.locator('[name="model"]')).toHaveValue("mock-fast");
-  await expect(dlg.locator('[name="effort"]')).toHaveValue("low");
-  await dlg.locator('[name="title"]').fill("Defaults used");
-  await dlg.getByRole("button", { name: "Start" }).click();
-  await expect(page.locator("#head-model")).toHaveValue("mock-fast");
-  await expect(page.locator("#head-effort")).toHaveValue("low");
-  await page.locator("#btn-settings").click();
-  await page.locator("#set-default-effort").selectOption("high");
-  await page.getByRole("button", { name: "Done" }).click();
+  const mode = page.locator("#set-default-mode");
+  const previousMode = await mode.inputValue();
+  await mode.selectOption("fixed");
+  const before = {
+    engine: await page.locator("#set-default-engine").inputValue(),
+    model: await page.locator("#set-default-model").inputValue(),
+    effort: await page.locator("#set-default-effort").inputValue(),
+  };
+  /** Sets the three defaults in the open Settings dialog and waits until the server saved them. */
+  const setDefaults = async (v: { engine: string; model: string; effort: string }, targetMode = "fixed") => {
+    frames = [];
+    await mode.selectOption("fixed");
+    // a value the select does not offer (the default engine may not be installed here) is left alone
+    const pick = async (sel: string, value: string) => value && (await page.locator(sel).selectOption(value, { timeout: 5_000 }));
+    await pick("#set-default-engine", v.engine);
+    await pick("#set-default-model", v.model);
+    await pick("#set-default-effort", v.effort);
+    await mode.selectOption(targetMode);
+    await page.getByRole("button", { name: "Done", exact: true }).click();
+    await helloWith(...[`"fixed_default":${targetMode === "fixed"}`, `"default_engine":"${v.engine}"`, `"default_model":"${v.model}"`, `"default_effort":"${v.effort}"`].filter((n) => !n.includes('""')));
+  };
+  try {
+    await setDefaults({ engine: "mock", model: "mock-fast", effort: "low" });
+    frames = [];
+    await page.reload();
+    await helloWith('"default_effort":"low"');
+    // the dialog reads the defaults when it opens: the hello frame can reach the page a
+    // moment before the app has applied it, so open it again until it has
+    const dlg = page.locator("#dlg-new");
+    await expect(async () => {
+      if (await dlg.isVisible()) await page.keyboard.press("Escape");
+      await page.keyboard.press("Control+n");
+      await expect(dlg.locator('[name="engine"]')).toHaveValue("mock", { timeout: 1_000 });
+      await expect(dlg.locator('[name="model"]')).toHaveValue("mock-fast", { timeout: 1_000 });
+      await expect(dlg.locator('[name="effort"]')).toHaveValue("low", { timeout: 1_000 });
+    }).toPass({ timeout: 15_000 });
+    await dlg.locator('[name="title"]').fill("Defaults used");
+    await dlg.getByRole("button", { name: "Start" }).click();
+    await expect(page.locator("#head-model")).toContainText("mock-fast");
+    await expect(page.locator("#head-effort")).toContainText("Low");
+
+    // A one-off override records a successful launch without changing fixed mode.
+    await page.locator("#btn-new").click();
+    await dlg.locator('[name="model"]').selectOption("mock-1");
+    await dlg.locator('[name="title"]').fill("One-off");
+    await dlg.getByRole("button", { name: "Start" }).click();
+    await expect(page.locator("#head-model")).toContainText("mock-1");
+    await page.locator("#btn-new").click();
+    await expect(dlg.locator('[name="model"]')).toHaveValue("mock-fast");
+    await page.keyboard.press("Escape");
+    await page.locator("#btn-settings").click();
+    frames = [];
+    await mode.selectOption("auto");
+    await helloWith('"fixed_default":false');
+    await page.reload();
+    await page.locator("#btn-new-section").click();
+    const field = page.locator("#tree .new-section .sec-input");
+    await field.fill("Defaults section");
+    await field.press("Enter");
+    await page.locator(".sec-name", { hasText: "Defaults section" }).hover();
+    await page.getByRole("button", { name: "New agent in Defaults section", exact: true }).click({ timeout: 5000 });
+    await expect(dlg.locator('[name="model"]')).toHaveValue("mock-1");
+    await dlg.locator('[name="model"]').selectOption("mock-fast");
+    await dlg.locator('[name="title"]').fill("From section");
+    await dlg.getByRole("button", { name: "Start" }).click();
+    await expect(page.locator("#head-model")).toContainText("mock-fast");
+    await page.locator("#btn-new").click();
+    await expect(dlg.locator('[name="model"]')).toHaveValue("mock-fast");
+    await dlg.locator('[name="model"]').selectOption("mock-1");
+    await page.keyboard.press("Escape");
+    await page.reload();
+    await expect(page.locator("#head-model")).toContainText("mock-fast");
+    await page.locator("#btn-new").click();
+    await expect(dlg.locator('[name="model"]')).toHaveValue("mock-fast");
+    await page.keyboard.press("Escape");
+    await page.locator(".sec-name", { hasText: "Defaults section" }).click({ button: "right" });
+    await page.getByRole("menuitem", { name: /Delete section/ }).click();
+    await page.locator("#confirm-ok").click();
+  } finally {
+    await page.keyboard.press("Escape");
+    if (!(await page.locator("#set-default-effort").isVisible())) await page.locator("#btn-settings").click();
+    // best effort: a failure above stays the failure reported
+    await setDefaults(before, previousMode).catch(() => {});
+  }
 });

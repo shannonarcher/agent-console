@@ -34,6 +34,10 @@ pub struct TreeNode {
     pub perm_mode: String,
     #[serde(default)]
     pub allow_always: Vec<String>,
+    /// "Ask before" rules (approvals.rs `check_ask_rule`): matching requests always get a
+    /// card, in auto mode too. Children and routine runs follow their ancestors' rules too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ask_rules: Vec<String>,
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default = "default_status")]
@@ -81,6 +85,11 @@ pub struct TreeNode {
     /// to the parent as a child report.
     #[serde(default, skip_serializing_if = "is_false")]
     pub delegated: bool,
+    /// Codex only: this chat's own permission choice, "bypass" (full bypass) or "console"
+    /// (Codex asks and the console decides). Absent: the nearest ancestor's choice, else the
+    /// console default (theme `codex_bypass`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_perms: Option<String>,
     /// Child reports and notes waiting to go to this agent with its next turn
     /// (`{kind: "report"|"note", child, text, wake}`). A report starts a turn; a note waits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -89,6 +98,10 @@ pub struct TreeNode {
     /// the routine's report in its parent's chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routine: Option<String>,
+    /// Archived as finished with its worktree removed (everything was on a remote): the
+    /// worktree's folder, re-added on its branch when the agent is restored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -184,12 +197,21 @@ pub struct TreeFile {
     pub next_agent: u64,
     #[serde(rename = "nextSub", default = "one")]
     pub next_sub: u64,
+    /// Sidebar sections and the manual order of top-level agents (sections.rs).
+    #[serde(default)]
+    pub layout: crate::sections::Layout,
 }
 
 impl Default for TreeFile {
     fn default() -> Self {
-        TreeFile { nodes: vec![], next_agent: 1, next_sub: 1 }
+        TreeFile { nodes: vec![], next_agent: 1, next_sub: 1, layout: Default::default() }
     }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AgentChoice {
+    pub engine: String,
+    pub model: String,
 }
 
 /// Console settings, saved in `state/theme.json` and sent in `hello`. Fields added later
@@ -208,8 +230,29 @@ pub struct ThemeSettings {
     pub default_engine: String,
     #[serde(default = "default_model")]
     pub default_model: String,
+    /// Missing on older settings that always wrote a Claude pair.
+    #[serde(default)]
+    pub fixed_default: Option<bool>,
+    #[serde(default)]
+    pub last_agent: Option<AgentChoice>,
     #[serde(default = "default_effort")]
     pub default_effort: String,
+    /// Archive children a while after they finish their job (agents/cleanup.rs).
+    #[serde(default = "yes")]
+    pub auto_archive: bool,
+    #[serde(default = "default_archive_after")]
+    pub archive_after_min: u64,
+    /// Codex agents run with full bypass (approvalPolicy "never", sandbox "danger-full-access")
+    /// unless a chat chooses otherwise. Default on.
+    #[serde(default = "yes")]
+    pub codex_bypass: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+fn default_archive_after() -> u64 {
+    10
 }
 
 fn default_theme() -> String {
@@ -219,7 +262,7 @@ fn default_engine() -> String {
     "claude".into()
 }
 fn default_model() -> String {
-    "opus".into()
+    "sonnet".into()
 }
 fn default_effort() -> String {
     "high".into()
@@ -233,7 +276,12 @@ impl Default for ThemeSettings {
             stripe: false,
             default_engine: default_engine(),
             default_model: default_model(),
+            fixed_default: Some(false),
+            last_agent: None,
             default_effort: default_effort(),
+            auto_archive: true,
+            archive_after_min: default_archive_after(),
+            codex_bypass: true,
         }
     }
 }
@@ -248,6 +296,12 @@ pub struct EngineInfo {
     pub available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Provider credentials found in the console's environment (removed or in use).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// Engine settings for the Settings dialog (omp: providers, models; never a key).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<serde_json::Value>,
 }
 
 /// Client -> server operations.
@@ -256,6 +310,7 @@ pub struct EngineInfo {
 pub enum ClientOp {
     Spawn {
         parent: Option<String>,
+        #[serde(default)]
         engine: String,
         model: Option<String>,
         effort: Option<String>,
@@ -269,12 +324,21 @@ pub enum ClientOp {
         /// Make it the main bot (top-level only).
         #[serde(default)]
         main: bool,
+        /// A new or empty folder named in `cwd` is `git init`ed (default). `false` uses it
+        /// as a plain folder.
+        #[serde(default)]
+        git_init: Option<bool>,
+        /// Put the new top-level agent in this sidebar section.
+        #[serde(default)]
+        section: Option<String>,
     },
     /// Mark (or unmark) a top-level agent as the main bot.
     SetMain { node: String, main: bool },
     Send { node: String, text: String },
     /// Close an open task by hand (it becomes "stopped").
     TaskClose { id: String },
+    /// A task of the user's own (scope user), from the task panel's Mine view.
+    TaskAdd { title: String, #[serde(default)] due: Option<String> },
     SendNow { node: String },
     Unqueue { node: String, index: usize },
     /// `from`: with `before`, load back at least to this seq (a history-search jump).
@@ -294,20 +358,83 @@ pub enum ClientOp {
     Delete { node: String },
     Rename { node: String, title: String },
     Mode { node: String, mode: String },
+    /// Codex permissions for one chat: "bypass", "console", or "default" to follow the
+    /// console default again.
+    CodexPerms { node: String, mode: String },
+    /// Replace an agent's "ask before" rules (one rule per entry).
+    AskRules { node: String, rules: Vec<String> },
     Model { node: String, model: Option<String>, effort: Option<String> },
     Cwd { node: String, cwd: String },
     Theme { settings: Value },
+    /// Outbound notifications (notify.rs): `settings` has desktop, webhook ("" removes it),
+    /// reports, needs_you. `NotifyTest` sends a test notification on every channel that is on.
+    NotifySave { settings: Value },
+    NotifyTest,
+    /// Check engine logins and connectors now (health.rs).
+    HealthCheck,
+    /// Save an engine's settings (omp: default_model, models, providers, provider + key).
+    EngineSettings { engine: String, settings: Value },
+    /// Move an agent to another engine (and model): a fresh engine session seeded from the
+    /// console's history.
+    Engine { node: String, engine: String, model: Option<String>, effort: Option<String> },
+    /// Sign in to Codex on this machine (browser flow, or a device code), cancel that, sign out.
+    CodexLogin { device: Option<bool> },
+    CodexLoginCancel,
+    CodexUsageWatch,
+    CodexLogout,
     /// Profiles and memory (agents/profile.rs). `bot_save` / `bot` are the old names.
     #[serde(alias = "bot_save")]
     ProfileSave { node: String, #[serde(alias = "bot")] profile: Option<Profile> },
     MemoryGet { node: String },
     MemorySave { node: String, text: String },
+    /// Memory facts (agents/factflow.rs): the user's facts and, with node, that agent's own.
+    FactsList { #[serde(default)] node: Option<String>, #[serde(default)] query: Option<String> },
+    /// Save a fact (no id: a new one). scope: user or agent (the node's own).
+    FactSave { #[serde(default)] node: Option<String>, #[serde(default)] id: Option<String>, kind: String, scope: String, text: String },
+    FactForget { #[serde(default)] node: Option<String>, id: String },
     /// Routines (agents/runs.rs): create (no id; `routine.owner` names the owner) or change.
     RoutineSave { id: Option<String>, routine: Value },
     RoutineToggle { id: String, enabled: bool },
     RoutineDelete { id: String },
     RoutineRun { id: String },
+    /// A routine's whole run history (hello and broadcasts carry only the last few runs).
+    RoutineRuns { id: String },
+    /// One agent left out of hello and tree broadcasts (an ended routine run), for this browser.
+    NodeGet { node: String },
+    /// The skills library (agents/skillflow.rs): read one, save its whole SKILL.md (no slug:
+    /// a new skill named by its frontmatter), delete.
+    SkillGet { slug: String },
+    SkillSave { slug: Option<String>, text: String, #[serde(default)] why: Option<String> },
+    SkillDelete { slug: String },
+    /// Settings > Updates (agents/updates.rs).
+    UpdateGet,
+    UpdateSettings { channel: Option<String>, auto: Option<bool>, time: Option<String> },
+    UpdateCheck,
+    UpdateInstall,
+    /// Cleaning up finished children (agents/cleanup.rs): what would be archived, archive
+    /// these (each checked again), archive one from its report or PR card.
+    CleanupPreview,
+    CleanupApply { ids: Vec<String> },
+    ArchiveDone { node: String },
+    /// Stop a child and give it a replacement brief (a PR card's "ask to revise").
+    Redirect { node: String, brief: String },
     EndIdle,
+    /// Sidebar sections (sections.rs). `node`: move that agent into the new section.
+    SectionCreate { name: String, #[serde(default)] node: Option<String>, #[serde(default)] index: Option<usize> },
+    SectionRename { id: String, name: String },
+    SectionCollapse { id: String, collapsed: bool },
+    SectionDelete { id: String },
+    SectionMove { id: String, index: usize },
+    /// Move a project folder before another project folder (`before`), or to the end.
+    ProjectMove { path: String, #[serde(default)] before: Option<String> },
+    /// Move a top-level agent into a section (None: no section), before `before` (an agent
+    /// id in that list), else at `index`, else at the end.
+    AgentMove { node: String, #[serde(default)] section: Option<String>, #[serde(default)] before: Option<String>, #[serde(default)] index: Option<usize> },
+    /// Standing docs (standing.rs): the user saves the whole doc from the editor, runs an
+    /// action (confirm: the user confirmed it in the browser), stops a running one.
+    DocSave { node: String, doc: Value },
+    DocRun { node: String, action: String, #[serde(default)] confirm: bool },
+    DocStop { node: String, action: String },
     /// A client-side timing sample (tab switch etc.) for /metrics.
     Perf { name: String, ms: f64 },
 }

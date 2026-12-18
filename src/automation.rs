@@ -98,6 +98,16 @@ impl Zone {
         Some(ms.max(0) as u64)
     }
 
+    /// "8:00 AM" for an instant in this zone.
+    pub fn clock(&self, ms: u64) -> String {
+        let t = Utc.timestamp_millis_opt(ms as i64).single().unwrap_or_default();
+        let f = "%-I:%M %p";
+        match self {
+            Zone::Local => t.with_timezone(&Local).format(f).to_string(),
+            Zone::Tz(z) => t.with_timezone(z).format(f).to_string(),
+        }
+    }
+
     /// "Tue Dec 8, 8:00 AM" for an instant in this zone.
     pub fn show(&self, ms: u64) -> String {
         let t = Utc.timestamp_millis_opt(ms as i64).single().unwrap_or_default();
