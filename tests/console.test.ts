@@ -9,6 +9,7 @@ const ROOT = join(import.meta.dir, "..");
 let stateDir: string;
 let proc: ReturnType<typeof Bun.spawn> | null = null;
 let base = "";
+let referenceServer = false;
 
 async function startServer(): Promise<void> {
   // The suite runs against the Rust release binary when it has been built, else the
@@ -19,6 +20,7 @@ async function startServer(): Promise<void> {
     : existsSync(exe)
       ? [exe]
       : ["bun", "run", join(ROOT, "server", "index.ts")];
+  referenceServer = cmd.some((part) => /server[\\/]index\.ts$/.test(part));
   console.log("server under test:", cmd.join(" "));
   proc = Bun.spawn(cmd, {
     windowsHide: true,
@@ -265,7 +267,8 @@ describe("console over websocket", () => {
     const hello = await c.open();
     const a1 = hello.tree.find((n: any) => n.id === "a1");
     expect(a1).toBeTruthy();
-    expect(a1.status).toBe("ended");
+    // Rust restores idle chats and re-arms their idle timers. The Bun reference ends every chat.
+    expect(a1.status).toBe(referenceServer ? "ended" : "idle");
     expect(a1.allow_always).toEqual(["execute"]);
     expect(a1.session_id).toMatch(/^mock-/);
     c.send({ op: "open", node: "a1" });

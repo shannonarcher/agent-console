@@ -2,6 +2,7 @@
 //! unbounded channel of `Envelope`s into the agent manager; commands go the other
 //! way through a `Handle`.
 pub mod claude;
+pub mod codex;
 pub mod grok;
 pub mod mock;
 pub mod omp;
@@ -9,7 +10,10 @@ pub mod omp_config;
 pub mod summarize;
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
 use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
@@ -79,6 +83,7 @@ pub enum EngineEvent {
     /// {question, header, options: [{label, description}], multiSelect}. Answered with
     /// Cmd::Answer, or cancelled with PermissionCancel like an approval.
     Question { id: String, questions: Value, parent: Option<String> },
+    CodexLimitsChanged,
     Usage { context: Option<u64>, window: Option<u64>, input: Option<u64>, output: Option<u64>, cost: Option<f64> },
     Stop { reason: String, cost: Option<f64>, duration_ms: Option<u64> },
     Status { text: String },
@@ -108,8 +113,62 @@ impl Emitter {
     }
 }
 
+/// Codex permissions (full bypass by default). Shared by
+/// the manager, which changes it, and every running Codex process, which reads it before each
+/// thread/start, thread/resume and turn/start. So a change applies from the next turn, even
+/// on a process that is already running.
+///
+/// Bypass on: approvalPolicy "never" and sandbox "danger-full-access", what
+/// `codex --dangerously-bypass-approvals-and-sandbox` does. Off: the old behaviour,
+/// approvalPolicy "untrusted", so Codex asks and the console's own rules and cards decide.
+#[derive(Debug)]
+pub struct CodexPolicy {
+    bypass_default: std::sync::atomic::AtomicBool,
+    /// Per-chat choices ("bypass" or "console") that differ from the default; children follow
+    /// their nearest ancestor with one.
+    overrides: Mutex<HashMap<String, String>>,
+}
+
+pub const BYPASS: &str = "bypass";
+pub const CONSOLE: &str = "console";
+
+impl Default for CodexPolicy {
+    fn default() -> Self {
+        CodexPolicy { bypass_default: std::sync::atomic::AtomicBool::new(true), overrides: Mutex::new(HashMap::new()) }
+    }
+}
+
+impl CodexPolicy {
+    pub fn set_default(&self, bypass: bool) {
+        self.bypass_default.store(bypass, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn default_bypass(&self) -> bool {
+        self.bypass_default.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Replaces the per-chat choices (node id -> "bypass" | "console").
+    pub fn set_overrides(&self, map: HashMap<String, String>) {
+        *self.overrides.lock() = map;
+    }
+
+    /// Whether the chat `node` runs with full bypass. `chain` lists the node and then its ancestors.
+    pub fn bypass_for(&self, chain: &[String]) -> bool {
+        let o = self.overrides.lock();
+        for id in chain {
+            if let Some(v) = o.get(id) {
+                return v == BYPASS;
+            }
+        }
+        self.default_bypass()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StartOpts {
+    /// Codex only: the live permission policy (`CodexPolicy`) and this agent's node with its
+    /// ancestors, nearest first.
+    pub codex_policy: Option<(Arc<CodexPolicy>, Vec<String>)>,
     pub model: String,
     pub effort: String,
     pub cwd: String,
@@ -182,6 +241,8 @@ pub fn default_env_unset(engine: &str) -> &'static [&'static str] {
             "CLAUDE_CODE_USE_VERTEX",
         ],
         "grok" => &["XAI_API_KEY", "XAI_BASE_URL", "GROK_API_KEY", "GROK_BASE_URL"],
+        // Codex signs in with ChatGPT; an OpenAI key would bill an API account instead.
+        "codex" => &["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"],
         // omp reads many providers' keys from the environment; it gets only the key of the
         // provider an agent uses, handed over on purpose (omp.rs), never these.
         "omp" => &[
@@ -287,9 +348,12 @@ pub struct Registry {
     pub claude_bin: Option<String>,
     pub grok_bin: Option<String>,
     pub omp_bin: Option<String>,
+    pub codex_bin: Option<String>,
     /// The console's state folder (omp keeps its per-agent folders and settings there).
     pub state_dir: std::path::PathBuf,
     pub mock_step_ms: u64,
+    /// Codex permissions, shared with every running Codex process.
+    pub codex_policy: Arc<CodexPolicy>,
 }
 
 impl Registry {
@@ -302,6 +366,7 @@ impl Registry {
             "claude" => "Claude Code",
             "grok" => "Grok",
             "omp" => "omp (Oh My Pi)",
+            "codex" => "Codex (OpenAI)",
             _ => "Mock (no keys)",
         }
     }
@@ -311,13 +376,25 @@ impl Registry {
             "claude" => "sonnet",
             "grok" => "grok-4.7",
             "omp" => omp_config::DEFAULT_MODEL,
+            "codex" => codex::DEFAULT_MODEL,
             _ => "mock-1",
+        }
+    }
+
+    /// Known models even for disabled engines, so a stale pair can be recognized.
+    pub fn models(name: &str) -> &'static [&'static str] {
+        match name {
+            "claude" => &["opus", "sonnet", "haiku", "claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+            "codex" => codex::MODELS,
+            "grok" => &["grok-4.7", "grok-4.7-fast", "grok-4"],
+            "mock" => &["mock-1", "mock-fast"],
+            _ => &[],
         }
     }
 
     pub fn infos(&self) -> Vec<EngineInfo> {
         let mut out = vec![];
-        for name in ["claude", "grok", "omp", "mock"] {
+        for name in ["claude", "codex", "grok", "omp", "mock"] {
             if !self.has(name) {
                 continue;
             }
@@ -336,29 +413,18 @@ impl Registry {
                 });
                 continue;
             }
-            let (available, note, models): (bool, Option<String>, Vec<&str>) = match name {
-                "claude" => {
-                    let bin = claude::find_claude(self.claude_bin.as_deref());
-                    (
-                        bin.is_some(),
-                        Some(bin.unwrap_or_else(|| "claude CLI not found (set CLAUDE_BIN)".into())),
-                        vec!["opus", "sonnet", "haiku", "claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
-                    )
-                }
-                "grok" => {
-                    let bin = grok::find_grok(self.grok_bin.as_deref());
-                    (
-                        bin.is_some(),
-                        Some(bin.unwrap_or_else(|| "grok CLI not found (set GROK_BIN)".into())),
-                        vec!["grok-4.7", "grok-4.7-fast", "grok-4"],
-                    )
-                }
-                _ => (true, None, vec!["mock-1", "mock-fast"]),
+            let bin = match name {
+                "claude" => claude::find_claude(self.claude_bin.as_deref()),
+                "grok" => grok::find_grok(self.grok_bin.as_deref()),
+                "codex" => codex::find_codex(self.codex_bin.as_deref()),
+                _ => None,
             };
+            let available = name == "mock" || bin.is_some();
+            let note = bin.or_else(|| (!available).then(|| format!("{name} CLI not found (set {}_BIN)", name.to_uppercase())));
             out.push(EngineInfo {
                 name: name.into(),
                 label: Self::label(name).into(),
-                models: models.into_iter().map(String::from).collect(),
+                models: Self::models(name).iter().copied().map(String::from).collect(),
                 default_model: Self::default_model(name).into(),
                 available,
                 note,
@@ -373,9 +439,24 @@ impl Registry {
         match engine {
             "claude" => claude::start(self.claude_bin.as_deref(), emitter, opts),
             "grok" => grok::start(self.grok_bin.as_deref(), emitter, opts),
+            "codex" => codex::start(self.codex_bin.as_deref(), emitter, opts),
             "omp" => omp::start(self.omp_bin.as_deref(), &self.state_dir, emitter, opts),
             _ => mock::start(self.mock_step_ms, emitter, opts),
         }
+    }
+}
+
+/// Kills a process and everything it started (the Codex CLI is a launcher that starts the real
+/// program, which a plain kill leaves running).
+pub fn kill_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).creation_flags(0x0800_0000).output();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("kill").arg(pid.to_string()).output();
     }
 }
 

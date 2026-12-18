@@ -1,5 +1,5 @@
 //! The main bot and delegation. The main bot is the user's default chat; it hands long work
-//! to reporting children (`delegate`), each a Claude Code agent in its own git worktree, and
+//! to reporting children (`delegate`), each an agent in its own git worktree, and
 //! keeps chatting. When a child's turn ends, its final message goes up into the parent's
 //! chat as a child report and the parent gets a turn to relay it, so results climb the tree
 //! one level at a time (grandchildren report to their parent, which reports to the main bot).
@@ -12,8 +12,9 @@ use super::Manager;
 use crate::protocol::now_ms;
 
 pub const MAIN_PROMPT: &str = "You are the user's main bot: the chat they keep open in Agent Console. Stay responsive. \
+Handle roadmap additions yourself in Tasks. Leave new items queued and only delegate implementation when asked to start. \
 Answer questions and do quick things (a lookup, reading a file or two) yourself, but hand anything that takes more than a minute or two, \
-or that changes a project, to a child with the `delegate` tool (project, title, brief, optional model). Always pass a short human title of a few words, project first, like \"units-cli: --list flag\": it names the child's tab and its branch. Each delegate starts a Claude Code child \
+or that changes a project, to a child with the `delegate` tool (project, title, brief, optional engine and model). Always pass a short human title of a few words, project first, like \"units-cli: --list flag\": it names the child's tab and its branch. Each delegate starts a child \
 in its own git worktree of the project and returns at once; tell the user in a line or two what you started and keep chatting. \
 Never wait for children: do not call wait_for_agent and do not poll. When a child finishes, its final message arrives here as a \
 \"[child finished]\" message and you get a turn: relay the result in a few lines (what was done, where: branch and folder, what needs \
@@ -266,11 +267,9 @@ task_update({{\"update\": \"...\"}}).",
                 return;
             }
         }
-        // Claude Code children; a console without Claude (tests) uses the parent's engine.
-        let engine = s("engine").unwrap_or_else(|| if self.registry.has("claude") { "claude".into() } else { self.store.get(&parent).map(|n| n.engine.clone()).unwrap_or_default() });
+        let engine = s("engine").unwrap_or_default();
         let title = s("title").map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| brief_title(&brief));
-        // Claude children default to Opus.
-        let model = s("model").or_else(|| (engine == "claude").then(|| "opus".to_string()));
+        let model = s("model");
         let task = self.tasks.create(&title, None, Some(&parent), true, "queued", &brief).id;
         self.emit_tasks();
         let r = SpawnReply::Delegate { brief, task, reply };

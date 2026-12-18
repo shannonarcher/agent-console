@@ -4,10 +4,11 @@ version = 4
 
 [[package]]
 name = "agent-console"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "anyhow",
  "axum",
+ "base64",
  "bytes",
  "chrono",
  "chrono-tz",
@@ -20,6 +21,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "tempfile",
  "tokio",
  "tokio-tungstenite 0.30.0",

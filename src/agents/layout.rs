@@ -27,9 +27,6 @@ impl Manager {
         if let Some(p) = &n.parent {
             return Err(format!("{id} is a child of {p}; children stay under their parent, so only top-level agents go in sections"));
         }
-        if n.main {
-            return Err(format!("{id} is the main bot; it stays in Pinned"));
-        }
         if !placeable(n) {
             return Err(format!("{id} cannot be placed"));
         }
@@ -55,6 +52,10 @@ impl Manager {
                 l.delete(&id)?;
             }
             ClientOp::SectionMove { id, index } => l.move_section(&id, index)?,
+            ClientOp::ProjectMove { path, before } => {
+                let shown: Vec<String> = self.store.tree.nodes.iter().map(|n| crate::sections::folder_of(n).to_string()).collect();
+                self.store.tree.layout.move_project(&path, before.as_deref(), &shown)?;
+            }
             ClientOp::AgentMove { node, section, before, index } => {
                 self.check_placeable(&node)?;
                 let pos = match (before, index) {

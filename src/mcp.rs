@@ -12,7 +12,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, Extension, State};
+use crate::server::client_tokens::Store;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
@@ -48,7 +49,7 @@ fn ct_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn host_ok(headers: &HeaderMap, port: u16) -> bool {
+pub(crate) fn host_ok(headers: &HeaderMap, port: u16) -> bool {
     let Some(h) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else { return false };
     let (name, p) = match h.rsplit_once(':') {
         Some((n, p)) if !p.contains(']') => (n, p.parse::<u16>().ok()),
@@ -95,13 +96,32 @@ fn tools() -> Value {
             json!({"node": s("Agent id (default: you)")}), &[]),
         tool("memory_write", "Replace an agent's notes file (default: yours) with `text`. Read it first and keep what is still true.",
             json!({"node": s("Agent id (default: you)"), "text": s("The whole new file")}), &["text"]),
-        tool("compact", "Compact the working context: older turns are folded into a summary, the recent turns stay verbatim, and the next message starts a fresh engine session from that. Starts at the end of the current turn (or now, if the agent is idle); a model writes the summary in the background and the switch to the new session happens at the next turn boundary. The full history stays searchable. Another agent can be compacted only if it is at or above the compaction threshold itself.",
+        tool("memory_remember", "Save one typed memory fact, shared by every agent and every harness (Claude, Codex, omp, grok). One short statement per fact. scope user (default; top-level agents and routine runs only) is seen by every agent; scope agent is yours alone. Pass id to rewrite a fact, or supersedes to replace an outdated one. An identical fact is not duplicated.",
+            json!({"text": s("The fact, one short statement"), "type": {"type": "string", "enum": ["user_profile", "behavior", "person", "workstream", "note"], "description": "user_profile: a fact about the user; behavior: how they want work done; person: someone in their life or work; workstream: a project and its state; note: anything else"}, "scope": {"type": "string", "enum": ["user", "agent"], "description": "Default user (agent for notes)"}, "id": s("Rewrite this fact (f12) instead of adding one"), "supersedes": s("A fact id this one replaces (it is forgotten)")}), &["text", "type"]),
+        tool("memory_recall", "Search the typed memory facts you can see (the user's and your own) with full-text search, best match first. Use it before asking the user something another agent may already know. An empty query lists the newest.",
+            json!({"query": s("Words or \"a phrase\"; the last word matches as a prefix"), "type": {"type": "string", "enum": ["user_profile", "behavior", "person", "workstream", "note"], "description": "user_profile: a fact about the user; behavior: how they want work done; person: someone in their life or work; workstream: a project and its state; note: anything else"}, "scope": {"type": "string", "enum": ["all", "user", "agent"], "description": "Default all"}, "limit": {"type": "integer", "description": "1-50, default 10"}}), &[]),
+        tool("memory_list", "List typed memory facts you can see, newest first, optionally of one type.",
+            json!({"type": {"type": "string", "enum": ["user_profile", "behavior", "person", "workstream", "note"], "description": "user_profile: a fact about the user; behavior: how they want work done; person: someone in their life or work; workstream: a project and its state; note: anything else"}, "scope": {"type": "string", "enum": ["all", "user", "agent"], "description": "Default all"}, "limit": {"type": "integer", "description": "1-200, default 50"}}), &[]),
+        tool("memory_forget", "Drop a memory fact that is wrong or stale (by id, from memory_recall or your prompt). User facts: top-level agents and routine runs only.",
+            json!({"id": s("Fact id, e.g. f12")}), &["id"]),
+        tool("standing_doc", "Your standing doc: a small document pinned above your chat that the user comes back to instead of asking you again. It holds Markdown notes, links (label + url: the localhost preview, the Vercel preview, a dashboard) and actions (label + command + folder: \"Start game\", \"Restart dev server\") the user runs with one click. Keep it current: add the link when you start a server or get a preview URL, add the action that starts or restarts what you build, remove what is stale. Ops: read; set_notes (notes: the whole Markdown text, read first); upsert_link (label, url; id to change one, else matched by label); remove_link (id or label); upsert_action (label, command, cwd; id or label to change one); remove_action (id or label). Actions run in PowerShell on Windows (sh elsewhere) in cwd (default: your folder); the user confirms an action you add before it first runs and again when its command changes. Commands that would stop the console or the protected dev servers and ports are refused.",
+            json!({
+                "op": {"type": "string", "enum": ["read", "set_notes", "upsert_link", "remove_link", "upsert_action", "remove_action"]},
+                "node": s("Agent id (default: you; a descendant's doc is editable too)"),
+                "notes": s("set_notes: the whole Markdown text (empty clears it)"),
+                "id": s("Link or action id to change or remove (l1, x2 ...)"),
+                "label": s("Link or action label, e.g. Local preview, Start game"),
+                "url": s("upsert_link: http(s) url; localhost:5173 becomes http://localhost:5173"),
+                "command": s("upsert_action: the shell command, e.g. bun run dev"),
+                "cwd": s("upsert_action: folder it runs in, absolute or relative to your folder (default: your folder)")
+            }), &["op"]),
+        tool("compact", "Compact the working context: older turns are folded into a summary, recent user instructions take priority over bulky tool results, and the next message starts a fresh engine session from that. Starts at the end of the current turn (or now, if the agent is idle); a model writes the summary in the background and the switch to the new session happens at the next turn boundary. The full history stays searchable. Another agent can be compacted only if it is at or above the compaction threshold itself.",
             json!({"node": s("Agent id (default: you)")}), &[]),
         tool("spawn_agent", "Start a new interactive agent in the console and optionally give it a first prompt. It appears as a child of the calling agent (or of `parent`) and the user can open and steer it. Use wait_for_agent to collect its reply.",
             json!({
                 "prompt": s("First message for the agent"),
                 "title": s("Tab title"),
-                "engine": {"type": "string", "enum": ["claude", "grok", "omp", "mock"], "description": "Defaults to the caller's engine"},
+                "engine": {"type": "string", "enum": ["claude", "codex", "grok", "omp", "mock"], "description": "Defaults to the caller's engine"},
                 "model": s("Model name, engine specific"),
                 "effort": {"type": "string", "enum": ["low", "medium", "high"]},
                 "cwd": s("Project folder. The agent works in its own git worktree of it (default: the parent's folder; none and no parent: a new project folder). A missing or empty folder is used directly"),
@@ -109,12 +129,13 @@ fn tools() -> Value {
                 "mode": {"type": "string", "enum": ["auto", "ask"], "description": "Permission mode; defaults to the parent's"},
                 "parent": s("Parent agent id; defaults to the caller")
             }), &[]),
-        tool("delegate", "Hand a task to a new Claude Code child that works in its own git worktree of a project, and keep going: this returns at once. When the child's turn ends, its final message is posted into your chat as a [child finished] message and you get a turn to relay it. Do not wait or watch. The user can open the child from the tree and talk to it; you get a [note] when they do.",
+        tool("delegate", "Hand a task to a new child that works in its own git worktree of a project, and keep going: this returns at once. When the child's turn ends, its final message is posted into your chat as a [child finished] message and you get a turn to relay it. Do not wait or watch. The user can open the child from the tree and talk to it; you get a [note] when they do.",
             json!({
                 "brief": s("The task, self-contained: goal, constraints, what done means. Ask it to commit on its branch and report."),
                 "project": s("Project folder: a name under the projects folder (see list_projects) or an absolute path. The child gets its own worktree; the main checkout is never touched. Default: your own project"),
                 "title": s("Short human title, a few words with the project first, e.g. \"units-cli: --list flag\". It names the child's tab and branch; always pass one"),
-                "model": s("Model, e.g. opus, sonnet, haiku (default: opus)"),
+                "engine": {"type": "string", "enum": ["claude", "codex", "grok", "omp", "mock"], "description": "Defaults to the console's fixed or last-used choice, then the parent's engine"},
+                "model": s("Optional model for that engine"),
                 "effort": {"type": "string", "enum": ["low", "medium", "high"]},
                 "mode": {"type": "string", "enum": ["auto", "ask"], "description": "Permission mode; defaults to yours"}
             }), &["brief"]),
@@ -129,12 +150,12 @@ fn tools() -> Value {
             json!({"node": node, "tools": {"type": "integer", "description": "Recent tool calls to list, 1-40, default 8"}, "log": {"type": "integer", "description": "Recent log events, 1-60, default 12"}}), &["node"]),
         tool("redirect_child", "Change a child's course in one go: stops its current turn (it does not report; its busy children stop too) and gives it a replacement brief, which starts its next turn. The old and new brief are recorded in its history and its task keeps going under the new brief. An ended child is resumed.",
             json!({"node": node, "brief": s("The replacement brief, self-contained")}), &["node", "brief"]),
-        tool("task_list", "Tasks of you and your descendants: every delegation is one (status queued, working, needs_you, done, failed, stopped, plus a one-line update). Open ones and those closed in the last day; closed=true for all.",
-            json!({"closed": {"type": "boolean"}}), &[]),
-        tool("task_create", "Create a task for work you do yourself (delegations get one automatically), shown in the user's task panel. Set it done with task_update when finished.",
-            json!({"title": s("Short title"), "update": s("One-line status update"), "status": {"type": "string", "enum": ["queued", "working"], "description": "Default working"}}), &["title"]),
-        tool("task_update", "Rewrite a task's one-line update and/or status. Without task: your own delegated task (children: use this for progress updates at real milestones, not every step). A parent may update its descendants' tasks.",
-            json!({"task": s("Task id, e.g. t3 (default: your own task)"), "update": s("One-line status update"), "status": {"type": "string", "enum": ["queued", "working", "needs_you", "done", "failed", "stopped"]}, "title": s("New title")}), &[]),
+        tool("task_list", "List open tasks and those closed in the last day (closed=true includes all retained tasks). Before adding a roadmap item, use scope='tree' to find matching work by project and intent. Use task_update on a match to avoid duplicates.",
+            json!({"closed": {"type": "boolean"}, "scope": {"type": "string", "enum": ["all", "user", "tree"], "description": "tree covers you and your descendants, user is personal Mine, all (default) includes both"}}), &[]),
+        tool("task_create", "Add work to the Tasks panel. For a new project roadmap item after checking task_list, use scope='self' and status='queued'. Do not start or delegate work for a planning request. Delegations get tasks automatically. Mark your own work done with task_update when finished.",
+            json!({"title": s("Short title including the project for roadmap items"), "update": s("One-line detail or status update"), "owner": s("Agent id for this project in your subtree (defaults to you, scope self only)"), "status": {"type": "string", "enum": ["queued", "working"], "description": "Set queued explicitly for roadmap items. Defaults to working for self and queued for user."}, "scope": {"type": "string", "enum": ["self", "user"], "description": "self (default) for project tasks and roadmap items. user only for the user's personal Mine list shared by all agents."}, "due": s("Due date, YYYY-MM-DD")}), &["title"]),
+        tool("task_update", "Edit a task's title, one-line update, due date or status. For matching roadmap work, pass the existing task id and omit status to keep queued items queued and preserve other progress. Parents can edit descendants' tasks. Omit task only for your own delegation's milestone updates.",
+            json!({"task": s("Task id, e.g. t3 (default: your own task)"), "update": s("One-line status update"), "status": {"type": "string", "enum": ["queued", "working", "needs_you", "done", "failed", "stopped"]}, "title": s("New title"), "due": s("Due date, YYYY-MM-DD (empty clears it)")}), &[]),
         tool("send_message", "Send a message to an agent. If it is mid-turn the message is queued and goes out when the turn ends. Ended agents are resumed.",
             json!({"node": node, "text": s("Message text")}), &["node", "text"]),
         tool("wait_for_agent", "Block until an agent stops working (idle, waiting for approval, or ended) or the timeout passes, then return get_agent's result.",
@@ -146,14 +167,14 @@ fn tools() -> Value {
             json!({"node": node, "archived": {"type": "boolean"}}), &["node"]),
         tool("delete_agent", "Delete an agent and its children from the console. Only agents spawned through MCP can be deleted.",
             json!({"node": node}), &["node"]),
-        tool("list_sections", "The user's sidebar sections in order (id, name, collapsed, agents) and the top-level agents in no section. Only top-level agents are placed; children show under their parent, the main bot in Pinned.",
+        tool("list_sections", "The user's sidebar sections in order (id, name, collapsed, agents) and unsectioned agents outside Pinned. Children follow their parent. The main bot appears in Pinned unless placed in a section.",
             json!({}), &[]),
         tool("section_create", "Create a sidebar section, optionally moving top-level agents into it. Returns its id.",
             json!({"name": s("Section name"), "agents": {"type": "array", "items": {"type": "string"}, "description": "Top-level agent ids to move in"}, "position": {"type": "integer", "description": "0-based place among the sections (default: last)"}}), &["name"]),
         tool("section_rename", "Rename a sidebar section.", json!({"section": s("Section id, or its name if unique"), "name": s("New name")}), &["section", "name"]),
-        tool("section_delete", "Delete a sidebar section. Its agents move to the unsectioned list; nothing is archived or deleted.",
+        tool("section_delete", "Delete a sidebar section. The main bot returns to Pinned and other agents become unsectioned. No agents are archived or deleted.",
             json!({"section": s("Section id, or its name if unique")}), &["section"]),
-        tool("move_to_section", "Move a top-level agent into a section, or out of every section (section omitted or \"none\"). A child id is refused: children stay under their parent.",
+        tool("move_to_section", "Move a top-level agent (including the main bot) into a section, or out of every section (section omitted or \"none\"). Removing the main bot from a section returns it to Pinned without changing its role. Children stay under their parent.",
             json!({"node": node, "section": s("Section id or unique name; omit or \"none\" for no section"), "position": {"type": "integer", "description": "0-based place in that list (default: last)"}}), &["node"]),
         tool("reorder_sections", "Put sidebar sections in this order; sections left out follow in their current order.",
             json!({"order": {"type": "array", "items": {"type": "string"}, "description": "Section ids or unique names"}}), &["order"]),
@@ -304,15 +325,27 @@ async fn handle_one(s: &AppState, caller: Option<String>, msg: &Value) -> Option
     })
 }
 
-pub async fn handle(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+pub(crate) async fn handle(State(s): State<AppState>, Extension(store): Extension<Store>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
     if headers.contains_key(header::ORIGIN) || !host_ok(&headers, s.port) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let bearer = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
-    if !ct_eq(bearer, &s.mcp_token) {
+    let internal = ct_eq(bearer, &s.mcp_token);
+    if headers.get_all(header::AUTHORIZATION).iter().count() != 1 ||
+        (!internal && !store.authenticate(peer, &headers, bearer).await) {
         return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")]).into_response();
     }
-    let caller = headers.get("x-console-node").and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    // Only the internal transport can supply an agent identity. A client always
+    // takes the existing external caller path, including for JSON-RPC batches.
+    let caller = if internal {
+        headers.get("x-console-node").and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    } else {
+        if headers.contains_key("x-console-node") {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        None
+    };
     let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
         return json_response(&rpc_err(&Value::Null, -32700, "parse error"));
     };
@@ -370,6 +403,20 @@ mod tests {
         assert!(host_ok(&mk("localhost:4810"), 4810));
         assert!(!host_ok(&mk("evil.example:4810"), 4810));
         assert!(!host_ok(&mk("127.0.0.1:4811"), 4810));
+    }
+
+    #[test]
+    fn task_tools_explain_the_project_roadmap() {
+        let tools = tools();
+        let find = |name: &str| tools.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
+        for name in ["task_list", "task_create", "task_update"] {
+            assert!(find(name)["description"].as_str().unwrap().contains("roadmap"), "{name}");
+        }
+        let create = find("task_create");
+        let props = &create["inputSchema"]["properties"];
+        assert_eq!(props["owner"]["type"], "string");
+        assert!(props["status"]["enum"].as_array().unwrap().contains(&json!("queued")));
+        assert!(props["scope"]["enum"].as_array().unwrap().contains(&json!("self")));
     }
 
     #[test]

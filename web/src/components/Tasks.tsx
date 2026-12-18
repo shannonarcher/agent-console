@@ -3,7 +3,7 @@
 // recently closed ones collapse below. The status line in the chat head toggles it.
 import { createSignal, For, Show } from "solid-js";
 import { current, node, openNode, send, tasks, tree } from "../store";
-import { rootOf, since, STATUS_LABEL, statusLine, tasksOf } from "../tasks";
+import { dueLabel, rootOf, since, STATUS_LABEL, statusLine, tasksOf, userTasks } from "../tasks";
 import type { Task } from "../types";
 import { Icon, type IconName } from "./icons";
 import { railOpen, setRailOpen } from "./Profile";
@@ -34,14 +34,36 @@ function useClock() {
   if (!timer) timer = window.setInterval(() => setNow(Date.now()), 15_000);
 }
 
+/** Which list the panel shows: the open chat's tree, or the user's own (Mine). */
+const VIEW_KEY = "ac.tasks.view";
+const [view, setViewState] = createSignal<"tree" | "mine">(
+  (() => {
+    try {
+      return localStorage.getItem(VIEW_KEY) === "mine" ? "mine" : "tree";
+    } catch {
+      return "tree";
+    }
+  })(),
+);
+function setView(v: "tree" | "mine") {
+  setViewState(v);
+  try {
+    localStorage.setItem(VIEW_KEY, v);
+  } catch {}
+}
+
 /** The tasks of the open chat's tree. */
-const mine = () => tasksOf(tasks(), tree.nodes, rootOf(tree.nodes, current()), now());
+const treeTasks = () => tasksOf(tasks(), tree.nodes, rootOf(tree.nodes, current()), now());
+/** The user's own list. */
+const userList = () => userTasks(tasks(), now());
+/** What the panel shows. */
+const mine = () => (view() === "mine" ? userList() : treeTasks());
 /** The panel belongs to the main bot's chat, and to any top-level chat whose tree has tasks. */
 export const hasPanel = () => {
   const n = node(current());
   if (!n || n.parent) return false;
-  const m = mine();
-  return !!n.main || m.open.length + m.closed.length > 0;
+  const m = treeTasks();
+  return !!n.main || m.open.length + m.closed.length > 0 || userList().open.length > 0;
 };
 
 /** The panel is on screen: open, and not stepped aside for the rail. */
@@ -87,6 +109,7 @@ function TaskRow(p: { t: Task; closed?: boolean }) {
     if (owner()) openNode(owner()!.id);
   };
   const line = () => (p.t.status === "needs_you" && p.t.needs ? p.t.needs : p.t.update);
+  const due = () => (p.t.due && !p.closed ? dueLabel(p.t.due, now()) : null);
   const meta = () => {
     const who = owner()?.title ?? p.t.owner ?? "";
     const when = p.closed ? `${since(p.t.closed ?? p.t.updated, now())} ago` : `for ${since(p.t.created, now())}`;
@@ -103,8 +126,14 @@ function TaskRow(p: { t: Task; closed?: boolean }) {
         </a>
         <span class={"task-st " + p.t.status}>{STATUS_LABEL[p.t.status] ?? p.t.status}</span>
         <Show when={!p.closed}>
-          <button type="button" class="icon-btn task-close" title="Close this task (marks it stopped; the agent keeps running)" aria-label={`Close task ${p.t.title}`} onClick={() => send({ op: "task_close", id: p.t.id })}>
-            <Icon name="x" />
+          <button
+            type="button"
+            class="icon-btn task-close"
+            title={p.t.scope === "user" ? "Check it off (done)" : "Close this task (marks it stopped; the agent keeps running)"}
+            aria-label={`Close task ${p.t.title}`}
+            onClick={() => send({ op: "task_close", id: p.t.id })}
+          >
+            <Icon name={p.t.scope === "user" ? "check" : "x"} />
           </button>
         </Show>
       </div>
@@ -120,8 +149,35 @@ function TaskRow(p: { t: Task; closed?: boolean }) {
           <span class={"pr-state " + (p.t.pr!.state ?? "")}>{p.t.pr!.state ?? ""}</span>
         </a>
       </Show>
-      <div class="task-meta">{meta()}</div>
+      <div class="task-meta">
+        <Show when={due()}>
+          <span class={"task-due" + (due()!.overdue ? " overdue" : "")}>{due()!.text}</span>
+        </Show>
+        {meta()}
+      </div>
     </li>
+  );
+}
+
+/** A to-do on the user's own list, with an optional due date. */
+function AddUserTask() {
+  let title!: HTMLInputElement;
+  let due!: HTMLInputElement;
+  const add = () => {
+    const t = title.value.trim();
+    if (!t) return;
+    send({ op: "task_add", title: t, due: due.value || undefined });
+    title.value = "";
+    due.value = "";
+  };
+  return (
+    <div class="task-add" id="task-add">
+      <input ref={title} id="task-add-title" placeholder="Add a to-do" aria-label="New to-do" onKeyDown={(e) => e.key === "Enter" && add()} />
+      <input ref={due} id="task-add-due" type="date" aria-label="Due date" />
+      <button type="button" class="icon-btn" title="Add" aria-label="Add to-do" onClick={add}>
+        <Icon name="plus" />
+      </button>
+    </div>
   );
 }
 
@@ -132,6 +188,14 @@ export function TaskPanel() {
     <aside id="tasks" hidden={!shown()} aria-label="Tasks">
       <div class="tasks-head">
         <span class="tasks-title">Tasks</span>
+        <span class="tasks-view" role="tablist" aria-label="Which tasks">
+          <button type="button" role="tab" id="tasks-view-tree" class={"chip-btn" + (view() === "tree" ? " on" : "")} aria-selected={view() === "tree"} onClick={() => setView("tree")}>
+            This tree
+          </button>
+          <button type="button" role="tab" id="tasks-view-mine" class={"chip-btn" + (view() === "mine" ? " on" : "")} aria-selected={view() === "mine"} onClick={() => setView("mine")}>
+            Mine
+          </button>
+        </span>
         <span class="tasks-count">{statusLine(m().open)}</span>
         <span class="grow" />
         <button type="button" class="icon-btn" id="tasks-collapse" title="Collapse the task panel" aria-label="Collapse the task panel" onClick={() => setPanelOpen(false)}>
@@ -139,8 +203,11 @@ export function TaskPanel() {
         </button>
       </div>
       <div class="tasks-body">
+        <Show when={view() === "mine"}>
+          <AddUserTask />
+        </Show>
         <ul class="task-list" id="tasks-open">
-          <For each={m().open} fallback={<li class="none">No open tasks. Work the main bot delegates shows up here.</li>}>
+          <For each={m().open} fallback={<li class="none">{view() === "mine" ? "Nothing on your list. Add a to-do above, or ask any agent to." : "No open tasks. Work the main bot delegates shows up here."}</li>}>
             {(t) => <TaskRow t={t} />}
           </For>
         </ul>

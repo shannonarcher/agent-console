@@ -6,7 +6,7 @@ import type { Layout } from "./types";
 export const emptyLayout = (): Layout => ({ sections: [], order: [], next: 1 });
 
 /** The section holding an agent: its id, null when it is in no section, undefined when the
- * layout does not know it (the main bot, a child, or an agent the host has not placed yet). */
+ * layout does not know it (the pinned main bot, a child, or an agent the host has not placed yet). */
 export function sectionOf(l: Layout, id: string): string | null | undefined {
   for (const s of l.sections) if (s.agents.includes(id)) return s.id;
   return l.order.includes(id) ? null : undefined;

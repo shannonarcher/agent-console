@@ -58,7 +58,11 @@ impl EngineHealth {
             if self.engine == "omp" {
                 out.push(format!("{label} has no provider key: add it in Settings > Engines, or set {}", self.method.as_deref().unwrap_or("the provider's key variable")));
             } else {
-                let how = if self.engine == "claude" { "run `claude auth login`" } else { "run `grok login`" };
+                let how = match self.engine.as_str() {
+                    "claude" => "run `claude auth login`",
+                    "codex" => "run `codex login` and choose Sign in with ChatGPT",
+                    _ => "run `grok login`",
+                };
                 out.push(format!("{label} is not signed in: {how}"));
             }
         }
@@ -198,11 +202,50 @@ pub async fn check(engine: &str, bin: Option<String>, dir: PathBuf) -> EngineHea
                 Err(e) => h.error = Some(format!("`omp --version` failed: {e}")),
             }
         }
+        "codex" => {
+            let (ok, text) = run_all(&bin, &["login", "status"], &dir, engine, Duration::from_secs(30)).await;
+            parse_codex_login(&mut h, ok, &text);
+            if h.logged_in == Some(true) {
+                if let Some((email, plan)) = crate::engines::codex::account_info(&bin, &dir).await {
+                    h.account = email;
+                    h.plan = plan;
+                }
+            }
+        }
         _ => {
             h.note = Some("the grok CLI does not report its login state or connector health; sessions show errors if a sign-in is needed".into());
         }
     }
     h
+}
+
+/// `codex login status`: "Logged in using ChatGPT" or "Not logged in" (on stdout or stderr).
+/// Only the sign-in method is kept, never the rest of the line (it can show a masked key).
+pub fn parse_codex_login(h: &mut EngineHealth, ok: bool, text: &str) {
+    let t = text.trim();
+    let l = t.to_ascii_lowercase();
+    if l.contains("not logged in") {
+        h.logged_in = Some(false);
+    } else if l.contains("logged in") {
+        h.logged_in = Some(true);
+        h.method = Some(if l.contains("chatgpt") { "ChatGPT".into() } else if l.contains("api key") { "API key".into() } else { "signed in".into() });
+    } else if !ok {
+        h.error = Some(format!("`codex login status` failed: {}", t.lines().next().unwrap_or("").chars().take(200).collect::<String>()));
+    }
+}
+
+/// Like `run`, but keeps the exit status and both streams (codex prints its status on stderr).
+async fn run_all(bin: &str, args: &[&str], dir: &Path, engine: &str, timeout: Duration) -> (bool, String) {
+    let mut cmd = Command::new(bin);
+    cmd.args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    crate::engines::scrub_env(&mut cmd, engine);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(out)) => (out.status.success(), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))),
+        Ok(Err(e)) => (false, e.to_string()),
+        Err(_) => (false, format!("timed out after {}s", timeout.as_secs())),
+    }
 }
 
 /// omp has no login of its own here: "signed in" means the default model's provider has a key.

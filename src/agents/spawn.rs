@@ -33,7 +33,7 @@ pub(crate) struct SpawnReq {
     pub id: String,
     pub parent: Option<TreeNode>,
     pub engine: String,
-    pub model: Option<String>,
+    pub model: String,
     pub effort: Option<String>,
     pub title: Option<String>,
     pub mode: Option<String>,
@@ -118,10 +118,21 @@ impl Manager {
         profile: Option<crate::protocol::Profile>,
         reply: SpawnReply,
     ) -> Result<(), (String, SpawnReply)> {
-        if !self.registry.has(engine) {
-            return Err((format!("unknown engine {engine}"), reply));
-        }
         let parent = parent.and_then(|p| self.store.get(&p).cloned());
+        let (engine, model) = if matches!(reply, SpawnReply::Routine { .. }) {
+            // Routine runs already supply the owner's engine and the routine's model.
+            if !self.registry.has(engine) {
+                return Err((format!("unknown engine {engine}"), reply));
+            }
+            (engine.to_string(), model.unwrap_or_else(|| Registry::default_model(engine).into()))
+        } else {
+            let inherit = !matches!(reply, SpawnReply::Delegate { .. });
+            let parent_choice = parent.as_ref().map(|p| (p.engine.as_str(), p.model.as_str()));
+            match super::choice::resolve(&self.registry.infos(), &self.theme, parent_choice, inherit, engine, model.as_deref()) {
+                Ok(pair) => (pair.engine, pair.model),
+                Err(e) => return Err((e, reply)),
+            }
+        };
         let id = self.store.new_id(false);
         let t = title.clone().unwrap_or_default();
         let named = cwd.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
@@ -182,7 +193,7 @@ impl Manager {
         let req = SpawnReq {
             id,
             parent,
-            engine: engine.to_string(),
+            engine,
             model,
             effort,
             title,
@@ -219,10 +230,7 @@ impl Manager {
             parent: parent.map(|p| p.id.clone()),
             title: req.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| format!("{} agent", Registry::label(engine))),
             engine: engine.into(),
-            // Unnamed model/effort: the console's "new agents" setting (Opus at high unless changed).
-            model: req.model.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| {
-                if engine == self.theme.default_engine { self.theme.default_model.clone() } else { Registry::default_model(engine).into() }
-            }),
+            model: req.model,
             effort: req.effort.filter(|e| !e.trim().is_empty()).unwrap_or_else(|| self.theme.default_effort.clone()),
             perm_mode: req.mode.or_else(|| parent.map(|p| p.perm_mode.clone())).unwrap_or_else(|| "auto".into()),
             allow_always: parent.map(|p| p.allow_always.clone()).unwrap_or_default(),
@@ -244,6 +252,7 @@ impl Manager {
             context_mark: None,
             main: matches!(req.reply, SpawnReply::Ui { main: true, .. }) && parent.is_none(),
             delegated: matches!(req.reply, SpawnReply::Delegate { .. }),
+            codex_perms: None,
             inbox: vec![],
             routine: match &req.reply {
                 SpawnReply::Routine { run, .. } => Some(run.clone()),
@@ -259,12 +268,23 @@ impl Manager {
             }
         }
         self.store.add(n.clone());
+        // Only successful user creations teach automatic mode. Keep the fixed pair
+        // intact even when this launch was a one-off override.
+        if matches!(req.reply, SpawnReply::Ui { .. }) {
+            self.theme.last_agent = Some(crate::protocol::AgentChoice { engine: n.engine.clone(), model: n.model.clone() });
+            self.store.save_theme(&self.theme);
+        }
         self.agent_count.store(self.store.tree.nodes.len(), Ordering::Relaxed);
         let mut placed = false;
         if let SpawnReply::Ui { section: Some(s), .. } = &req.reply {
             if crate::sections::placeable(&n) {
-                // a section deleted meanwhile: the agent just lands unsectioned
-                placed = self.store.tree.layout.place(&id, Some(s), crate::sections::Pos::End).is_ok();
+                // Reveal a successful + creation, even from a folded header. If the
+                // section disappeared while starting, fall back to normal placement.
+                let layout = &mut self.store.tree.layout;
+                placed = layout.place(&id, Some(s), crate::sections::Pos::End).is_ok();
+                if placed {
+                    let _ = layout.set_collapsed(s, false);
+                }
             }
         }
         self.emit_tree();

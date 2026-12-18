@@ -5,6 +5,7 @@
 import { createSignal, For, Index, Show } from "solid-js";
 import { createStore } from "solid-js/store";
 import { send } from "../store";
+import { keptDraft } from "../kept";
 import type { Ev } from "../types";
 
 interface Option { label: string; description?: string }
@@ -41,9 +42,14 @@ export function QuestionCard(p: { q: Ev; node: string }) {
 
 function PendingQuestions(p: { questions: Question[]; id: string; seq: number; node: string }) {
   // per question: chosen labels (OTHER marks the free-text choice) and the typed text
-  const [picked, setPicked] = createStore<string[][]>(p.questions.map(() => []));
-  const [other, setOther] = createStore<string[]>(p.questions.map(() => ""));
-  const [sent, setSent] = createSignal(false);
+  // kept outside the component: the virtualized log may unmount a card scrolled out of view
+  const d = keptDraft(p.node + ":question:" + p.seq, () => {
+    const [picked, setPicked] = createStore<string[][]>(p.questions.map(() => []));
+    const [other, setOther] = createStore<string[]>(p.questions.map(() => ""));
+    const [sent, setSent] = createSignal(false);
+    return { picked, setPicked, other, setOther, sent, setSent };
+  });
+  const { picked, setPicked, other, setOther, sent, setSent } = d;
   const answerOf = (i: number): string | string[] | null => {
     const q = p.questions[i];
     const labels = picked[i].map((l) => (l === OTHER ? other[i].trim() : l)).filter((l) => l);

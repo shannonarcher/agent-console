@@ -4,7 +4,7 @@ import { createSignal, For, Show } from "solid-js";
 import { current, layout, openNode, send, tree } from "../store";
 import { openNewDialog, openSettings } from "./Dialogs";
 import { openCleanup } from "./Cleanup";
-import { deleteSection, setSideOpen, sideOpen, startNewSection, startRenameSection, view } from "./Sidebar";
+import { deleteSection, placeable, setSideOpen, sideOpen, startNewSection, startRenameSection, view } from "./Sidebar";
 import { Icon, type IconName } from "./icons";
 import { AgentAvatar, avatarOf } from "./Profile";
 
@@ -55,7 +55,7 @@ function commands(): Item[] {
 function sectionCommands(): Item[] {
   const out: Item[] = [];
   const n = current() ? tree.nodes[current()!] : undefined;
-  if (n && !n.parent && !n.main && !n.readonly && !n.archived) {
+  if (n && placeable(n)) {
     const here = view().inSection.get(n.id) ?? null;
     for (const s of layout.sections)
       if (s.id !== here)

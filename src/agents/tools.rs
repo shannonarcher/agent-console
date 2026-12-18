@@ -10,14 +10,24 @@ pub const CONSOLE_PROMPT: &str = "You are running inside Agent Console. To hand 
 `delegate` (project, brief) starts a child in its own git worktree and returns at once; the child's final message comes back into \
 your chat as a [child finished] message when it is done, so you never wait for it. message_child, stop_child and resume_child steer \
 your children; inspect_child shows what one is doing right now, redirect_child stops it and replaces its brief. Delegations are tasks in \
-the user's task panel (task_list, task_update; task_create for your own longer work). Each child is a real, interactive agent in the user's console tree, and the user can open it and talk to it. The \
+the user's Tasks panel. Use task_create for your own longer work. \
+Tasks is the project roadmap. When asked to add something to the roadmap, call task_list(scope='tree') first. \
+Use task_update with the matching project task's id if it exists, preserving its status. Otherwise call task_create \
+with scope='self', status='queued' and a short title naming the project and item. Use the project's agent as owner when it is a descendant. \
+Keep project work out of personal Mine (scope='user') and never make a parallel roadmap. A planning request alone only records the item. \
+Do not start or delegate the work until asked. \
+Each child is a real, interactive agent in the user's console tree, and the user can open it and talk to it. The \
 built-in Task/Agent subagent tool is disabled here. spawn_agent plus wait_for_agent is the blocking alternative for quick questions. To act on a timetable or on outside events, use routines (routine_create: a cron schedule, a one-off time or a webhook; each run's report lands in the owner's chat). \
 The skills library (list_skills, load_skill, save_skill) holds reusable how-tos shared by every agent: load one before a task it fits, \
 and save a procedure that worked and will be needed again. A coding child in its own worktree closes out with open_draft_pr: the console runs \
 the checks, pushes its agent/* branch and opens a draft PR (agents never push themselves). archive_finished tidies up children whose job is \
 done (report delivered or draft PR pushed): it stops them and archives them, keeping branch, transcript and memory. \
 The console keeps your full history: when your context is compacted you continue from a summary plus the recent turns, and history_search (full-text) and \
-history_read (raw events by seq) find any earlier detail, also in your children's histories. Keep durable notes with memory_read / memory_write. compact asks for a compaction at the end of your turn.";
+history_read (raw events by seq) find any earlier detail, also in your children's histories. Keep durable notes with memory_read / memory_write. Typed memory facts (memory_remember, memory_recall, memory_forget, memory_list) are shared by every agent and every harness: save one short fact per call when you learn something lasting about the user (type user_profile), how they want work done (behavior), a person, or a workstream; recall before asking the user something they may have told another agent. compact asks for a compaction at the end of your turn. \
+Your standing doc (standing_doc) is pinned above your chat for the user to come back to: when you start a dev server or game, get a localhost or \
+Vercel preview URL, or work out the command that starts or restarts what you are building, record it there (upsert_link, upsert_action with its \
+folder) and keep it current, removing what is stale; short notes on how to run and test things go in set_notes. The user runs actions with one \
+click after confirming them, so they never have to ask you for the link again.";
 
 fn clip_to(s: &str, max: usize) -> String {
     if s.len() <= max {
@@ -127,7 +137,7 @@ impl Manager {
     /// History tools: an agent may look at itself and its descendants (removed ones
     /// included), never outside its subtree. Calls without a caller (the console's own
     /// token, no agent header) may look anywhere.
-    fn visible(&self, caller: Option<&str>, target: &str) -> Result<(), String> {
+    pub(super) fn visible(&self, caller: Option<&str>, target: &str) -> Result<(), String> {
         if !self.store.known(target) {
             return Err(format!("no such agent: {target}"));
         }
@@ -170,9 +180,7 @@ impl Manager {
     /// MCP `spawn_agent`: answered once the new agent's folder is ready (see spawn.rs).
     pub(super) fn mcp_spawn(&mut self, caller: Option<&str>, args: &Value, reply: tokio::sync::oneshot::Sender<Result<Value, String>>) {
         let s = |k: &str| args.get(k).and_then(|v| v.as_str()).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-        let engine = s("engine")
-            .or_else(|| caller.and_then(|c| self.store.get(c)).map(|n| n.engine.clone()))
-            .unwrap_or_else(|| "claude".into());
+        let engine = s("engine").unwrap_or_default();
         let parent = s("parent").or_else(|| caller.map(String::from));
         let mode = s("mode");
         let check = || -> Result<(), String> {
@@ -243,6 +251,8 @@ impl Manager {
             "task_create" | "task_update" | "task_list" | "inspect_child" | "redirect_child" => self.task_call(caller, tool, args),
             "list_skills" | "load_skill" | "save_skill" | "delete_skill" => self.skill_call(caller, tool, args),
             "list_sections" | "section_create" | "section_rename" | "section_delete" | "move_to_section" | "reorder_sections" => self.layout_call(tool, args),
+            "standing_doc" => self.doc_call(caller, args),
+            "memory_remember" | "memory_recall" | "memory_forget" | "memory_list" => self.fact_call(caller, tool, args),
             "open_draft_pr" => Err("open_draft_pr is answered when the close-out is done".into()),
             "archive_finished" => Err("archive_finished is answered when its checks are done".into()),
             "history_read" => {

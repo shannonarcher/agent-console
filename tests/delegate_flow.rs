@@ -53,10 +53,13 @@ async fn main_bot_delegates_and_reports_climb_the_tree() {
     assert!(err.contains("no such project folder"), "{err}");
     let err = call(&srv, Some(&mid), "delegate", json!({"brief": "x"})).await.unwrap_err();
     assert!(err.contains("name the project"), "the main bot has no project of its own: {err}");
+    ui.send(json!({"op":"theme","settings":{"default_engine":"mock","default_model":"mock-fast"}})).await;
+    ui.wait("fixed model", |m| m["type"] == "hello" && m["theme"]["fixed_default"] == true).await;
     let c1 = call(&srv, Some(&mid), "delegate", json!({"project": "demo", "brief": "Fix the echo bug in the README fast", "title": "Fix README"})).await.unwrap();
     let cid = c1["id"].as_str().unwrap().to_string();
     assert_eq!(c1["parent"], mid.as_str());
     assert_eq!(c1["delegated"], true);
+    assert_eq!(c1["model"], "mock-fast");
     assert!(c1["branch"].as_str().unwrap().starts_with("agent/"), "{c1}");
     assert!(!same_path(c1["cwd"].as_str().unwrap(), &project), "a worktree, never the main checkout");
     assert!(std::path::Path::new(c1["cwd"].as_str().unwrap()).join("README.md").exists());

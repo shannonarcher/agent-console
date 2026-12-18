@@ -319,7 +319,7 @@ delay per frame and 0.17 ms open → history with the same bench.
   `spawn` op or MCP `spawn_agent`), which keeps it a plain folder. One live owner per folder (spawn, resume and set_cwd are refused
   otherwise); agents from before worktrees move into a worktree if their folder is taken.
   The git work runs off the actor, so other agents keep streaming during a spawn.
-- **New agents default** to Opus at high effort; Settings > New agents changes the
+- **New agents default** to Sonnet at high effort; Settings > New agents changes the
   engine, model and effort (saved in `state/theme.json`).
 - **Question cards.** Claude AskUserQuestion and Grok `_x.ai/ask_user_question` (both
   verified live) show as cards: options with descriptions, multi-select, "Other…" free
@@ -473,7 +473,7 @@ to stay responsive and hand anything long to children. With no project named it 
 home folder of its own, `state/agents/<id>/home`.
 
 - `delegate` (MCP: brief, project, optional title/model/effort/mode) starts a Claude Code
-  child, Opus by default, in its own git worktree of the project (a folder name under
+  child, Sonnet by default (Opus only when asked), in its own git worktree of the project (a folder name under
   `PROJECTS_DIR` or an absolute path; `list_projects` lists them), briefs it with
   `[from <parent>] <brief>`, leaves a delegation card in the parent's chat and returns at once.
 - When a delegated child's turn ends, its final message is recorded in the parent's chat

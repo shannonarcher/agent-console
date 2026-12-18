@@ -5,6 +5,7 @@ web/dist/
 
 # runtime state, history, transcripts and logs (can hold private content)
 state/
+chat-media.pack
 /state*/
 *.log
 *.jsonl

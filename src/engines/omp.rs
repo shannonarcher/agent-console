@@ -861,6 +861,7 @@ mod tests {
             system_prompt_append: Some("Be brief.".into()),
             mcp_config: None,
             console_mcp: Some(("http://127.0.0.1:4810/mcp".into(), "tok".into())),
+            codex_policy: None,
         };
         // no key anywhere: a plain-words error, nothing started
         let err = prepare(dir.path(), "a1", &cfg, &opts, &["list_agents".into()], |_| None).err().unwrap();

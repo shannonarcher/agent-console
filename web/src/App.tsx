@@ -6,6 +6,7 @@ import { Dialogs, openNewDialog } from "./components/Dialogs";
 import { Rail } from "./components/Profile";
 import { TaskPanel } from "./components/Tasks";
 import { Palette, openPalette } from "./components/Palette";
+import { AccountUsage } from "./components/AccountUsage";
 import { Icon } from "./components/icons";
 
 export function App() {
@@ -34,6 +35,7 @@ export function App() {
                   <Icon name="sidebar" />
                 </button>
               </Show>
+              <Show when={!current()}><AccountUsage /></Show>
             </header>
             <div class="empty-body">
               <h1>No agent open</h1>

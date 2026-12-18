@@ -24,7 +24,7 @@ RUN bun install --frozen-lockfile
 COPY server ./server
 COPY static ./static
 COPY e2e ./e2e
-RUN chmod +x e2e/fake-gh.sh
+RUN chmod +x e2e/fake-gh.sh e2e/fake-codex.sh
 
 ENV SERVER=rust \
     ENGINES=mock \

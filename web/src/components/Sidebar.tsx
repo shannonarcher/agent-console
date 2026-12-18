@@ -29,27 +29,28 @@ const isActive = createRoot(() => createSelector(current));
 const folderOf = (id: string) => tree.nodes[id]?.project || tree.nodes[id]?.cwd || "";
 const sameList = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
 
-/** Where each live top-level agent shows: Pinned (the main bot), a section, or a project
+/** Where each live top-level agent shows: a section, Pinned (unsectioned Main), or a project
  * folder group (Threads: no folder), each list in the user's order. It reads the layout and
  * each node's parent, archived, main and folder, never its status, so a turn starting or
  * ending does not recompute it. */
 export const view = createRoot(() =>
   createMemo(() => {
     const roots = (byParent().get(null) || []).filter((id) => !tree.nodes[id]?.archived);
-    const pinned = roots.filter((id) => tree.nodes[id]?.main);
-    const live = new Set(roots.filter((id) => !tree.nodes[id]?.main));
+    const remaining = new Set(roots);
     const inSection = new Map<string, string>();
     const sections = new Map<string, string[]>();
     for (const s of layout.sections) {
-      const ids = s.agents.filter((id) => live.has(id) && !inSection.has(id));
+      const ids = s.agents.filter((id) => remaining.delete(id));
       for (const id of ids) inSection.set(id, s.id);
       sections.set(s.id, ids);
     }
-    const rest = orderBy(roots.filter((id) => live.has(id) && !inSection.has(id)), layout.order);
+    const pinned = [...remaining].filter((id) => tree.nodes[id]?.main);
+    for (const id of pinned) remaining.delete(id);
+    const rest = orderBy([...remaining], layout.order);
     // folder groups keep today's order (by their first agent in the tree); the agents in a
     // group follow the layout's order
     const groups = new Map<string, string[]>();
-    for (const id of roots) if (live.has(id) && !inSection.has(id) && !groups.has(folderOf(id))) groups.set(folderOf(id), []);
+    for (const id of remaining) if (!groups.has(folderOf(id))) groups.set(folderOf(id), []);
     for (const id of rest) groups.get(folderOf(id))!.push(id);
     const loose = groups.get("") ?? [];
     groups.delete("");
@@ -57,18 +58,19 @@ export const view = createRoot(() =>
   }),
 );
 /** The project folders shown, as a stable list (it only changes when a folder comes or goes). */
-const projectPaths = createRoot(() => createMemo(() => [...view().groups.keys()], [], { equals: sameList }));
+const projectPaths = createRoot(() => createMemo(() => orderBy([...view().groups.keys()], layout.projects ?? []), [], { equals: sameList }));
 
 /** The section a shown agent is in (null: none), and the agents shown next to it. */
 function placeOf(id: string): { section: string | null; peers: string[] } {
   const v = view();
   const section = v.inSection.get(id) ?? null;
   if (section) return { section, peers: v.sections.get(section) ?? [] };
+  if (v.pinned.includes(id)) return { section: null, peers: v.pinned };
   const f = folderOf(id);
   return { section: null, peers: f ? v.groups.get(f) ?? [] : v.loose };
 }
-/** A top-level agent that can go in a section: not the main bot, a child, a subagent or archived. */
-const placeable = (n: TreeNode) => !n.parent && !n.main && !n.readonly && !n.archived;
+/** A top-level agent that can go in a section: live and writable. */
+export const placeable = (n: TreeNode) => !n.parent && !n.readonly && !n.archived;
 
 /** A row or header moved from the keyboard keeps its focus once the new layout is drawn
  * (a selector, applied after the next redraw). */
@@ -121,10 +123,32 @@ export function deleteSection(s: Section) {
   const hidden = s.agents.length - shown;
   const go = () => send({ op: "section_delete", id: s.id });
   if (!s.agents.length) return go();
+  const destination = s.agents.some((id) => tree.nodes[id]?.main) ? "outside the section (the main bot returns to Pinned)" : "back to Projects";
   const what = s.agents.length === 1 ? "its agent moves" : `its ${s.agents.length} agents move`;
-  confirmDialog("Delete section?", `"${s.name}" goes away and ${what} back to Projects${hidden ? ` (${hidden} archived)` : ""}. No agent is archived or deleted.`, go);
+  confirmDialog("Delete section?", `"${s.name}" goes away and ${what} ${destination}${hidden ? ` (${hidden} archived)` : ""}. No agent is archived or deleted.`, go);
 }
 const focusSection = (id: string) => setTimeout(() => document.querySelector<HTMLElement>(`.section[data-sec="${id}"] > .sec-head`)?.focus(), 0);
+/** Moves a project folder one place up or down among the projects shown. */
+function moveProject(path: string, dir: -1 | 1) {
+  const paths = projectPaths();
+  const i = paths.indexOf(path);
+  const j = i + dir;
+  if (i < 0 || j < 0 || j >= paths.length) return;
+  refocus = projectSel(path);
+  // up: before the previous folder; down: before the one after the next, or the end
+  const before = dir < 0 ? paths[j] : paths[j + 1];
+  send({ op: "project_move", path, ...(before ? { before } : {}) });
+}
+const projectSel = (path: string) => "#tree .project[data-project=" + JSON.stringify(path) + "] > .folder-row";
+function projectItems(path: string): Entry[] {
+  const paths = projectPaths();
+  const i = paths.indexOf(path);
+  const out: Entry[] = [];
+  if (i > 0) out.push({ label: "Move up", icon: "up", run: () => moveProject(path, -1) });
+  if (i >= 0 && i < paths.length - 1) out.push({ label: "Move down", icon: "down", run: () => moveProject(path, 1) });
+  return out;
+}
+
 function moveSection(id: string, dir: -1 | 1) {
   const index = stepSection(layout, id, dir);
   if (index === null) return;
@@ -182,7 +206,7 @@ function NameField(p: { value: string; label: string; done: (name: string | null
 }
 
 // ---------- context menus (right-click, Shift+F10 or the Menu key; ⋯ on hover) ----------
-interface MenuState { kind: "agent" | "section"; id: string; x: number; y: number; anchor: HTMLElement }
+interface MenuState { kind: "agent" | "section" | "project"; id: string; x: number; y: number; anchor: HTMLElement }
 const [menu, setMenu] = createSignal<MenuState | null>(null);
 function openMenu(id: string, x: number, y: number, anchor: HTMLElement, kind: MenuState["kind"] = "agent") {
   setMenu({ kind, id, x, y, anchor });
@@ -314,7 +338,8 @@ function ContextMenu() {
   let subEl: HTMLDivElement | undefined;
   const node = () => (menu()?.kind === "agent" ? tree.nodes[menu()!.id] : undefined);
   const section = () => (menu()?.kind === "section" ? layout.sections.find((s) => s.id === menu()!.id) : undefined);
-  const entries = (): Entry[] => (node() ? itemsFor(node()!) : section() ? sectionItems(section()!) : []);
+  const project = () => (menu()?.kind === "project" ? menu()!.id : undefined);
+  const entries = (): Entry[] => (node() ? itemsFor(node()!) : section() ? sectionItems(section()!) : project() ? projectItems(project()!) : []);
   const [sub, setSub] = createSignal<{ label: string; items: Entry[]; top: number; focus: boolean } | null>(null);
   const hover = (it: Item, btn: HTMLElement, focus = false) => {
     if (!it.sub) {
@@ -384,7 +409,7 @@ function ContextMenu() {
     else return;
     e.preventDefault();
   };
-  const title = () => node()?.title ?? section()?.name ?? "";
+  const title = () => node()?.title ?? section()?.name ?? (project() ? baseName(project()!) : "");
   return (
     <Show when={entries().length}>
       <div class="menu" role="menu" aria-label={`Actions for ${title()}`} ref={el} onKeyDown={onKey} onContextMenu={(e) => e.preventDefault()}>
@@ -447,6 +472,7 @@ function NodeRow(p: { id: string; depth: number }) {
         (n().routine ? " routine-run" : "") + (n().archived ? " archived" : "") + (unread[p.id] ? " unread" : "")
       }
       data-id={p.id}
+      onPointerDown={(e) => placeable(n()) && beginDrag(e, "agent", p.id)}
       tabindex={0}
       style={{ "--stripe": stripeColor(p.id), "--depth": p.depth }}
       title={`${n().title}\n${engineLabel(n().engine)} ${n().model}@${n().effort}${n().readonly ? " · subagent" : ""}\n${n().cwd}${n().branch ? ` (${n().branch})` : ""}`}
@@ -554,7 +580,7 @@ function Subtree(p: { id: string; depth: number }) {
  * `zone`: the section it is shown in, or "none" (Projects / Threads). */
 function TopLevel(p: { id: string; zone: string }) {
   return (
-    <div class={"tl" + (dragging()?.id === p.id ? " dragging" : "")} data-tl={p.id} data-zone={p.zone} onPointerDown={(e) => e.target instanceof Element && e.target.closest(".node")?.parentElement === e.currentTarget && beginDrag(e, "agent", p.id)}>
+    <div class={"tl" + (dragging()?.id === p.id ? " dragging" : "")} data-tl={p.id} data-zone={p.zone}>
       <Subtree id={p.id} depth={0} />
     </div>
   );
@@ -569,15 +595,28 @@ function ProjectGroup(p: { path: string }) {
   const open = () => !folds()[key()];
   const ids = () => view().groups.get(p.path) ?? [];
   return (
-    <div class="project" data-project={p.path}>
+    <div class={"project" + (dragging()?.kind === "project" && dragging()?.id === p.path ? " dragging" : "")} data-project={p.path}>
       <div
         class="folder-row"
+        onPointerDown={(e) => beginDrag(e, "project", p.path)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          openMenu(p.path, e.clientX, e.clientY, e.currentTarget, "project");
+        }}
         role="button"
         tabindex={0}
         aria-expanded={open()}
         title={p.path}
         onClick={() => toggleFold(key())}
-        onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), toggleFold(key()))}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") toggleFold(key());
+          else if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) moveProject(p.path, e.key === "ArrowDown" ? 1 : -1);
+          else if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+            const r = e.currentTarget.getBoundingClientRect();
+            openMenu(p.path, r.left + 24, r.bottom - 2, e.currentTarget, "project");
+          } else return;
+          e.preventDefault();
+        }}
       >
         <span class="folder-ic">
           <Icon name={open() ? "folder-open" : "folder"} />
@@ -706,7 +745,7 @@ export function Sidebar() {
   const draggingAgent = () => dragging()?.kind === "agent";
   // a row moved with Alt+Arrow or "Move up / down" gets its focus back after the redraw
   createEffect(
-    on(view, () => {
+    on([view, projectPaths], () => {
       const sel = refocus;
       if (!sel) return;
       refocus = null;

@@ -1,6 +1,6 @@
 //! Sidebar sections end to end on the mock engine: the browser ops (create, rename,
 //! collapse, move, reorder, delete) reach every open tab as `layout` frames; the MCP tools
-//! do the same for the main bot and refuse children and the main bot; a new top-level
+//! let the main bot move itself and refuse children; a new top-level
 //! agent lands unsectioned (or in the section it was started in) and a child never enters
 //! the layout; archived agents keep their place; a deleted agent leaves it; and all of it
 //! survives a restart.
@@ -77,11 +77,11 @@ async fn sections_are_shared_persisted_and_bot_editable() {
     let l = other.wait("moved", |m| layout(m).is_some_and(|l| l["sections"][0]["id"] == ops.as_str())).await;
     assert_eq!((l["layout"]["sections"][0]["name"].as_str(), l["layout"]["sections"][0]["collapsed"].as_bool()), (Some("Operations"), Some(true)));
 
-    // children and the main bot cannot be placed
+    // children stay put, but Main can move like any other top-level agent
     ui.send(json!({"op": "agent_move", "node": kid, "section": research})).await;
     ui.wait("child refused", |m| m["type"] == "toast" && m["text"].as_str().unwrap().contains("children stay under their parent")).await;
     ui.send(json!({"op": "agent_move", "node": main, "section": research})).await;
-    ui.wait("main refused", |m| m["type"] == "toast" && m["text"].as_str().unwrap().contains("Pinned")).await;
+    ui.wait("main moved", |m| layout(m).and_then(|l| sec(l, "Research")).is_some_and(|s| agents(s) == [c.clone(), main.clone()])).await;
 
     // ---- the main bot organizes over MCP ----
     let listed = call(&srv, Some(&main), "list_sections", json!({})).await.unwrap();
@@ -91,8 +91,7 @@ async fn sections_are_shared_persisted_and_bot_editable() {
     let later = made["section"].as_str().unwrap().to_string();
     let err = call(&srv, Some(&main), "move_to_section", json!({"node": kid, "section": "Later"})).await.unwrap_err();
     assert!(err.contains("children stay under their parent"), "{err}");
-    let err = call(&srv, Some(&main), "move_to_section", json!({"node": main, "section": "Later"})).await.unwrap_err();
-    assert!(err.contains("main bot"), "{err}");
+    call(&srv, Some(&main), "move_to_section", json!({"node": main, "section": ops})).await.unwrap();
     call(&srv, Some(&main), "move_to_section", json!({"node": c, "section": "later", "position": 0})).await.unwrap();
     call(&srv, Some(&main), "section_rename", json!({"section": later, "name": "Someday"})).await.unwrap();
     call(&srv, Some(&main), "reorder_sections", json!({"order": ["Someday", research]})).await.unwrap();
@@ -134,7 +133,38 @@ async fn sections_are_shared_persisted_and_bot_editable() {
     let l = &hello["layout"];
     assert_eq!(l["sections"].as_array().unwrap().len(), 2);
     assert_eq!(sec(l, "Operations").unwrap()["collapsed"], true, "collapse persisted");
-    assert_eq!(agents(sec(l, "Operations").unwrap()), vec![b.clone()]);
+    assert_eq!(agents(sec(l, "Operations").unwrap()), vec![b, main.clone()]);
+    assert!(agents(sec(l, "Research").unwrap()).is_empty());
+    assert!(hello["tree"].as_array().unwrap().iter().any(|n| n["id"] == main && n["main"] == true));
     assert_eq!(order(l), vec![a.clone()], "the agent missing from the tree left the layout");
-    let _ = (kid, main);
+}
+
+#[tokio::test]
+async fn section_survives_main_spawn_and_promotion() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start_server(dir.path(), "1").await;
+    let mut ui = Browser::connect(&srv.base).await;
+    ui.send(json!({"op": "section_create", "name": "Work"})).await;
+    let l = ui.wait("created", |m| layout(m).and_then(|l| sec(l, "Work")).is_some()).await;
+    let section = &l["layout"]["sections"][0]["id"];
+    ui.send(json!({"op": "section_collapse", "id": section, "collapsed": true})).await;
+    let first = spawn(&mut ui, "First", json!({"section": section, "main": true})).await;
+    let l = ui.wait("revealed", |m| layout(m).is_some_and(|l| l["sections"][0]["agents"] == json!([first]))).await;
+    assert_eq!(l["layout"]["sections"][0]["collapsed"], false);
+    let next = spawn(&mut ui, "Next", json!({"section": section})).await;
+    ui.send(json!({"op": "set_main", "node": next, "main": true})).await;
+    ui.wait("promoted", |m| node_titled(m, "Next").is_some_and(|n| n["main"] == true)).await;
+    let listed = call(&srv, Some(&next), "list_sections", json!({})).await.unwrap();
+    let members = listed["sections"][0]["agents"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["id"], first);
+    assert_eq!(members[1]["id"], next);
+    assert_eq!(listed["unsectioned"], json!([]));
+
+    // Removing Main from the section restores Pinned, outside the project order.
+    call(&srv, Some(&next), "move_to_section", json!({"node": next, "section": "none"})).await.unwrap();
+    let listed = call(&srv, Some(&next), "list_sections", json!({})).await.unwrap();
+    assert_eq!(listed["sections"][0]["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["sections"][0]["agents"][0]["id"], first);
+    assert_eq!(listed["unsectioned"], json!([]));
 }

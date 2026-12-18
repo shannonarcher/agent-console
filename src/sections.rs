@@ -4,7 +4,7 @@
 //! ops and the matching MCP tools.
 //!
 //! Only top-level agents are placed; children always show under their parent. The main
-//! bot stays in Pinned, so it is never in a section or the order. Archived agents keep
+//! bot defaults to Pinned unless explicitly placed in a section. Archived agents keep
 //! their place (the sidebar hides them) and show there again when restored. Deleted
 //! agents are dropped by `normalize`, which runs whenever the tree changes shape.
 use std::collections::HashSet;
@@ -39,6 +39,11 @@ pub struct Layout {
     /// The next section id is `sec<next>`.
     #[serde(default = "one")]
     pub next: u64,
+    /// Project folder paths in the user's order (the sidebar's Projects group). Folders not
+    /// listed yet follow, in the order their first top-level agent appears in the tree.
+    /// Folders that are not shown right now keep their place for when they come back.
+    #[serde(default)]
+    pub projects: Vec<String>,
 }
 
 fn one() -> u64 {
@@ -47,7 +52,15 @@ fn one() -> u64 {
 
 impl Default for Layout {
     fn default() -> Self {
-        Layout { sections: vec![], order: vec![], next: 1 }
+        Layout { sections: vec![], order: vec![], next: 1, projects: vec![] }
+    }
+}
+
+/// The project folder an agent is grouped under in the sidebar.
+pub fn folder_of(n: &TreeNode) -> &str {
+    match n.project.as_deref() {
+        Some(p) if !p.is_empty() => p,
+        _ => n.cwd.as_str(),
     }
 }
 
@@ -60,9 +73,9 @@ pub enum Pos {
     Before(String),
 }
 
-/// A top-level agent that may be placed (not a child, not the main bot).
+/// A top-level agent that may be placed in a section.
 pub fn placeable(n: &TreeNode) -> bool {
-    n.parent.is_none() && !n.main && !n.readonly
+    n.parent.is_none() && !n.readonly
 }
 
 /// Trims a section name; a blank one is refused.
@@ -75,21 +88,39 @@ pub fn clean_name(name: &str) -> Result<String, String> {
 }
 
 impl Layout {
-    /// Makes the layout match the tree: unknown, child and main-bot ids leave it, an id in
-    /// two places keeps the first, and placeable agents that are nowhere join the end of
+    /// Makes the layout match the tree: unknown, child and read-only ids leave it, an id in
+    /// two places keeps the first, and unsectioned agents except Main join the end of
     /// `order` (in tree order, so new agents come last). True if anything changed.
     pub fn normalize(&mut self, nodes: &[TreeNode]) -> bool {
-        let valid: HashSet<&str> = nodes.iter().filter(|n| placeable(n)).map(|n| n.id.as_str()).collect();
+        let mut valid: HashSet<&str> = nodes.iter().filter(|n| placeable(n)).map(|n| n.id.as_str()).collect();
         let before = self.clone();
         let mut seen: HashSet<String> = HashSet::new();
         for s in &mut self.sections {
             s.agents.retain(|id| valid.contains(id.as_str()) && seen.insert(id.clone()));
+        }
+        // Explicit section membership wins. Otherwise Main belongs in Pinned only.
+        for n in nodes.iter().filter(|n| n.main) {
+            valid.remove(n.id.as_str());
         }
         self.order.retain(|id| valid.contains(id.as_str()) && seen.insert(id.clone()));
         for n in nodes {
             if valid.contains(n.id.as_str()) && !seen.contains(&n.id) {
                 seen.insert(n.id.clone());
                 self.order.push(n.id.clone());
+            }
+        }
+        // project folders: the ones shown outside sections, in tree order; a folder not
+        // listed yet (new, or from before projects had an order) joins the end
+        let in_section: HashSet<&str> = self.sections.iter().flat_map(|s| s.agents.iter().map(String::as_str)).collect();
+        let mut listed: HashSet<String> = HashSet::new();
+        self.projects.retain(|p| !p.is_empty() && listed.insert(p.clone()));
+        for n in nodes {
+            if !valid.contains(n.id.as_str()) || n.archived || in_section.contains(n.id.as_str()) {
+                continue;
+            }
+            let f = folder_of(n);
+            if !f.is_empty() && listed.insert(f.to_string()) {
+                self.projects.push(f.to_string());
             }
         }
         let max = self.sections.iter().filter_map(|s| s.id.strip_prefix("sec")?.parse::<u64>().ok()).max().unwrap_or(0);
@@ -163,6 +194,34 @@ impl Layout {
         Ok(())
     }
 
+    /// Moves a project folder before `before` (another folder), or to the end (None).
+    /// `shown` is the folder order the sidebar shows, so a folder that was never listed
+    /// and hidden folders keep sensible places.
+    pub fn move_project(&mut self, path: &str, before: Option<&str>, shown: &[String]) -> Result<(), String> {
+        if path.is_empty() {
+            return Err("no project folder".into());
+        }
+        for p in shown {
+            if !p.is_empty() && !self.projects.contains(p) {
+                self.projects.push(p.clone());
+            }
+        }
+        if !self.projects.iter().any(|p| p == path) {
+            self.projects.push(path.to_string());
+        }
+        if before == Some(path) {
+            return Ok(());
+        }
+        let i = self.projects.iter().position(|p| p == path).unwrap();
+        let p = self.projects.remove(i);
+        let at = match before {
+            Some(b) => self.projects.iter().position(|x| x == b).unwrap_or(self.projects.len()),
+            None => self.projects.len(),
+        };
+        self.projects.insert(at, p);
+        Ok(())
+    }
+
     /// Puts the sections in this order; ids left out keep their relative order after them.
     pub fn reorder(&mut self, ids: &[String]) -> Result<(), String> {
         let mut seen = HashSet::new();
@@ -218,17 +277,17 @@ mod tests {
     }
 
     #[test]
-    fn normalize_places_new_agents_and_drops_children_main_and_unknown() {
+    fn normalize_keeps_explicit_main_and_drops_children_and_unknown() {
         let mut l = Layout::default();
         assert!(l.normalize(&tree()));
         assert_eq!(l.order, vec!["a2", "a4", "a5"], "main bot and child left out");
         let s = l.create("Work", None).unwrap();
         l.place("a5", Some(&s), Pos::End).unwrap();
-        // a stale layout: a deleted agent, a child, the main bot and a duplicate
+        // a stale layout: a deleted agent, a child and duplicate entries
         l.sections[0].agents.extend(["gone".to_string(), "a3".into(), "a1".into()]);
-        l.order.push("a5".into());
+        l.order.extend(["a5".into(), "a1".into()]);
         assert!(l.normalize(&tree()));
-        assert_eq!(l.sections[0].agents, vec!["a5"]);
+        assert_eq!(l.sections[0].agents, vec!["a5", "a1"]);
         assert_eq!(l.order, vec!["a2", "a4"]);
         assert!(!l.normalize(&tree()), "stable");
     }
@@ -291,5 +350,45 @@ mod tests {
         let mut l2: Layout = serde_json::from_value(json!({"sections": [{"id": "sec7", "name": "x"}]})).unwrap();
         l2.normalize(&[]);
         assert_eq!(l2.create("y", None).unwrap(), "sec8");
+    }
+
+    fn folder_node(id: &str, cwd: &str) -> TreeNode {
+        let mut n = node(id, None, false);
+        n.cwd = cwd.into();
+        n
+    }
+
+    #[test]
+    fn project_order_migrates_moves_and_appends_new_folders() {
+        let mut l = Layout::default();
+        let nodes = vec![folder_node("a2", "/p/beta"), folder_node("a4", "/p/alpha"), folder_node("a5", "/p/beta"), folder_node("a6", "/p/gamma")];
+        // an old layout without projects: the current order (first agent in the tree) is the default
+        assert!(l.normalize(&nodes));
+        assert_eq!(l.projects, vec!["/p/beta", "/p/alpha", "/p/gamma"]);
+        // move gamma before beta
+        l.move_project("/p/gamma", Some("/p/beta"), &[]).unwrap();
+        assert_eq!(l.projects, vec!["/p/gamma", "/p/beta", "/p/alpha"]);
+        // down to the end
+        l.move_project("/p/gamma", None, &[]).unwrap();
+        assert_eq!(l.projects, vec!["/p/beta", "/p/alpha", "/p/gamma"]);
+        // before itself: unchanged
+        l.move_project("/p/alpha", Some("/p/alpha"), &[]).unwrap();
+        assert_eq!(l.projects, vec!["/p/beta", "/p/alpha", "/p/gamma"]);
+        // a new folder goes at the end
+        let mut more = nodes.clone();
+        more.push(folder_node("a7", "/p/delta"));
+        l.normalize(&more);
+        assert_eq!(l.projects, vec!["/p/beta", "/p/alpha", "/p/gamma", "/p/delta"]);
+        // a folder that disappears keeps its place and comes back there
+        let fewer: Vec<TreeNode> = more.iter().filter(|n| n.cwd != "/p/alpha").cloned().collect();
+        l.normalize(&fewer);
+        l.normalize(&more);
+        assert_eq!(l.projects, vec!["/p/beta", "/p/alpha", "/p/gamma", "/p/delta"]);
+        // survives a save and load
+        let json = serde_json::to_string(&l).unwrap();
+        let back: Layout = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.projects, l.projects);
+        let old: Layout = serde_json::from_str(r#"{"sections":[],"order":[],"next":1}"#).unwrap();
+        assert!(old.projects.is_empty());
     }
 }

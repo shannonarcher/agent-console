@@ -61,6 +61,36 @@ pub struct Task {
     /// The draft PR its agent opened: {url, number, repo, branch, base, title, state}.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<serde_json::Value>,
+    /// "user": a task on the user's own list (the panel's Mine view), shared by every agent
+    /// and harness, not tied to a delegation or a tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Due date, YYYY-MM-DD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
+}
+
+/// A due date as YYYY-MM-DD ("" clears it).
+pub fn check_due(d: &str) -> Result<Option<String>, String> {
+    let d = d.trim();
+    if d.is_empty() {
+        return Ok(None);
+    }
+    let p: Vec<&str> = d.split('-').collect();
+    let ok = p.len() == 3
+        && p[0].len() == 4
+        && p[1].len() == 2
+        && p[2].len() == 2
+        && p.iter().all(|x| x.chars().all(|c| c.is_ascii_digit()))
+        && (1..=12).contains(&p[1].parse::<u32>().unwrap_or(0))
+        && (1..=31).contains(&p[2].parse::<u32>().unwrap_or(0));
+    if ok { Ok(Some(d.to_string())) } else { Err(format!("due must be a date as YYYY-MM-DD, not {d:?}")) }
+}
+
+impl Task {
+    pub fn is_user(&self) -> bool {
+        self.scope.as_deref() == Some("user")
+    }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -139,6 +169,8 @@ impl Tasks {
             mentioned: false,
             noted: 0,
             pr: None,
+            scope: None,
+            due: None,
         };
         self.next += 1;
         self.list.push(t.clone());
@@ -247,6 +279,24 @@ mod tests {
         assert!(t.get(&live).is_some() && t.get(&other).is_some());
         assert!(t.get("t1").is_none() && t.get("t8").is_some(), "the oldest go");
         assert!(!t.prune(now_ms()));
+    }
+
+    #[test]
+    fn user_tasks_and_due_dates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = Tasks::open(dir.path());
+        let a = t.create("Return the broken keyboard half", None, Some("a1"), false, "queued", "");
+        let m = t.get_mut(&a.id).unwrap();
+        m.scope = Some("user".into());
+        m.due = check_due("2026-12-18").unwrap();
+        t.save();
+        let t2 = Tasks::open(dir.path());
+        let a2 = t2.get(&a.id).unwrap();
+        assert!(a2.is_user());
+        assert_eq!(a2.due.as_deref(), Some("2026-12-18"));
+        assert_eq!(a2.status, "queued", "user tasks are not delegations: a restart leaves them");
+        assert!(check_due("12/18").is_err() && check_due("2026-13-01").is_err());
+        assert_eq!(check_due("").unwrap(), None);
     }
 
     #[test]

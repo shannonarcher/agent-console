@@ -1,7 +1,31 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
   "rules": {
-    "no-unassigned-vars": "off"
+    "no-unassigned-vars": "off",
+    "no-restricted-globals": [
+      "error",
+      "open",
+      "close",
+      "print",
+      "focus",
+      "blur",
+      "stop",
+      "alert",
+      "confirm",
+      "prompt",
+      "name",
+      "status",
+      "length",
+      "top",
+      "parent",
+      "self",
+      "event",
+      "find",
+      "scroll"
+    ]
   },
-  "ignorePatterns": ["static/**", "e2e/out*/**"]
+  "ignorePatterns": [
+    "static/**",
+    "e2e/out*/**"
+  ]
 }

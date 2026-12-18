@@ -1,10 +1,11 @@
 [package]
 name = "agent-console"
-version = "0.1.18"
+version = "0.1.19"
 edition = "2024"
 rust-version = "1.95"
 
 [dependencies]
+base64 = "0.22"
 bytes = "1"
 anyhow = "1.0.105"
 axum = { version = "0.8.9", features = ["ws"] }
@@ -20,6 +21,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 hmac = "0.12"
 sha2 = "0.10"
+subtle = "2.6"
 getrandom = "0.2"
 rusqlite = { version = "0.37", features = ["bundled"] }
 chrono-tz = "0.10"

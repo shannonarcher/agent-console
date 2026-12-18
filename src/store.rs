@@ -422,10 +422,24 @@ impl Store {
 
     // ---- theme ----
     pub fn load_theme(&self) -> ThemeSettings {
-        fs::read_to_string(self.dir.join("theme.json"))
+        let mut theme: ThemeSettings = fs::read_to_string(self.dir.join("theme.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Older versions serialized these two factory pairs even on appearance-only saves.
+        // Retain the pair so switching back to fixed restores it.
+        if theme.fixed_default.is_none() {
+            theme.fixed_default = Some(theme.default_engine != "claude" || !matches!(theme.default_model.as_str(), "opus" | "sonnet" | ""));
+        }
+        // Best available seed on upgrade. Subsequent launches use the creation-time
+        // snapshot even if an agent has since been edited, archived or removed.
+        if theme.last_agent.is_none() {
+            theme.last_agent = self.tree.nodes.iter()
+                .filter(|n| n.origin.is_none() && !n.readonly && !n.delegated && n.routine.is_none())
+                .max_by_key(|n| n.created)
+                .map(|n| crate::protocol::AgentChoice { engine: n.engine.clone(), model: n.model.clone() });
+        }
+        theme
     }
 
     pub fn save_theme(&self, t: &ThemeSettings) {
@@ -438,6 +452,22 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrate_implicit_defaults_but_keep_deliberate_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path());
+        for (engine, model, fixed) in [("claude", "opus", false), ("claude", "sonnet", false), ("claude", "haiku", true), ("codex", "gpt-5.5", true)] {
+            let old = json!({"default_engine": engine, "default_model": model});
+            fs::write(dir.path().join("theme.json"), old.to_string()).unwrap();
+            let mut theme = store.load_theme();
+            assert_eq!(theme.fixed_default, Some(fixed));
+            assert_eq!(theme.default_model, model);
+            theme.fixed_default = Some(!fixed);
+            store.save_theme(&theme);
+            assert_eq!(store.load_theme().fixed_default, Some(!fixed));
+        }
+    }
 
     #[test]
     fn migrates_bots_and_gives_every_agent_an_avatar() {

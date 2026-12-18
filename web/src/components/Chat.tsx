@@ -1,65 +1,157 @@
-import { createEffect, createRoot, createSignal, For, on, onCleanup, onMount, Show, type JSX } from "solid-js";
+import { createEffect, createSignal, ErrorBoundary, For, on, onCleanup, onMount, Show, type JSX } from "solid-js";
+import { render } from "solid-js/web";
+import { createVirtualizer, type Virtualizer } from "@tanstack/solid-virtual";
 import {
-  asking, current, inTurnOf, jumpTo, logFor, logsGen, modelsOf, node, openNode, scroll, searchHistory, searchHits, send, setSearchHits, tree, view, type NodeLog, type Row,
+  asking, current, engineLabel, engines, inTurnOf, jumpTo, logFor, logsGen, modelsOf, node, openNode, scroll, searchHistory, searchHits, send, setSearchHits, tree, view, type NodeLog, type Row,
 } from "../store";
 import { Gutter, Live, RowView, sideOf } from "./rows";
 import { Composer, StatusBar } from "./Composer";
 import { confirmDialog, openNewDialog } from "./Dialogs";
 import { setSideOpen, sideOpen } from "./Sidebar";
 import { Icon } from "./icons";
+import { Dropdown } from "./Dropdown";
+import { AccountUsage } from "./AccountUsage";
+import { CodexLoginBanner } from "./CodexLogin";
+import { cap, effortItems, engineItems, modelItems } from "../menus";
 import { railOpen, setRailOpen } from "./Profile";
 import { TaskStatus } from "./Tasks";
+import { DocButton, PinStrip } from "./Standing";
+import { CodexPermsChip } from "./CodexPerms";
 
-// ---------- cached per-agent log views ----------
-// Each agent's transcript is rendered once into its own element and kept while detached;
-// a tab switch moves it into #log (one DOM move, no rebuild).
-const views = new Map<string, { log: NodeLog; el: Element; dispose: () => void }>();
+// ---------- the transcript: a virtualized list ----------
+// Only the rows near the viewport are in the DOM (TanStack Virtual), with measured heights,
+// so a chat of thousands of rows costs about the same as a short one. Each agent's scroll
+// position is remembered while another tab is open.
+const savedScroll = new Map<string, { top: number; bottom: boolean }>();
+let activeVirt: Virtualizer<HTMLDivElement, HTMLDivElement> | null = null;
+let activeLog: NodeLog | null = null;
+let activeList: HTMLDivElement | null = null;
+let wrapEl: HTMLDivElement | null = null;
+
+const rowSeqs = (r: Row) => r.items();
 
 function LogView(p: { log: NodeLog }) {
+  const rows = () => p.log.rows();
+  let list!: HTMLDivElement;
+  const virt = createVirtualizer<HTMLDivElement, HTMLDivElement>({
+    get count() {
+      return rows().length;
+    },
+    getScrollElement: () => wrapEl,
+    estimateSize: () => 56,
+    overscan: 8,
+    anchorTo: "end",
+    scrollEndThreshold: 80,
+    getItemKey: (i) => p.log.id + ":" + (rows()[i]?.key ?? i),
+  });
+  const margin = () => {
+    // distance from the top of the scroll content to the list (log padding, Load earlier)
+    if (!list || !wrapEl) return 0;
+    return list.getBoundingClientRect().top - wrapEl.getBoundingClientRect().top + wrapEl.scrollTop;
+  };
+  const [m, setM] = createSignal(0);
+  const syncMargin = () => {
+    const v = Math.round(margin());
+    if (v !== m()) setM(v);
+    if (virt.options.scrollMargin !== v) virt.setOptions({ ...virt.options, scrollMargin: v });
+  };
+  onMount(() => {
+    activeVirt = virt;
+    activeLog = p.log;
+    activeList = list;
+    syncMargin();
+    const saved = savedScroll.get(p.log.id);
+    requestAnimationFrame(() => {
+      syncMargin();
+      if (saved && !saved.bottom && wrapEl) wrapEl.scrollTop = saved.top;
+      else if (wrapEl) wrapEl.scrollTop = wrapEl.scrollHeight;
+    });
+    const ro = new ResizeObserver(syncMargin);
+    ro.observe(list);
+    onCleanup(() => {
+      ro.disconnect();
+      if (wrapEl) savedScroll.set(p.log.id, { top: wrapEl.scrollTop, bottom: wrapEl.scrollHeight - wrapEl.scrollTop - wrapEl.clientHeight < 80 });
+      if (activeVirt === virt) {
+        activeVirt = null;
+        activeLog = null;
+        activeList = null;
+      }
+    });
+  });
+  createEffect(() => {
+    rows();
+    p.log.hasMore();
+    queueMicrotask(syncMargin);
+  });
+  const gutterAt = (i: number) => {
+    const all = rows();
+    const side = sideOf(all[i]);
+    return side === "user" || (side === "agent" && (i === 0 || sideOf(all[i - 1]) !== "agent"));
+  };
   return (
-    <div style={{ display: "contents" }}>
+    <>
       <Show when={p.log.hasMore()}>
         <button class="btn small load-earlier" onClick={() => send({ op: "open", node: p.log.id, before: p.log.events[0]?.seq })}>
           Load earlier
         </button>
       </Show>
-      <For each={p.log.rows()}>
-        {(row, i) => {
-          const el = <RowView row={row} node={p.log.id} />;
-          if (row.fresh && el instanceof HTMLElement) el.classList.add("enter");
-          // Delta's gutter: the user's avatar on each message, the agent's once per turn
-          const side = sideOf(row);
-          const prev = (): Row | undefined => p.log.rows()[i() - 1];
-          const gutter = () => side === "user" || (side === "agent" && (!prev() || sideOf(prev()!) !== "agent"));
-          return (
-            <>
-              <Show when={gutter()}>
-                <Gutter row={row} node={p.log.id} />
+      <div ref={list} class="vlist" data-rows={rows().length} style={{ height: virt.getTotalSize() + "px", position: "relative" }}>
+        <For each={virt.getVirtualItems()}>
+          {(vi) => {
+            const row = () => rows()[vi.index];
+            return (
+              <Show when={row()}>
+                {(r) => (
+                  <div
+                    class="vitem"
+                    data-index={vi.index}
+                    ref={(el) => {
+                      el.setAttribute("data-index", String(vi.index));
+                      virt.measureElement(el);
+                    }}
+                    style={{ position: "absolute", top: "0", left: "0", width: "100%", transform: `translateY(${vi.start - m()}px)` }}
+                  >
+                    <Show when={gutterAt(vi.index)}>
+                      <Gutter row={r()} node={p.log.id} />
+                    </Show>
+                    {(() => {
+                      const el = <RowView row={r()} node={p.log.id} />;
+                      if (r().fresh && el instanceof HTMLElement) el.classList.add("enter");
+                      return el;
+                    })()}
+                  </div>
+                )}
               </Show>
-              {el}
-            </>
-          );
-        }}
-      </For>
+            );
+          }}
+        </For>
+      </div>
       <Live log={p.log} />
-    </div>
+    </>
   );
 }
 
-function viewFor(id: string): Element {
-  const log = logFor(id);
-  let v = views.get(id);
-  if (!v || v.log !== log) {
-    v?.dispose();
-    v = createRoot((dispose) => ({ log, el: (<LogView log={log} />) as Element, dispose }));
-    views.set(id, v);
+function flashSeq(seq: number) {
+  let best: HTMLElement | null = null;
+  for (const el of (activeList?.parentElement ?? document).querySelectorAll<HTMLElement>("[data-seq]")) {
+    if (Number(el.dataset.seq) <= seq) best = el;
+    else break;
   }
-  return v.el;
+  if (!best) return;
+  best.classList.remove("flash");
+  void best.offsetWidth; // restart the animation
+  best.classList.add("flash");
 }
 
-export function dropView(id: string) {
-  views.get(id)?.dispose();
-  views.delete(id);
+/** Index of the row holding event `seq` (the last row starting at or before it). */
+function rowIndexFor(seq: number): number {
+  const rows = activeLog?.rows() ?? [];
+  let idx = -1;
+  for (let i = 0; i < rows.length; i++) {
+    if (rowSeqs(rows[i])[0].seq <= seq) idx = i;
+    else break;
+  }
+  return idx;
 }
 
 // ---------- history search (FTS5 on the server, same path as the history_search tool) ----------
@@ -162,8 +254,6 @@ function SearchBar() {
 function Head() {
   const n = () => node(current());
   let title!: HTMLInputElement;
-  let model!: HTMLSelectElement;
-  let effort!: HTMLSelectElement;
   // the title field hugs its text, like Delta's title bar title
   // the title is as wide as its text (measured: `ch` overshoots a proportional font), so the
   // status sits right after it
@@ -183,16 +273,7 @@ function Head() {
       fit();
     }
   });
-  const models = () => modelsOf(n());
-  createEffect(() => {
-    models();
-    const m = n()?.model;
-    if (m !== undefined) model.value = m;
-  });
-  createEffect(() => {
-    const e = n()?.effort;
-    if (e !== undefined) effort.value = e;
-  });
+  const models = () => modelItems(n()?.engine ?? "", modelsOf(n()), n()?.model ?? "");
   const inTurn = () => inTurnOf(n());
   const ro = () => !!n()?.readonly;
   const status = () => {
@@ -211,7 +292,8 @@ function Head() {
       if (!pop.contains(e.target as Node) && !menuBtn.contains(e.target as Node)) setMenuOpen(false);
     };
     const esc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !e.defaultPrevented) {
+        // (a dropdown inside the menu handles its own Escape and marks the key as used)
         setMenuOpen(false);
         menuBtn.focus();
       }
@@ -269,15 +351,20 @@ function Head() {
             {(n()!.delegated ? "reports to " : "child of ") + tree.nodes[n()!.parent!].title}
           </a>
         </Show>
+        <Show when={n()?.engine === "codex"}>
+          <CodexPermsChip id={n()!.id} />
+        </Show>
         <span id="head-status" class={"status-text " + (n()?.status ?? "")}>
           {status()}
         </span>
         <span class="grow" />
+        <Show when={!!current()}><AccountUsage /></Show>
         <button id="btn-interrupt" class="ghost-btn danger" hidden={!inTurn()} title="Stop the current turn" onClick={() => send({ op: "interrupt", node: current() })}>
           <Icon name="stop" />
           Stop
         </button>
         <TaskStatus />
+        <DocButton />
         <button
           id="btn-search"
           class={"icon-btn" + (searchOpen() ? " on" : "")}
@@ -303,24 +390,39 @@ function Head() {
           </button>
           <div id="agent-pop" class="popover" ref={pop} hidden={!menuOpen()} role="dialog" aria-label="Agent settings">
             <div class="pop-title">Agent</div>
-            <label class="pop-field">
+            <div class="pop-field">
+              <span>Engine</span>
+              <Dropdown
+                id="head-engine-pick"
+                title="Switch this chat to another engine: a fresh session of it starts from a summary of the conversation"
+                disabled={ro() || inTurn()}
+                items={engineItems(engines(), n()?.engine ?? "")}
+                onPick={(v) => send({ op: "engine", node: current(), engine: v })}
+                label={<span>{engineLabel(n()?.engine ?? "")}</span>}
+              />
+            </div>
+            <div class="pop-field">
               <span>Model</span>
-              <span class="select">
-                <select id="head-model" ref={model} title="Model" disabled={ro()} onChange={(e) => send({ op: "model", node: current(), model: e.currentTarget.value })}>
-                  <For each={models()}>{(m) => <option value={m}>{m}</option>}</For>
-                </select>
-              </span>
-            </label>
-            <label class="pop-field">
+              <Dropdown
+                id="head-model"
+                title="Model"
+                disabled={ro()}
+                items={models()}
+                onPick={(v) => send({ op: "model", node: current(), model: v })}
+                label={<span>{n()?.model}</span>}
+              />
+            </div>
+            <div class="pop-field">
               <span>Effort</span>
-              <span class="select">
-                <select id="head-effort" ref={effort} title="Effort" disabled={ro()} onChange={(e) => send({ op: "model", node: current(), effort: e.currentTarget.value })}>
-                  <option value="low">low</option>
-                  <option value="medium">medium</option>
-                  <option value="high">high</option>
-                </select>
-              </span>
-            </label>
+              <Dropdown
+                id="head-effort"
+                title="Effort"
+                disabled={ro()}
+                items={effortItems(n()?.effort ?? "")}
+                onPick={(v) => send({ op: "model", node: current(), effort: v })}
+                label={<span>{cap(n()?.effort ?? "")}</span>}
+              />
+            </div>
             <div class="pop-field">
               <span>Approvals</span>
               <button
@@ -398,13 +500,52 @@ function Head() {
   );
 }
 
+/** Shown in place of the transcript when rendering it throws, so a broken row is a visible
+ * message (with the error) instead of an empty pane. */
+function LogError(p: { node: string; err: unknown; reset: () => void }) {
+  const text = () => (p.err instanceof Error ? p.err.message : String(p.err));
+  console.error("chat log failed to render", p.node, p.err);
+  return (
+    <div class="log-error" role="alert" data-node={p.node}>
+      <p>
+        <strong>This chat could not be displayed.</strong> Something in its transcript failed to render.
+      </p>
+      <pre>{text()}</pre>
+      <button type="button" class="btn small" onClick={() => p.reset()}>
+        Try again
+      </button>
+    </div>
+  );
+}
+
+let disposeLog: (() => void) | null = null;
+function mountLog(host: HTMLElement, id: string) {
+  disposeLog?.();
+  host.replaceChildren();
+  const log = logFor(id);
+  disposeLog = render(
+    () => (
+      <ErrorBoundary fallback={(err, reset) => <LogError node={id} err={err} reset={reset} />}>
+        <LogView log={log} />
+      </ErrorBoundary>
+    ),
+    host,
+  );
+}
+
 export function Chat(): JSX.Element {
   let wrap!: HTMLDivElement;
   let log!: HTMLDivElement;
   onMount(() => {
+    wrapEl = wrap;
     scroll.atBottom = () => wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 80;
+    // rows below the viewport may still have estimated heights, so aim again once they settled
     scroll.toBottom = () => {
       wrap.scrollTop = wrap.scrollHeight;
+      requestAnimationFrame(() => {
+        wrap.scrollTop = wrap.scrollHeight;
+        requestAnimationFrame(() => (wrap.scrollTop = wrap.scrollHeight));
+      });
     };
     scroll.top = () => wrap.scrollTop;
     scroll.setTop = (y) => {
@@ -412,27 +553,35 @@ export function Chat(): JSX.Element {
     };
     scroll.toSeq = (seq) => {
       // the row holding this event: the last one starting at or before it (tool runs group several)
-      let best: HTMLElement | null = null;
-      for (const el of log.querySelectorAll<HTMLElement>("[data-seq]")) {
-        if (Number(el.dataset.seq) <= seq) best = el;
-        else break;
-      }
-      if (!best) return;
-      best.scrollIntoView({ block: "center" });
-      best.classList.remove("flash");
-      void best.offsetWidth; // restart the animation
-      best.classList.add("flash");
+      const idx = rowIndexFor(seq);
+      if (idx < 0 || !activeVirt) return;
+      activeVirt.scrollToIndex(idx, { align: "center" });
+      // the row is mounted after the scroll; flash it once it is there
+      let tries = 0;
+      const flash = () => {
+        const el = log.querySelector('[data-index="' + idx + '"]');
+        if (el || tries++ > 20) flashSeq(seq);
+        else requestAnimationFrame(flash);
+      };
+      requestAnimationFrame(flash);
     };
   });
   createEffect(() => {
     const id = current();
     logsGen();
     if (!id) return;
-    log.replaceChildren(viewFor(id));
+    const k = id + ":" + logsGen();
+    if (log.dataset.key === k) return;
+    log.dataset.key = k;
+    mountLog(log, id);
   });
   return (
     <section id="chat" hidden={!current()}>
-      <Head />
+      <ErrorBoundary fallback={(err, reset) => <LogError node={current() ?? ""} err={err} reset={reset} />}>
+        <Head />
+      </ErrorBoundary>
+      <PinStrip />
+      <CodexLoginBanner />
       <div
         id="log-wrap"
         ref={wrap}

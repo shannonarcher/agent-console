@@ -4,6 +4,7 @@
 // child opened (with open PR, ask to revise and close child).
 import { createEffect, createSignal, For, on, Show } from "solid-js";
 import { md } from "../markdown";
+import { keptDraft } from "../kept";
 import { savedSkill, send, setSavedSkill, skills, skillText, tree, openNode } from "../store";
 import { bodyOf, changeLine, checksSummary, filterSkills, NEW_SKILL, PR_LABEL, reviseBrief, usedLine, type Check } from "../skills";
 import { since } from "../tasks";
@@ -208,8 +209,13 @@ export function SkillChangeCard(p: { ev: Ev; showSkill: (slug: string) => void }
 
 /** A coding child's draft PR (or why there is none): stats, checks, link and actions. */
 export function PrCard(p: { ev: Ev }) {
-  const [revising, setRevising] = createSignal(false);
-  const [sent, setSent] = createSignal("");
+  // kept outside the component so a card scrolled out of the virtualized log keeps its state
+  const d = keptDraft("pr:" + p.ev.seq, () => {
+    const [revising, setRevising] = createSignal(false);
+    const [sent, setSent] = createSignal("");
+    return { revising, setRevising, sent, setSent, text: "" };
+  });
+  const { revising, setRevising, sent, setSent } = d;
   const state = () => String(p.ev.state ?? "");
   const ok = () => state() === "draft";
   const child = () => String(p.ev.child ?? "");
@@ -302,7 +308,7 @@ export function PrCard(p: { ev: Ev }) {
             setSent("Sent: the child is revising; the PR updates when it closes out again.");
           }}
         >
-          <textarea ref={ta} rows={3} placeholder="What should change? e.g. keep the old label as a tooltip" aria-label="What to revise" />
+          <textarea ref={(el) => ((ta = el), (el.value = d.text))} onInput={(e) => (d.text = e.currentTarget.value)} rows={3} placeholder="What should change? e.g. keep the old label as a tooltip" aria-label="What to revise" />
           <div class="dlg-actions">
             <button type="button" class="btn small" onClick={() => setRevising(false)}>
               Cancel

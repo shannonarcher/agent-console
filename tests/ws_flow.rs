@@ -253,7 +253,8 @@ async fn new_agent_defaults_setting() {
     assert_eq!(hello["theme"]["theme"], "nord");
     assert_eq!(hello["theme"]["stripe"], false);
     assert_eq!(hello["theme"]["default_engine"], "claude");
-    assert_eq!(hello["theme"]["default_model"], "opus");
+    assert_eq!(hello["theme"]["default_model"], "sonnet");
+    assert_eq!(hello["theme"]["fixed_default"], false);
     assert_eq!(hello["theme"]["default_effort"], "high");
 
     // another engine than the default: that engine's own default model, the default effort
@@ -292,6 +293,15 @@ async fn new_agent_defaults_setting() {
     let hello = c.wait("hello 2", |m| is(m, "hello")).await;
     assert_eq!(hello["theme"]["default_engine"], "mock");
     assert_eq!(hello["theme"]["default_model"], "mock-fast");
+    assert_eq!(hello["theme"]["fixed_default"], true);
+    assert_eq!(hello["theme"]["last_agent"]["model"], "mock-1");
+    c.send(json!({"op": "theme", "settings": {"fixed_default": false}})).await;
+    c.wait("automatic", |m| is(m, "hello") && m["theme"]["fixed_default"] == false).await;
+    c.send(json!({"op":"spawn", "engine":"mock", "model":"mock-fast", "cwd":dir.path().join("missing")})).await;
+    c.wait("bad folder", |m| is(m, "toast") && m["level"] == "error").await;
+    c.send(json!({"op": "spawn", "title": "Automatic"})).await;
+    let t = c.wait("automatic spawn", |m| is(m, "tree") && m["tree"].as_array().unwrap().iter().any(|n| n["title"] == "Automatic")).await;
+    assert_eq!(t["last_agent"], json!({"engine":"mock","model":"mock-1"}));
     assert_eq!(hello["theme"]["default_effort"], "low");
     assert_eq!(hello["theme"]["theme"], "nord");
     let _ = reqwest_like_post(&format!("{}/admin/shutdown", server2.base)).await;

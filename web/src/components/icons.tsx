@@ -37,6 +37,7 @@ const PATHS = {
       <path d="m20 20-3.5-3.5" />
     </>
   ),
+  pin: () => <path d="M12 17v5M9 3h6M10 3v5l-3 4v2h10v-2l-3-4V3" />,
   pencil: () => <path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z" />,
   terminal: () => (
     <>

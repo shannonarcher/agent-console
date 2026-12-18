@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use super::{claude, grok, omp, omp_config, Registry};
+use super::{claude, codex, grok, omp, omp_config, Registry};
 
 pub struct SummaryJob {
     pub engine: String,
@@ -50,6 +50,13 @@ impl Registry {
                 c.args(["-p", "--model", &job.model, "--output-format", "text", "--no-session-persistence", "--tools", "", "--strict-mcp-config", "--system-prompt", &job.system]);
                 c.env_remove("CLAUDECODE").env_remove("CLAUDE_CODE_ENTRYPOINT");
                 (c, job.prompt)
+            }
+            "codex" => {
+                let bin = codex::find_codex(self.codex_bin.as_deref()).ok_or("codex CLI not found")?;
+                let mut c = Command::new(bin);
+                // one read-only, unsaved exec call; the final message is printed on stdout
+                c.args(["exec", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only", "--color", "never", "-m", &job.model, "-c", "model_reasoning_effort=\"low\"", "-"]);
+                (c, format!("{}\n\n{}", job.system, job.prompt))
             }
             "grok" => {
                 let bin = grok::find_grok(self.grok_bin.as_deref()).ok_or("grok CLI not found")?;

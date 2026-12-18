@@ -3,6 +3,61 @@
 All notable changes to Agent Console. Nightly builds are tagged `nightly-v<version>`
 on the `nightly` branch.
 
+## [Unreleased]
+
+## [0.1.19] - 2026-12-18 (nightly)
+
+**Before using Codex**, check the permissions chip in the chat header. Full bypass is
+on by default and allows commands and edits without prompts or a sandbox. To review
+requests, choose Console approvals and Ask mode.
+
+### Fixed
+- Limit the amount of recent history sent to Codex after compaction. Large tool results
+  can no longer crowd out the next short prompt. Full history stays searchable.
+- Keep Main in the selected sidebar section and save edits to tasks even when their
+  status stays the same.
+- Prevent a blank tab when opening a chat that contains a child report.
+
+### Changed
+- New agents can follow the last engine and model you used or use a fixed choice.
+- Long conversations render the visible rows. Press Backspace in an empty composer
+  to edit the last queued message.
+
+### Added
+- Check ChatGPT usage and reset times from Codex chats.
+- Generate and revoke named tokens for trusted local MCP clients in Settings.
+- Read Markdown tables and view registered PNG images and MP4 videos in chat.
+  Media registration is explicit and local to the console.
+- Pin links, actions and notes above a chat. Keep personal tasks in Mine and project
+  roadmap items in Tasks. Review saved facts in Memory.
+
+### Added
+- **Reorder project folders.** Drag a folder in the sidebar's Projects group to a new place (a line shows
+  where it lands), or use Move up / Move down in the folder's right-click menu, or Alt+Up / Alt+Down on the
+  focused folder. The order is saved on the host (`layout.projects`) and survives reloads and restarts.
+  Existing sidebars keep the order they had, and a new project goes at the end. Agents stay in their folders.
+- **Enter on the empty composer sends the queue now.** While a turn runs and a message is queued, pressing
+  Enter again with nothing typed does what "Send now" does (interrupts and sends the queued messages). The
+  queue shows "Enter on the empty box sends now". With nothing queued it stays a no-op.
+- **A banner for the Codex sign-in.** A Codex chat that is not signed in shows "Codex is not signed in" at the
+  top with a Sign in to Codex button (and a device code option); it follows the sign-in live and says
+  who signed in. A "not logged in" error from a turn brings it up and re-checks the login.
+- **Themed dropdowns.** The model, effort and engine pickers (status bar and the chat's menu) are the app's
+  own dark lists with a tick on the current row, groups (Latest, Older), short notes on the right and
+  keyboard control, instead of the OS select popup. `bun run e2e` is unchanged; `e2e/codex-shots.sh`
+  takes screenshots of them in the container.
+- **Codex engine.** Pick "Codex (OpenAI)" in the New dialog. Each agent runs `codex app-server`
+  signed in with ChatGPT; commands and patches ask first and the console's cards, ask rules and
+  auto mode answer them. The console's tools are wired in as the MCP server `console` (token in
+  the environment, never on the command line). Settings > Engines shows the Codex login.
+- **Sign in to Codex from the console.** Settings > Engines > Codex has "Sign in with ChatGPT" (runs
+  `codex login` on the PC: the browser opens there, and the link is shown in case it did not), a
+  device-code fallback, live status (account and plan) and Sign out. Idle Codex agents restart
+  on their next message so they pick the login up.
+- **Switch an agent's engine.** The agent menu has an Engine picker (Claude, Codex, omp, Grok): the
+  chat and transcript stay, and a fresh session of the new engine starts from the working context
+  (latest compaction summary plus recent turns) on the next message.
+
 ## [0.1.18] - 2026-12-11 (nightly)
 
 A new engine: **omp** ([Oh My Pi](https://github.com/can1357/oh-my-pi)), with configurable model

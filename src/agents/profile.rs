@@ -47,6 +47,11 @@ impl Manager {
                 ));
             }
         }
+        let facts = self.context_blocks(n);
+        if !facts.is_empty() {
+            s.push_str("\n\n");
+            s.push_str(&facts);
+        }
         let h = text_hash(&s);
         (s, h)
     }

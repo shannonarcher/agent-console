@@ -1,8 +1,8 @@
 # Agent Console
 
-A desktop console for running a hierarchy of Claude Code agents, Grok-Bot style.
+A desktop console for running a hierarchy of agents, Grok-Bot style.
 
-You talk to a **Main** agent. Main delegates work to child agents (each a real Claude Code
+You talk to a **Main** agent. Main delegates work to child agents (each a separate
 session, optionally in its own git worktree), tracks their tasks, and reports back into its
 chat. Children report up the tree, you can step into any of them, and a **routines** system
 (cron, one-off, webhook, event and message triggers) lets agents run prompts on a schedule and report back.
@@ -10,6 +10,12 @@ chat. Children report up the tree, you can step into any of them, and a **routin
 > **Status: early and experimental.** Expect rough edges, breaking changes and missing
 > features. It runs locally and is built for one person driving their own agents. Feedback is
 > very welcome, see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+In **Settings > New agents**, choose automatic to reuse the last engine and model you
+started, or fixed to keep a saved pair. A selection in the New dialog overrides it for
+that launch. New child dialogs inherit their parent. The `delegate` tool uses the console
+preference unless given an explicit engine or model, then falls back to the parent if
+there is no available preference.
 
 ## What it does
 
@@ -19,6 +25,8 @@ chat. Children report up the tree, you can step into any of them, and a **routin
   panel, and raises "needs you" when it is blocked.
 - **Sidebar sections**: group top-level agents into named, collapsible sections (drag and
   drop, right-click "Move to section", or the Ctrl+K palette); the layout survives restarts.
+  The main bot defaults to Pinned. Create it with a section's + button or use Move to
+  section to keep it in that section. Choose No section to return it to Pinned.
 - **Routines**: saved prompts with cron (with a timezone), one-off, webhook (HMAC or
   bearer secret), message (a regex on an agent's chat), watched-value and new-event triggers (a local command polled for events such as merged
   pull requests, one run per new event), owned by an agent, whose reports land in that
@@ -128,10 +136,33 @@ bun run e2e        # Playwright suite, only ever inside a locked-down Docker con
 
 Environment variables: `PORT` (4810), `HOST` (127.0.0.1), `STATE_DIR` (`state/`),
 `STATIC_DIR`, `AGENT_CWD` (default working directory for new agents), `ENGINES`
-(`claude,grok,omp,mock`), `CLAUDE_BIN`, `GROK_BIN`, `OMP_BIN`, `AI_GATEWAY_API_KEY`, `ENGINE_ENV_UNSET` (variables removed from engine processes; see
+(`claude,codex,grok,omp,mock`), `CLAUDE_BIN`, `CODEX_BIN`, `GROK_BIN`, `OMP_BIN`, `AI_GATEWAY_API_KEY`, `ENGINE_ENV_UNSET` (variables removed from engine processes; see
 below), `IDLE_MINUTES`, `RUST_LOG`. See
 [PROGRESS.md](PROGRESS.md) for the full list and for design notes on the engine host,
 reconnect protocol, routines and context compaction.
+
+### The Codex engine
+
+[Codex](https://github.com/openai/codex) runs on your ChatGPT plan. To use it:
+
+1. Install it: `bun add -g @openai/codex` (the console finds it in `~/.bun/bin`, `~/.local/bin` or
+   on `PATH`; `CODEX_BIN` points at it explicitly).
+2. Sign in once: `codex login` (or `codex login --device-auth` without a browser) and choose
+   Sign in with ChatGPT. Settings > Engines shows whether it is signed in. OpenAI keys in the
+   console's environment are removed from Codex sessions (`ENGINE_ENV_UNSET`).
+   Or use Settings > Engines > Codex > Sign in with ChatGPT.
+3. Pick "Codex (OpenAI)" in the New dialog (or move an existing agent from its menu > Engine). The default model is `gpt-6.3-astra`.
+
+**Codex defaults to full permission bypass.** Commands and edits can run without asking
+and without a sandbox. Before sending a prompt, turn off **Settings > Engines > Codex:
+full permission bypass** or select **Console approvals** in the chat header to route
+requests through the console. Select Ask mode for interactive review. The permissions
+setting takes effect on the next turn and does not add a sandbox.
+
+Each agent uses one Codex thread over `codex app-server` and resumes by thread ID.
+The console provides its tools through the `console` MCP server. The usage indicator
+shows the signed-in account's available limits and reset times when Codex reports them.
+These limits are shared across chats. They are separate from a chat's context window.
 
 ### The omp engine and the Vercel AI Gateway
 
@@ -175,6 +206,62 @@ between turns, health-checked after the restart, and rolled back if it does not 
 Skills live as `SKILL.md` folders under `state/skills/` and are shared by every agent (the
 Skills tab in the right rail). See [PROGRESS.md](PROGRESS.md) for the details and the
 `UPDATE_*` settings.
+
+### Connect a local MCP client
+
+Open the Rust console directly on loopback and go to **Settings > MCP tokens**.
+Enter a client name, choose **Generate token**, then **Copy**. Save it in the
+client's secret store before closing Settings. Clear the clipboard after use.
+The token is shown once. Never paste it into a chat, URL or command history.
+
+Choose Streamable HTTP and use the exact local `/mcp` URL shown in Settings.
+Send this header on every request, replacing the placeholder with the saved token.
+
+```http
+Authorization: Bearer <YOUR_TOKEN>
+```
+
+Only authorize trusted clients. External clients can read conversations, start
+agents and approve actions across the console. They have no agent identity.
+Omit `x-console-node` and `Origin`. Tools that require an agent caller remain
+unavailable. Try `initialize` followed by `tools/call` with `list_agents`.
+
+Use **Revoke** and **Confirm revoke** to block future requests. This does not
+cancel work already started. For a lost token, revoke it and generate another.
+Up to 100 tokens can be active. The web server stores names, IDs, creation
+times and SHA-256 digests in `STATE_DIR/mcp-clients.sqlite3`. It keeps internal
+agent credentials separate. Leave `STATE_DIR/mcp-token` alone.
+
+Management requires a direct, same-origin browser with Fetch Metadata support.
+Client tokens require a loopback listener and peer. Do not proxy or tunnel the
+console. Local applications can send HTTP requests too, so only run the console
+on a trusted machine.
+
+### Inline PNG and MP4 previews
+
+The Rust web server on loopback shows explicitly registered screenshots and clips.
+Publish a private pack next to the web executable, outside the static directory.
+List every file to keep on each run. For example, from a source checkout with an
+installed executable in `bin`, run
+
+```sh
+bun tools/chat-previews.ts bin/chat-media.pack e2e/out/desktop.png e2e/out/phone.png clips/play.mp4
+```
+
+The tool replaces the pack atomically. The web server checks for changes every
+two seconds. Refresh the browser to re-render existing messages. Remove the pack
+to revoke all registrations. The optional `CONSOLE_PREVIEW_BUNDLE` setting overrides
+the default pack location and also accepts legacy PNG-only JSON bundles.
+Use `[Desktop](file:///.../desktop.png)`, `![Desktop](file:///.../desktop.png)`
+or `[Clip](D:/clips/play.mp4)` with the original absolute path. Select a PNG
+to enlarge it. MP4 playback requires browser support for the clip's codec.
+Remote images remain links. Browsers must send same-origin Fetch Metadata headers.
+
+The pack contains the actual snapshots. Keep it in a trusted private directory
+outside source control. Include only media safe for every local console user.
+Limits are 8 MiB per PNG (8192 pixels per side and 16 megapixels), 256 MiB per MP4
+and 512 MiB per pack. Chat cannot register files. Editing an original file has
+no effect until the next publication.
 
 ## Security notes
 

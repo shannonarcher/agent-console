@@ -175,11 +175,50 @@ impl Manager {
         }
     }
 
+    /// A task on the user's own list, added from the task panel.
+    pub(super) fn user_task_add(&mut self, title: &str, due: Option<&str>) -> Result<(), String> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err("a task needs a title".into());
+        }
+        let due = crate::tasks::check_due(due.unwrap_or(""))?;
+        let t = self.tasks.create(title, None, None, false, "queued", "");
+        let m = self.tasks.get_mut(&t.id).unwrap();
+        m.scope = Some("user".into());
+        m.due = due;
+        self.emit_tasks();
+        Ok(())
+    }
+
     /// `task_create`, `task_update`, `task_list`, `inspect_child`, `redirect_child`.
     pub(super) fn task_call(&mut self, caller: Option<&str>, tool: &str, args: &Value) -> Result<Value, String> {
         let s = |k: &str| args.get(k).and_then(|v| v.as_str()).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         match tool {
+            "task_create" if s("scope").as_deref() == Some("user") => {
+                // the user's own list: any agent may add to it; nobody owns it
+                let title = s("title").ok_or("missing required argument: title")?;
+                let status = s("status").unwrap_or_else(|| "queued".into());
+                if !STATUSES.contains(&status.as_str()) {
+                    return Err(format!("status must be one of {}", STATUSES.join(", ")));
+                }
+                let due = crate::tasks::check_due(&s("due").unwrap_or_default())?;
+                let t = self.tasks.create(&title, None, caller, false, "queued", "");
+                let m = self.tasks.get_mut(&t.id).unwrap();
+                m.scope = Some("user".into());
+                m.due = due;
+                if let Some(u) = s("update") {
+                    m.update = one_line(&u, 200);
+                }
+                if status != "queued" {
+                    self.tasks.set_status(&t.id, &status);
+                }
+                self.emit_tasks();
+                Ok(json!(self.tasks.get(&t.id)))
+            }
             "task_create" => {
+                if let Some(sc) = s("scope").filter(|sc| sc != "self") {
+                    return Err(format!("scope must be user or self, not {sc:?}"));
+                }
                 let owner = s("owner").or_else(|| caller.map(String::from)).ok_or("missing required argument: owner")?;
                 self.need(&owner)?;
                 if let Some(c) = caller {
@@ -192,7 +231,9 @@ impl Manager {
                 if !STATUSES.contains(&status.as_str()) {
                     return Err(format!("status must be one of {}", STATUSES.join(", ")));
                 }
+                let due = crate::tasks::check_due(&s("due").unwrap_or_default())?;
                 let t = self.tasks.create(&title, Some(&owner), caller, false, "queued", "");
+                self.tasks.get_mut(&t.id).unwrap().due = due;
                 if let Some(u) = s("update") {
                     self.tasks.get_mut(&t.id).unwrap().update = one_line(&u, 200);
                 }
@@ -213,12 +254,16 @@ impl Manager {
                         .ok_or("you have no delegated task of your own; pass task (task_list shows them)")?,
                 };
                 let t = self.tasks.get(&tid).cloned().ok_or_else(|| format!("no such task: {tid}"))?;
-                let mine = caller.is_none_or(|c| t.owner.as_deref().is_some_and(|o| self.store.in_subtree(c, o)) || t.creator.as_deref() == Some(c));
+                let mine = t.is_user() || caller.is_none_or(|c| t.owner.as_deref().is_some_and(|o| self.store.in_subtree(c, o)) || t.creator.as_deref() == Some(c));
                 if !mine {
                     return Err(format!("{tid} is not yours or one of your descendants'"));
                 }
                 if let Some(title) = s("title") {
                     self.tasks.get_mut(&tid).unwrap().title = one_line(&title, 80);
+                }
+                if let Some(d) = args.get("due").and_then(|v| v.as_str()) {
+                    let due = crate::tasks::check_due(d)?;
+                    self.tasks.get_mut(&tid).unwrap().due = due;
                 }
                 let update = s("update");
                 if let Some(u) = &update {
@@ -228,6 +273,8 @@ impl Manager {
                 }
                 match s("status") {
                     Some(st) if !STATUSES.contains(&st.as_str()) => return Err(format!("status must be one of {}", STATUSES.join(", "))),
+                    // Repeating the current status still needs to save and broadcast edits.
+                    Some(st) if st == t.status => self.emit_tasks(),
                     Some(st) => self.move_task(&tid, &st, update.as_deref().unwrap_or("")),
                     None => {
                         // The owner's own progress update: a note in the main chat, throttled.
@@ -253,7 +300,12 @@ impl Manager {
                     .tasks
                     .list
                     .iter()
-                    .filter(|t| caller.is_none_or(|c| t.owner.as_deref().is_some_and(|o| self.store.in_subtree(c, o)) || t.creator.as_deref() == Some(c)))
+                    .filter(|t| t.is_user() || caller.is_none_or(|c| t.owner.as_deref().is_some_and(|o| self.store.in_subtree(c, o)) || t.creator.as_deref() == Some(c)))
+                    .filter(|t| match args.get("scope").and_then(|v| v.as_str()) {
+                        Some("user") => t.is_user(),
+                        Some("tree") => !t.is_user(),
+                        _ => true,
+                    })
                     .filter(|t| is_open(&t.status) || all || t.closed.is_some_and(|c| now.saturating_sub(c) < 24 * 3600 * 1000))
                     .collect();
                 Ok(json!({"tasks": list}))

@@ -1,0 +1,4 @@
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "@'
+source = 'let mut kills=0; if kill { kills+=1; }'
+'@ | python -
+cargo fmt; cargo check --release --message-format short"

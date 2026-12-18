@@ -124,7 +124,6 @@ re!(SHELL_CFG, r"(?i)(\.bashrc|\.zshrc|\.zshenv|\.zprofile|\.bash_profile|\.prof
 re!(RM_RF, r"(?i)\brm\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r)\b|\brm\s+-r\b|\brimraf\b|Remove-Item\b.*-Recurse");
 re!(GIT_PUSH, r"\bgit\s+push\b");
 re!(PR_MERGE, r"\bgh\s+pr\s+merge\b");
-re!(KILL, r"(?i)\b(kill|pkill|killall|taskkill|Stop-Process)\b");
 re!(PRINTENV, r"(?i)\b(printenv|Get-ChildItem\s+env:|dir\s+env:)\b|(^|[;&|]\s*)env\s*($|[;&|])");
 // ~/.grok, ~/.claude, ~/.omp, and the console's own omp agent folders (state/omp/agents/...,
 // which hold an omp agent's approval policy)
@@ -156,6 +155,174 @@ static SAFE_COMMANDS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     .collect()
 });
 
+
+/// The command with the bodies of here-strings (PowerShell @' ... '@ and @" ... "@) and
+/// heredocs (<<EOF ... EOF) blanked out: that text is data (file content, a script for
+/// python), not shell commands, unless it is fed to a shell. Line structure is kept.
+fn strip_literal_bodies(command: &str) -> String {
+    let lines: Vec<&str> = command.split('\n').collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        out.push(line.to_string());
+        i += 1;
+        // PowerShell here-string: the line ends with @' or @"
+        let t = line.trim_end();
+        let hs = if t.ends_with("@'") { Some("'@") } else if t.ends_with("@\"") { Some("\"@") } else { None };
+        if let Some(end) = hs {
+            while i < lines.len() && !lines[i].trim_start().starts_with(end) {
+                out.push(String::new());
+                i += 1;
+            }
+            continue;
+        }
+        // heredoc: <<EOF, <<'EOF', <<"EOF", <<-EOF, not <<<
+        if let Some(word) = heredoc_word(line) {
+            let shell_fed = feeds_shell(line);
+            while i < lines.len() && lines[i].trim() != word {
+                out.push(if shell_fed { lines[i].to_string() } else { String::new() });
+                i += 1;
+            }
+        }
+    }
+    out.join("\n")
+}
+
+fn heredoc_word(line: &str) -> Option<String> {
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i + 1 < b.len() {
+        if b[i] == b'<' && b[i + 1] == b'<' && b.get(i + 2) != Some(&b'<') && (i == 0 || b[i - 1] != b'<') {
+            let mut j = i + 2;
+            if b.get(j) == Some(&b'-') {
+                j += 1;
+            }
+            while b.get(j) == Some(&b' ') {
+                j += 1;
+            }
+            let quote = match b.get(j) {
+                Some(&q @ (b'\'' | b'"')) => {
+                    j += 1;
+                    Some(q)
+                }
+                _ => None,
+            };
+            let start = j;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                j += 1;
+            }
+            if j > start && quote.is_none_or(|q| b.get(j) == Some(&q)) {
+                return Some(line[start..j].to_string());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether a heredoc line runs the body as shell commands (bash <<EOF).
+fn feeds_shell(line: &str) -> bool {
+    let l = line.to_ascii_lowercase();
+    let at = l.find("<<").unwrap_or(l.len());
+    let before = &l[..at];
+    let last = before.rsplit(['|', ';', '&']).next().unwrap_or(before);
+    last.split_whitespace().any(|w| {
+        let w = w.rsplit(['/', '\\']).next().unwrap_or(w).trim_matches(['"', '\'']).trim_end_matches(".exe");
+        matches!(w, "bash" | "sh" | "zsh" | "dash" | "ksh" | "powershell" | "pwsh" | "cmd")
+    })
+}
+
+/// Whether a shell command kills processes: a kill command in command position (start of a
+/// simple command, after a pipe, ;, &&, {, or inside a nested powershell -Command, cmd /c,
+/// bash -c), or wmic process ... delete. Words inside here-strings, heredoc bodies, quoted
+/// text or identifiers (kill:bool, kills=0) do not count.
+pub fn kills_processes(command: &str) -> bool {
+    kills_in(&strip_literal_bodies(command), 0)
+}
+
+fn kills_in(command: &str, depth: usize) -> bool {
+    for seg in segments_braced(command) {
+        let seg = seg.trim().trim_start_matches(['(', '{', '&', '!']).trim();
+        let prog = program(seg);
+        let p = prog.trim_matches(['"', '\'']).trim_end_matches(".exe");
+        if matches!(p, "kill" | "pkill" | "killall" | "taskkill" | "stop-process" | "spps") {
+            return true;
+        }
+        let l = seg.to_ascii_lowercase();
+        if p == "wmic" && l.contains("process") && l.split_whitespace().any(|w| w == "delete") {
+            return true;
+        }
+        if depth < 3 && matches!(p, "powershell" | "pwsh" | "cmd" | "bash" | "sh" | "zsh" | "dash") {
+            // the script passed to a nested shell
+            let words = split_args(seg);
+            for (k, w) in words.iter().enumerate() {
+                let wl = w.to_ascii_lowercase();
+                let flag = matches!(wl.as_str(), "-command" | "-c" | "/c" | "/k") || (wl.starts_with("-c") && wl.len() > 2 && !wl.starts_with("-co"));
+                if flag && k + 1 < words.len() {
+                    let inner = words[k + 1..].join(" ");
+                    let inner = inner.trim().trim_matches(|c| c == '"' || c == '\'');
+                    if kills_in(inner, depth + 1) {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Like segments, but also splits on { and } outside quotes (PowerShell script blocks).
+fn segments_braced(command: &str) -> Vec<String> {
+    let mut masked = String::with_capacity(command.len());
+    let mut quote: Option<char> = None;
+    for c in command.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '{' || c == '}' => {
+                masked.push(';');
+                continue;
+            }
+            None => {}
+        }
+        masked.push(c);
+    }
+    segments(&masked).into_iter().map(String::from).collect()
+}
+
+/// Words of a command, keeping quoted runs together.
+fn split_args(s: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for c in s.chars() {
+        match quote {
+            Some(q) if c == q => {
+                quote = None;
+                cur.push(c);
+            }
+            Some(_) => cur.push(c),
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                cur.push(c);
+            }
+            None if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 /// Hard deny: always asks, in both modes, and the card says why.
 pub fn hard_deny_reason(r: &ToolRequest) -> Option<&'static str> {
     let t = request_text(r.input);
@@ -165,19 +332,20 @@ pub fn hard_deny_reason(r: &ToolRequest) -> Option<&'static str> {
     if SHELL_CFG.is_match(&t.all) {
         return Some("touches a shell config file");
     }
-    if RM_RF.is_match(&t.command) {
+    let cmd = strip_literal_bodies(&t.command);
+    if RM_RF.is_match(&cmd) {
         return Some("recursive delete");
     }
-    if GIT_PUSH.is_match(&t.command) {
+    if GIT_PUSH.is_match(&cmd) {
         return Some("git push");
     }
-    if PR_MERGE.is_match(&t.command) {
+    if PR_MERGE.is_match(&cmd) {
         return Some("merges a pull request");
     }
-    if KILL.is_match(&t.command) {
+    if kills_processes(&t.command) {
         return Some("kills processes");
     }
-    if PRINTENV.is_match(&t.command) {
+    if PRINTENV.is_match(&cmd) {
         return Some("prints the environment");
     }
     let dot_dir_write = match r.kind {
@@ -302,17 +470,20 @@ fn command_writes_dot_dirs(command: &str) -> bool {
 pub const ALLOW_KINDS: [&str; 3] = ["read", "search", "think"];
 
 /// Console MCP tools that only observe; they never ask, even in ask mode.
-const CONSOLE_READ_TOOLS: [&str; 5] = ["list_agents", "get_agent", "read_transcript", "list_pending_approvals", "wait_for_agent"];
+const CONSOLE_READ_TOOLS: [&str; 7] = ["list_agents", "get_agent", "read_transcript", "list_pending_approvals", "wait_for_agent", "memory_recall", "memory_list"];
 
 /// Console MCP tools that only touch the caller's own subtree and notes: delegating and
 /// steering its own children never asks (each child asks for its own tools in ask mode).
-const CONSOLE_OWN_TOOLS: [&str; 26] = [
+const CONSOLE_OWN_TOOLS: [&str; 29] = [
     "delegate",
     "message_child",
     "stop_child",
     "resume_child",
     "list_projects",
     "memory_read",
+    // typed facts: the console checks scopes (user facts only from top-level agents and routine runs)
+    "memory_remember",
+    "memory_forget",
     "history_search",
     "history_read",
     "inspect_child",
@@ -335,6 +506,8 @@ const CONSOLE_OWN_TOOLS: [&str; 26] = [
     "open_draft_pr",
     // archives only the caller's own finished descendants (restorable)
     "archive_finished",
+    // the caller's own standing doc (or a descendant's); its actions only run when the user clicks
+    "standing_doc",
 ];
 
 fn console_tool_allowed(r: &ToolRequest) -> bool {
@@ -601,7 +774,10 @@ mod tests {
         assert_eq!(decide("ask", &[], &[], &req("mcp__console__message_child", "mcp", &none)), Decision::Allow("rule"));
         assert_eq!(decide("ask", &[], &[], &req("mcp__console__redirect_child", "mcp", &none)), Decision::Allow("rule"));
         assert_eq!(decide("ask", &[], &[], &req("mcp__console__task_update", "mcp", &none)), Decision::Allow("rule"));
+        assert_eq!(decide("ask", &[], &[], &req("mcp__console__standing_doc", "mcp", &json!({"op": "upsert_link"}))), Decision::Allow("rule"));
         assert_eq!(decide("ask", &[], &[], &req("mcp__console__memory_write", "mcp", &json!({"text": "x"}))), Decision::Allow("rule"));
+        assert_eq!(decide("ask", &[], &[], &req("mcp__console__memory_recall", "mcp", &json!({"query": "x"}))), Decision::Allow("rule"));
+        assert_eq!(decide("ask", &[], &[], &req("mcp__console__memory_remember", "mcp", &json!({"text": "x", "type": "note"}))), Decision::Allow("rule"));
         assert_eq!(decide("ask", &[], &[], &req("mcp__console__memory_write", "mcp", &json!({"node": "a2", "text": "x"}))), Decision::Ask(None));
         let edit = json!({"file_path": "a.ts"});
         assert_eq!(decide("ask", &["edit".to_string()], &[], &req("Edit", "edit", &edit)), Decision::Allow("always"));
@@ -641,5 +817,64 @@ mod tests {
         assert_eq!(describe_tool("Bash", &json!({"command": "git status"})), "git status");
         assert_eq!(describe_tool("Glob", &json!({"pattern": "**/*.rs"})), "**/*.rs");
         assert_eq!(describe_tool("Other", &json!({})), "Other");
+    }
+
+    #[test]
+    fn kill_heuristic_command_position() {
+        const K: Option<&str> = Some("kills processes");
+        let reason = |cmd: &str| hard_deny_reason(&req("Bash", "execute", &json!({ "command": cmd })));
+        // Codex Main's cards cx-24, cx-26, cx-49, cx-50: PowerShell here-strings writing source
+        // whose text has kill:bool, kills=0 and the like
+        for (id, cmd) in [
+            ("cx-24", include_str!("../tests/fixtures/approvals/cx-24.txt")),
+            ("cx-26", include_str!("../tests/fixtures/approvals/cx-26.txt")),
+            ("cx-49", include_str!("../tests/fixtures/approvals/cx-49.txt")),
+            ("cx-50", include_str!("../tests/fixtures/approvals/cx-50.txt")),
+        ] {
+            assert_eq!(reason(cmd), None, "{id}");
+        }
+        for cmd in [
+            "echo 'kill the bug'",
+            "rg kill src",
+            "git log --grep=kill",
+            "python -c \"print('kills=0', 'kill:bool')\"",
+            "cat <<'EOF' > notes.md\nkill -9 1\ntaskkill /F /IM bun.exe\nEOF",
+            "python - <<'PY'\nimport os\nkill = 1\nPY",
+            "@'\nStop-Process -Id 5\n'@ | Set-Content notes.txt",
+            "./skill.sh",
+        ] {
+            assert_eq!(reason(cmd), None, "{cmd}");
+        }
+        for cmd in [
+            "taskkill /F /PID 123",
+            "Stop-Process -Id 5",
+            "kill -9 42",
+            "Get-Process bun | Stop-Process",
+            "pkill -f bun",
+            "killall node",
+            "sudo kill 12",
+            "wmic process where \"name='bun.exe'\" delete",
+            "taskkill.exe /IM bun.exe",
+            "Start-Sleep 1; taskkill /PID 9",
+            "Get-Process | Where-Object { $_.Name -eq 'bun' } | Stop-Process -Force",
+            "powershell -Command \"Stop-Process -Id 5\"",
+            "cmd /c taskkill /F /PID 77",
+            "bash -c 'kill -9 42'",
+            "bash <<EOF\nkill -9 42\nEOF",
+            "\"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -Command \"Get-Process bun | Stop-Process\"",
+        ] {
+            assert_eq!(reason(cmd), K, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn other_heuristics_ignore_here_string_bodies() {
+        let reason = |cmd: &str| hard_deny_reason(&req("Bash", "execute", &json!({ "command": cmd })));
+        assert_eq!(reason("@'\nrm -rf / is dangerous\ngit push\nprintenv\n'@ | Set-Content docs/notes.md"), None);
+        assert_eq!(reason("cat <<'EOF' > README.md\nrm -rf build\ngit push origin main\ngh pr merge 3\nEOF"), None);
+        // still caught when they are commands
+        assert_eq!(reason("@'\nsome text\n'@ | Set-Content a.txt; rm -rf build"), Some("recursive delete"));
+        assert_eq!(reason("bash <<EOF\ngit push\nEOF"), Some("git push"));
+        assert_eq!(reason("Remove-Item -Recurse -Force node_modules"), Some("recursive delete"));
     }
 }

@@ -36,11 +36,13 @@ test("header: rename, effort and model selects, child dialog", async ({ page }) 
   await page.locator("#head-title").press("Enter");
   await expect(treeNode(page, "Renamed agent")).toBeVisible();
   await agentMenu(page);
-  await page.locator("#head-effort").selectOption("high");
+  await page.locator("#head-effort").click();
+  await page.locator(".dd-pop .dd-row", { hasText: "High" }).click();
   await expect(treeNode(page, "Renamed agent")).toHaveAttribute("title", /@high\b/);
-  const models = await page.locator("#head-model option").allTextContents();
-  expect(models.length).toBeGreaterThan(0);
-  await expect(page.locator("#head-engine")).toHaveText("Mock (no keys)");
+  await page.locator("#head-model").click();
+  expect(await page.locator(".dd-pop .dd-row").count()).toBeGreaterThan(0);
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#head-engine")).toContainText("Mock (no keys)");
   await agentMenu(page);
   await page.locator("#btn-child").click();
   await expect(page.locator("#dlg-new-title")).toHaveText('New child of "Renamed agent"');
@@ -513,6 +515,9 @@ test("history: search and jump, visible compaction divider", async ({ page }) =>
   await page.locator("#input").fill("fast fill the context");
   await page.locator("#input").press("Enter");
   const divider = page.locator(".row.compaction");
+  // the jump above left the view at the top; the divider is the newest row, at the bottom
+  // (the virtualized log only mounts rows near the viewport)
+  await page.locator("#log-wrap").evaluate((w) => (w.scrollTop = w.scrollHeight));
   await expect(divider).toBeVisible();
   await expect(divider).toContainText(/Context compacted · .* · \d+ earlier turns summarized/);
   await expect(page.locator("dialog[open]")).toHaveCount(0);
@@ -650,21 +655,26 @@ test("settings: new agent defaults", async ({ page }) => {
   await page.goto("/");
   await helloWith();
   await page.locator("#btn-settings").click();
+  const mode = page.locator("#set-default-mode");
+  const previousMode = await mode.inputValue();
+  await mode.selectOption("fixed");
   const before = {
     engine: await page.locator("#set-default-engine").inputValue(),
     model: await page.locator("#set-default-model").inputValue(),
     effort: await page.locator("#set-default-effort").inputValue(),
   };
   /** Sets the three defaults in the open Settings dialog and waits until the server saved them. */
-  const setDefaults = async (v: { engine: string; model: string; effort: string }) => {
+  const setDefaults = async (v: { engine: string; model: string; effort: string }, targetMode = "fixed") => {
     frames = [];
+    await mode.selectOption("fixed");
     // a value the select does not offer (the default engine may not be installed here) is left alone
     const pick = async (sel: string, value: string) => value && (await page.locator(sel).selectOption(value, { timeout: 5_000 }));
     await pick("#set-default-engine", v.engine);
     await pick("#set-default-model", v.model);
     await pick("#set-default-effort", v.effort);
+    await mode.selectOption(targetMode);
     await page.getByRole("button", { name: "Done", exact: true }).click();
-    await helloWith(...[`"default_engine":"${v.engine}"`, `"default_model":"${v.model}"`, `"default_effort":"${v.effort}"`].filter((n) => !n.includes('""')));
+    await helloWith(...[`"fixed_default":${targetMode === "fixed"}`, `"default_engine":"${v.engine}"`, `"default_model":"${v.model}"`, `"default_effort":"${v.effort}"`].filter((n) => !n.includes('""')));
   };
   try {
     await setDefaults({ engine: "mock", model: "mock-fast", effort: "low" });
@@ -683,12 +693,50 @@ test("settings: new agent defaults", async ({ page }) => {
     }).toPass({ timeout: 15_000 });
     await dlg.locator('[name="title"]').fill("Defaults used");
     await dlg.getByRole("button", { name: "Start" }).click();
-    await expect(page.locator("#head-model")).toHaveValue("mock-fast");
-    await expect(page.locator("#head-effort")).toHaveValue("low");
+    await expect(page.locator("#head-model")).toContainText("mock-fast");
+    await expect(page.locator("#head-effort")).toContainText("Low");
+
+    // A one-off override records a successful launch without changing fixed mode.
+    await page.locator("#btn-new").click();
+    await dlg.locator('[name="model"]').selectOption("mock-1");
+    await dlg.locator('[name="title"]').fill("One-off");
+    await dlg.getByRole("button", { name: "Start" }).click();
+    await expect(page.locator("#head-model")).toContainText("mock-1");
+    await page.locator("#btn-new").click();
+    await expect(dlg.locator('[name="model"]')).toHaveValue("mock-fast");
+    await page.keyboard.press("Escape");
+    await page.locator("#btn-settings").click();
+    frames = [];
+    await mode.selectOption("auto");
+    await helloWith('"fixed_default":false');
+    await page.reload();
+    await page.locator("#btn-new-section").click();
+    const field = page.locator("#tree .new-section .sec-input");
+    await field.fill("Defaults section");
+    await field.press("Enter");
+    await page.locator(".sec-name", { hasText: "Defaults section" }).hover();
+    await page.getByRole("button", { name: "New agent in Defaults section", exact: true }).click({ timeout: 5000 });
+    await expect(dlg.locator('[name="model"]')).toHaveValue("mock-1");
+    await dlg.locator('[name="model"]').selectOption("mock-fast");
+    await dlg.locator('[name="title"]').fill("From section");
+    await dlg.getByRole("button", { name: "Start" }).click();
+    await expect(page.locator("#head-model")).toContainText("mock-fast");
+    await page.locator("#btn-new").click();
+    await expect(dlg.locator('[name="model"]')).toHaveValue("mock-fast");
+    await dlg.locator('[name="model"]').selectOption("mock-1");
+    await page.keyboard.press("Escape");
+    await page.reload();
+    await expect(page.locator("#head-model")).toContainText("mock-fast");
+    await page.locator("#btn-new").click();
+    await expect(dlg.locator('[name="model"]')).toHaveValue("mock-fast");
+    await page.keyboard.press("Escape");
+    await page.locator(".sec-name", { hasText: "Defaults section" }).click({ button: "right" });
+    await page.getByRole("menuitem", { name: /Delete section/ }).click();
+    await page.locator("#confirm-ok").click();
   } finally {
     await page.keyboard.press("Escape");
     if (!(await page.locator("#set-default-effort").isVisible())) await page.locator("#btn-settings").click();
     // best effort: a failure above stays the failure reported
-    await setDefaults(before).catch(() => {});
+    await setDefaults(before, previousMode).catch(() => {});
   }
 });

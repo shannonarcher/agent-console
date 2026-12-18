@@ -1,9 +1,11 @@
-import { createEffect, createSignal, For, onMount, Show } from "solid-js";
-import { current, engineLabel, inTurnOf, modelsOf, node, send, setTheme, toast, turn, view } from "../store";
+import { createSignal, For, onMount, Show } from "solid-js";
+import { current, engineLabel, engines, inTurnOf, modelsOf, node, send, setTheme, toast, turn, view } from "../store";
 import { THEME_ALIASES } from "../themes";
 import type { TreeNode } from "../types";
 import { openNewDialog } from "./Dialogs";
 import { Icon } from "./icons";
+import { Dropdown } from "./Dropdown";
+import { effortItems, engineItems, modelItems } from "../menus";
 import { UserAvatar } from "./Profile";
 
 const COMMANDS: [string, string][] = [
@@ -70,6 +72,9 @@ function Queue(p: { input: () => HTMLTextAreaElement; autosize: () => void }) {
     <div id="queue" class="queue" hidden={!q().length}>
       <Show when={q().length}>
         <span class="hint">Queued for the next turn</span>
+        <Show when={turn[n()!.id]}>
+          <span class="hint queue-enter" id="queue-enter-hint">Enter on the empty box sends now</span>
+        </Show>
         <For each={q()}>
           {(t, i) => (
             <span
@@ -218,7 +223,28 @@ export function Composer() {
             }
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
+              // Enter on the empty box while a message waits in the queue: the same as "Send now"
+              // (the second Enter after queueing a message during a turn).
+              if (e.isComposing || e.keyCode === 229) return;
+              const x = n();
+              if (!input.value.trim() && x && !x.readonly && (x.queue?.length ?? 0) > 0 && turn[x.id]) {
+                send({ op: "send_now", node: x.id });
+                return;
+              }
               submit();
+            }
+            if (e.key === "Backspace" && !e.isComposing && e.keyCode !== 229) {
+              // Backspace on the empty box pulls the last queued message back for editing
+              // (the same as clicking that queued chip).
+              const x = n();
+              const q = x?.queue ?? [];
+              if (x && !x.readonly && input.value === "" && input.selectionStart === 0 && input.selectionEnd === 0 && q.length) {
+                e.preventDefault();
+                input.value = q[q.length - 1];
+                autosize();
+                send({ op: "unqueue", node: x.id, index: q.length - 1 });
+                input.setSelectionRange(input.value.length, input.value.length);
+              }
             }
           }}
         />
@@ -246,17 +272,6 @@ export function StatusBar() {
     return u.window ? Math.min(100, (u.context / u.window) * 100) : 0;
   };
   const stopping = () => inTurn() && !hasText() && !ro();
-  let model!: HTMLSelectElement;
-  let effort!: HTMLSelectElement;
-  createEffect(() => {
-    modelsOf(n());
-    const m = n()?.model;
-    if (m !== undefined) model.value = m;
-  });
-  createEffect(() => {
-    const e = n()?.effort;
-    if (e !== undefined) effort.value = e;
-  });
   return (
     <footer id="statusbar" class="statusbar">
       <span class="sb-item sb-project" title={(n()?.cwd ?? "") + (n()?.project ? `\nworktree of ${n()!.project}` : "")}>
@@ -290,15 +305,21 @@ export function StatusBar() {
       >
         <Icon name={n()?.perm_mode === "auto" ? "zap" : "shield"} />
       </button>
-      <label class="sb-btn sb-select" title="Effort">
-        <Icon name="bulb" />
-        <span>{cap(n()?.effort ?? "")}</span>
-        <select id="sb-effort" ref={effort} aria-label="Effort" disabled={ro()} onChange={(e) => send({ op: "model", node: current(), effort: e.currentTarget.value })}>
-          <option value="low">Low</option>
-          <option value="medium">Medium</option>
-          <option value="high">High</option>
-        </select>
-      </label>
+            <Dropdown
+        id="sb-effort"
+        variant="bar"
+        right
+        title="Effort"
+        disabled={ro()}
+        items={effortItems(n()?.effort ?? "")}
+        onPick={(v) => send({ op: "model", node: current(), effort: v })}
+        label={
+          <>
+            <Icon name="bulb" />
+            <span>{cap(n()?.effort ?? "")}</span>
+          </>
+        }
+      />
       <span
         id="ctx-meter"
         class={"sb-item ctx" + (pct() >= 90 ? " hot" : pct() >= 70 ? " warn" : "")}
@@ -309,17 +330,35 @@ export function StatusBar() {
       >
         <span class="ctx-label">{`${fmtTokens(usage().context)} / ${fmtTokens(usage().window)}`}</span>
       </span>
-      <label class="sb-btn sb-select sb-model" title="Model">
-        <Icon name="spark" />
-        <span id="head-engine" class="engine">
-          {n() ? engineLabel(n()!.engine) : ""}
-        </span>
-        <span class="sb-slash">/</span>
-        <span class="model">{n()?.model}</span>
-        <select id="sb-model" ref={model} aria-label="Model" disabled={ro()} onChange={(e) => send({ op: "model", node: current(), model: e.currentTarget.value })}>
-          <For each={modelsOf(n())}>{(m) => <option value={m}>{m}</option>}</For>
-        </select>
-      </label>
+            <Dropdown
+        id="head-engine"
+        variant="bar"
+        right
+        class="sb-model"
+        title="Engine: switching starts a fresh session of the new engine from a summary of this chat"
+        disabled={ro() || inTurn()}
+        items={engineItems(engines(), n()?.engine ?? "")}
+        onPick={(v) => send({ op: "engine", node: current(), engine: v })}
+        label={
+          <>
+            <Icon name="spark" />
+            <span class="engine">{n() ? engineLabel(n()!.engine) : ""}</span>
+          </>
+        }
+      />
+      <span class="sb-slash">/</span>
+      <Dropdown
+        id="sb-model"
+        variant="bar"
+        right
+        class="sb-model"
+        title="Model"
+        disabled={ro()}
+        width={300}
+        items={modelItems(n()?.engine ?? "", modelsOf(n()), n()?.model ?? "")}
+        onPick={(v) => send({ op: "model", node: current(), model: v })}
+        label={<span class="model">{n()?.model}</span>}
+      />
       <button
         id="btn-send"
         class={"send-btn" + (hasText() ? " ready" : "") + (stopping() ? " stop" : "")}

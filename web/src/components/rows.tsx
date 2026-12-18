@@ -1,11 +1,12 @@
 // Transcript rows. `renderers` is the pluggable map from event kind to component: add a
-// kind (question cards, tables in text, ...) by adding an entry here.
-import { createMemo, createSignal, For, Show, type Component } from "solid-js";
-import { md, settledCut } from "../markdown";
+// kind by adding an entry here.
+import { createMemo, For, Show, type Component } from "solid-js";
+import { md, settledCut, userHtml } from "../markdown";
 import { asking, jumpTo, openNode, openTools, send, setOpenTools, tasks, tree, turn, type NodeLog, type Row } from "../store";
 import { STATUS_LABEL as TASK_LABEL } from "../tasks";
 import type { Ev } from "../types";
 import { QuestionCard } from "./QuestionCard";
+import { keptFlag, setKeptFlag } from "../kept";
 import { AgentAvatar, avatarOf, showSkill, UserAvatar } from "./Profile";
 import { RoutineReportCard } from "./Routines";
 import { DoneArchive } from "./Cleanup";
@@ -29,7 +30,13 @@ export const renderers: Record<string, Component<RowProps>> = {
   text: (p) => <div class="row text" data-seq={p.ev.seq} innerHTML={md(p.ev.text ?? "")} />,
   thinking: (p) => (
     <div class="row thinking" data-seq={p.ev.seq}>
-      <details>
+      <details
+        open={keptFlag(p.node + ":think:" + p.ev.seq)}
+        onToggle={(e) => {
+          // only a toggle of a block that is on screen (a detached one reports closed)
+          if (e.currentTarget.isConnected) setKeptFlag(p.node + ":think:" + p.ev.seq, e.currentTarget.open);
+        }}
+      >
         <summary>Thinking</summary>
         <span>{p.ev.text}</span>
       </details>
@@ -103,7 +110,9 @@ function ProgressRow(p: RowProps) {
 
 /** The parent changed this agent's course: the old brief and the new one. */
 function RedirectRow(p: RowProps) {
-  const [open, setOpen] = createSignal(false);
+  const k = () => p.node + ":redirect:" + p.ev.seq;
+  const open = () => keptFlag(k());
+  const setOpen = (v: boolean) => setKeptFlag(k(), v);
   return (
     <div class={"row xcard redirect-card"} data-seq={p.ev.seq}>
       <div class="head">
@@ -132,14 +141,15 @@ function RedirectRow(p: RowProps) {
 
 /** A user message. One from a parent agent ("[from Main] ...") is labelled as such. */
 function UserRow(p: RowProps) {
-  const m = () => /^\[from ([^\]]+)\] ([\s\S]*)$/.exec(p.ev.text ?? "");
+  const m = createMemo(() => /^\[from ([^\]]+)\] ([\s\S]*)$/.exec(p.ev.text ?? ""));
+  const text = () => m()?.[2] ?? p.ev.text ?? "";
   return (
-    <Show when={m()} fallback={<div class="row user" data-seq={p.ev.seq}>{p.ev.text}</div>}>
-      <div class="row user from-parent" data-seq={p.ev.seq}>
-        <span class="from">{`from ${m()![1]}`}</span>
-        {m()![2]}
-      </div>
-    </Show>
+    <div class="row user" classList={{ "from-parent": !!m() }} data-seq={p.ev.seq}>
+      <Show when={m()}>{(match) => <span class="from">{`from ${match()[1]}`}</span>}</Show>
+      <Show when={text().includes("](") || (text().includes("|") && text().includes("\n"))} fallback={text()}>
+        <div innerHTML={userHtml(text())} />
+      </Show>
+    </div>
   );
 }
 
@@ -194,7 +204,9 @@ function ChildLine(p: { id: string; depth: number }) {
 function ChildCard(p: RowProps) {
   const id = String(p.ev.child);
   const c = () => tree.nodes[id];
-  const [open, setOpen] = createSignal(false);
+  const k = () => p.node + ":child:" + p.ev.seq;
+  const open = () => keptFlag(k());
+  const setOpen = (v: boolean) => setKeptFlag(k(), v);
   const kids = () => descendants(id);
   const task = () => (p.ev.task ? tasks().find((t) => t.id === p.ev.task) : undefined);
   const where = () => [p.ev.project ? shortPath(p.ev.project) : "", c()?.branch ?? (p.ev.branch as string | undefined) ?? "", c()?.model ?? (p.ev.model as string | undefined) ?? ""].filter(Boolean).join(" · ");
@@ -239,6 +251,9 @@ function ChildCard(p: RowProps) {
 }
 
 /** A child's report, as it arrived in the parent's chat (the parent then relays it). */
+// The card itself has no open state (its body clamps and expands in ReportBody). It used to
+// add an " open" class from a bare open(), which is window.open(): every render of a report
+// card opened a blank browser tab.
 function ReportCard(p: RowProps) {
   const id = String(p.ev.child);
   const ok = () => p.ev.ok !== false;
@@ -251,7 +266,7 @@ function ReportCard(p: RowProps) {
     return bits.join(" · ");
   };
   return (
-    <div class={"row xcard report-card" + (ok() ? "" : " failed") + (open() ? " open" : "")} data-seq={p.ev.seq} data-child={id}>
+    <div class={"row xcard report-card" + (ok() ? "" : " failed")} data-seq={p.ev.seq} data-child={id}>
       <div class="head">
         <span class={"kind-ic " + (ok() ? "ok" : "bad")}>
           <Icon name={ok() ? "st-done" : "st-failed"} />
@@ -269,14 +284,16 @@ function ReportCard(p: RowProps) {
           </a>
         </Show>
       </div>
-      <ReportBody text={String(p.ev.text ?? "")} />
+      <ReportBody text={String(p.ev.text ?? "")} keep={p.node + ":report:" + p.ev.seq} />
     </div>
   );
 }
 /** A turn the console's restart cut off. Resume (while the agent is still ended) continues
  * its session with a note saying where it stopped. */
 function RestartedRow(p: RowProps) {
-  const [sent, setSent] = createSignal(false);
+  const k = () => p.node + ":restarted:" + p.ev.seq;
+  const sent = () => keptFlag(k());
+  const setSent = (v: boolean) => setKeptFlag(k(), v);
   const resume = () => {
     setSent(true);
     send({ op: "send", node: p.node, text: "The console restarted during your last turn and cut it off. Carry on from where you stopped." });
@@ -298,7 +315,9 @@ const clock = (ms: unknown) => (typeof ms === "number" ? new Date(ms).toLocaleSt
 
 /** A visible, quiet boundary: the working context was compacted here. Opens to the summary. */
 function CompactionRow(p: RowProps) {
-  const [open, setOpen] = createSignal(false);
+  const k = () => p.node + ":compact:" + p.ev.seq;
+  const open = () => keptFlag(k());
+  const setOpen = (v: boolean) => setKeptFlag(k(), v);
   const turns = () => Number(p.ev.turns ?? 0);
   const label = () => `Context compacted · ${clock(p.ev.ts)} · ${turns()} earlier turn${turns() === 1 ? "" : "s"} summarized`;
   return (

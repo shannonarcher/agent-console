@@ -22,6 +22,9 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use crate::config::Config;
 use crate::link::HostLink;
 
+mod previews;
+pub(crate) mod client_tokens;
+
 #[derive(Clone)]
 pub struct AppState {
     pub link: HostLink,
@@ -44,13 +47,18 @@ pub async fn serve(cfg: Config, mut state: AppState) -> anyhow::Result<()> {
     state.link.set_mcp_endpoint(format!("http://{}:{}/mcp", cfg.host, addr.port()), state.mcp_token.to_string());
     let app = Router::new()
         .route("/ws", get(ws_handler))
-        .route("/mcp", post(crate::mcp::handle).get(|| async { StatusCode::METHOD_NOT_ALLOWED }))
         .route("/healthz", get(healthz))
         .route("/hooks/{id}", post(webhook))
         .route("/metrics", get(metrics))
         .route("/admin/shutdown", post(shutdown))
         .fallback_service(ServeDir::new(&cfg.static_dir).append_index_html_on_directories(true))
         .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")))
+        .route("/chat-preview/{id}", previews::route(addr.ip().is_loopback(), addr.port())?)
+        .route("/mcp", post(crate::mcp::handle).get(|| async { StatusCode::METHOD_NOT_ALLOWED })
+            .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))))
+        .route("/admin/mcp-tokens", post(client_tokens::manage)
+            .layer(axum::extract::DefaultBodyLimit::max(1024)))
+        .layer(axum::Extension(client_tokens::Store::new(&cfg.state_dir, addr)))
         .with_state(state.clone());
 
     if cfg.watch_static {
@@ -65,7 +73,7 @@ pub async fn serve(cfg: Config, mut state: AppState) -> anyhow::Result<()> {
         state.engines.join(", "),
         state.link.addr().unwrap_or_default()
     );
-    axum::serve(listener, app)
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
             // Only this process stops; the engine host and its agents keep running.

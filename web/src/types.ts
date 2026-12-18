@@ -40,6 +40,8 @@ export interface TreeNode {
   profile?: Profile | null;
   /** The main bot: the default chat, which delegates work to children. At most one. */
   main?: boolean;
+  /** Codex only: this chat's own permission choice (children follow it); absent: an ancestor's, else the console default. */
+  codex_perms?: "bypass" | "console" | null;
   /** Started by its parent's `delegate`: each finished turn is reported to the parent. */
   delegated?: boolean;
   /** A routine run's short-lived child: the run id. */
@@ -135,6 +137,23 @@ export interface Task {
   closed?: number | null;
   /** The draft PR its agent opened (status "review" while it is open). */
   pr?: TaskPr | null;
+  /** "user": on the user's own list (the Mine view), shared by every agent. */
+  scope?: string | null;
+  /** Due date, YYYY-MM-DD. */
+  due?: string | null;
+}
+
+/** A typed memory fact (src/facts.rs), shared by every agent and harness. */
+export interface Fact {
+  id: string;
+  kind: string;
+  /** "user" or "agent:<id>" */
+  scope: string;
+  text: string;
+  source: { agent: string; engine: string };
+  created: number;
+  updated: number;
+  supersedes?: string | null;
 }
 
 export interface TaskPr {
@@ -282,17 +301,48 @@ export interface NotifySettings {
   needs_you: boolean;
 }
 
+/** The Codex sign-in started from Settings > Engines (agents/codexlogin.rs). */
+export interface QuotaWindow {
+  used: number;
+  minutes: number | null;
+  reset: number | null;
+}
+
+export interface CodexUsage {
+  checkedAt: number;
+  allowed: boolean | null;
+  pools: { label: string; primary: QuotaWindow | null; secondary: QuotaWindow | null }[];
+}
+
+export interface CodexLogin {
+  state: "idle" | "starting" | "waiting" | "done" | "failed" | "cancelled";
+  device?: boolean;
+  url?: string;
+  code?: string;
+  message?: string;
+  finished?: number;
+}
+
+export interface AgentChoice {
+  engine: string;
+  model: string;
+}
+
 export interface ThemeSettings {
   theme: string;
   accent: string | null;
   stripe: boolean;
   /** "New agents" setting: used when a spawn does not name them. */
+  fixed_default?: boolean;
+  last_agent?: AgentChoice | null;
   default_engine?: string;
   default_model?: string;
   default_effort?: string;
   /** Archive children a while after they finish (default on, 10 minutes). */
   auto_archive?: boolean;
   archive_after_min?: number;
+  /** Codex agents run with full bypass unless a chat chooses otherwise (default on). */
+  codex_bypass?: boolean;
 }
 
 /** One transcript event. `kind` selects the renderer; the other fields depend on it. */
@@ -321,10 +371,21 @@ export interface Ev {
 /** A sidebar section (src/sections.rs): top-level agent ids in the user's order. */
 export interface Section { id: string; name: string; collapsed: boolean; agents: string[] }
 /** Sections in order, and the order of the top-level agents in no section. */
-export interface Layout { sections: Section[]; order: string[]; next?: number }
+export interface Layout { sections: Section[]; order: string[]; next?: number; projects?: string[] }
+
+/** Standing doc pinned to an agent (src/standing.rs): notes, links and one-click actions. */
+export interface DocLink { id: string; label: string; url: string }
+export interface DocAction { id: string; label: string; command: string; cwd: string; by: string; trusted: boolean }
+export interface StandingDoc { notes: string; links: DocLink[]; actions: DocAction[]; updated: number }
+/** An action's latest run; `out` is the tail of its output. */
+export interface DocRunState { state: "running" | "exited" | "failed" | "stopped"; started: number; ended?: number | null; code?: number | null; pid?: number | null; out?: string }
+/** The server asks the user to confirm an action before it runs. */
+export interface DocConfirm { node: string; action: string; label: string; command: string; cwd: string; by: string; reason: string | null; changed: boolean }
 
 export type ServerMsg = { s?: number } & (
-  | { type: "hello"; tree: TreeNode[]; engines: EngineInfo[]; cwd: string; theme: ThemeSettings; routines?: Routine[]; tasks?: Task[]; skills?: Skill[]; layout?: Layout; notify?: NotifySettings; health?: EngineHealth[] }
+  | { type: "hello"; tree: TreeNode[]; engines: EngineInfo[]; cwd: string; theme: ThemeSettings; routines?: Routine[]; tasks?: Task[]; skills?: Skill[]; layout?: Layout; notify?: NotifySettings; health?: EngineHealth[]; codex_login?: CodexLogin; codex_usage?: CodexUsage | null; docs?: Record<string, StandingDoc>; doc_runs?: { node: string; action: string; run: DocRunState }[] }
+  | { type: "codex_usage"; usage: CodexUsage | null }
+  | { type: "codex_login"; login: CodexLogin }
   | { type: "health"; engines: EngineHealth[] }
   | { type: "layout"; layout: Layout }
   | { type: "skills"; skills: Skill[] }
@@ -333,13 +394,18 @@ export type ServerMsg = { s?: number } & (
   | { type: "skill"; slug: string; text: string; files: string[]; dir: string }
   | { type: "skill_saved"; slug: string }
   | { type: "tasks"; tasks: Task[] }
+  | { type: "doc"; node: string; doc: StandingDoc }
+  | { type: "doc_run"; node: string; action: string; run: DocRunState; append?: string }
+  | ({ type: "doc_confirm" } & DocConfirm)
   | { type: "routines"; routines: Routine[] }
   | { type: "health"; engines: EngineHealth[] }
   | { type: "memory"; node: string; text: string; path: string }
+  | { type: "facts"; node: string | null; query: string; facts: Fact[]; total: number; kinds: string[] }
+  | { type: "facts_changed"; version: number }
   | { type: "history_hits"; node: string; query: string; hits: SearchHit[] }
   | { type: "routine_secret"; id: string; secret: string; url: string }
   | { type: "routine_runs"; id: string; runs: RoutineRun[] }
-  | { type: "tree"; tree: TreeNode[] }
+  | { type: "tree"; tree: TreeNode[]; last_agent?: AgentChoice | null }
   | { type: "node"; node: TreeNode }
   | { type: "removed"; node: string }
   | { type: "history"; node: string; events: Ev[]; hasMore: boolean; before?: number; after?: number }

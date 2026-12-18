@@ -18,7 +18,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::Manager;
-use crate::context::{self, choose_tail, est_tokens, merge, render_summary, render_tail, tail_events, Compaction, SummaryState};
+use crate::context::{self, Compaction, SummaryState, bounded_tail, choose_tail, est_tokens, merge, render_summary, render_tail};
 use crate::engines::summarize::SummaryJob;
 use crate::engines::Registry;
 use crate::protocol::now_ms;
@@ -146,6 +146,7 @@ impl Manager {
     pub(super) fn compact(&mut self, id: &str, why: &str) -> Result<Value, String> {
         let n = self.need(id)?;
         let window = n.usage.window.max(1);
+        let pressure = self.usage_pct(id) >= self.compact_pct;
         let prev = self.latest_compaction(id);
         let prev_up = prev.as_ref().map(|c| c.up_to_seq).unwrap_or(0);
         let k = prev.as_ref().map(|c| c.n).unwrap_or(0) + 1;
@@ -158,20 +159,23 @@ impl Manager {
             // never re-show what an earlier compaction already summarized
             let tail_from_seq = events.get(i).map(seq_of).unwrap_or_else(|| events.last().map(seq_of).unwrap_or(0) + 1).max(prev.as_ref().map(|c| c.tail_from_seq).unwrap_or(0));
             let slice: Vec<Value> = events.iter().filter(|e| seq_of(e) > prev_up && seq_of(e) < tail_from_seq).cloned().collect();
-            // A summary covers the turns before the verbatim tail. With none there, asking a
-            // model only gets a summary of nothing (describing its own folder). Asked for:
-            // there is nothing to do yet. Over the threshold: the session still restarts on
-            // the tail, with the mechanical summary and no model call.
+            // With no older user turn, rebuild locally instead of asking a model to summarize nothing.
             let nothing_older = !slice.iter().any(|e| e.get("kind").and_then(|k| k.as_str()) == Some("user"));
-            if nothing_older && why == "requested" {
+            // A legacy tail can exceed the entire window with no older user turn.
+            // Allow a local rebuild under pressure, but never compact it repeatedly.
+            if nothing_older && !pressure {
                 let kept = events.iter().filter(|e| seq_of(e) >= tail_from_seq && e.get("kind").and_then(|k| k.as_str()) == Some("user")).count();
-                return Err(format!("{NOTHING_YET}: all {kept} recent {} still kept word for word", if kept == 1 { "turn is" } else { "turns are" }));
+                return Err(format!("{NOTHING_YET}: all {kept} recent {} still in the recent history", if kept == 1 { "turn is" } else { "turns are" }));
             }
             let state = merge(prev.as_ref().map(|c| &c.state), &slice);
             let up_to_seq = prev_up.max(tail_from_seq.saturating_sub(1));
             (state, up_to_seq, tail_from_seq, render_tail(&slice), nothing_older)
         };
-        let mechanical = render_summary(&state, k, up_to_seq);
+        // A projection-only rebuild must not replace a good model summary.
+        let mechanical = match &prev {
+            Some(c) if nothing_older => c.summary.clone(),
+            _ => render_summary(&state, k, up_to_seq),
+        };
         let model = if nothing_older { MECHANICAL.to_string() } else { Registry::summary_model(&n.engine, &n.model, self.compact_model.as_deref()) };
         self.compact_token += 1;
         let token = self.compact_token;
@@ -231,20 +235,21 @@ impl Manager {
         }
         self.apply_compaction(id, ready);
         // messages held back for this compaction go out into the new session
-        if self.store.get(id).map(|n| !n.queue.is_empty()).unwrap_or(false) {
+        if self.store.get(id).is_some_and(|n| !n.queue.is_empty() || n.inbox.iter().any(|i| i["wake"] == true)) {
             self.flush_queue(id);
         }
     }
 
     /// Records the compaction and moves the agent to a new engine session that starts
-    /// from the working context. The verbatim tail runs up to now, so turns that went out
+    /// from the working context. The bounded tail runs up to now, so turns that went out
     /// while the summary was being written are in it.
     fn apply_compaction(&mut self, id: &str, ready: ReadyCompaction) {
         let ReadyCompaction { job, summary, by } = ready;
         let Some(n) = self.store.get(id).cloned() else { return };
-        let tail = render_tail(&tail_events(self.store.all(id), job.tail_from_seq));
+        let tail = bounded_tail(self.store.all(id), job.tail_from_seq, n.usage.window);
         let profile = self.profile_prompt(&n);
-        let wc = context::working_context(Some(&profile), Some(&summary), &tail, self.has_console_tools(&n.engine), false).unwrap_or_default();
+        let (_, profile_in_context) = super::session_prompts(&n.engine, None, profile);
+        let wc = context::working_context(profile_in_context.as_deref(), Some(&summary), &tail, self.has_console_tools(&n.engine), false).unwrap_or_default();
         let usage_after = est_tokens(&wc);
         let c = Compaction {
             ts: now_ms(),
@@ -297,7 +302,7 @@ impl Manager {
     }
 
     pub(super) fn has_console_tools(&self, engine: &str) -> bool {
-        self.mcp.is_some() && (engine == "claude" || engine == "omp")
+        self.mcp.is_some() && (engine == "claude" || engine == "omp" || engine == "codex" || engine == "grok")
     }
 
     /// The compaction number the working context is built from (0: none yet).
@@ -317,10 +322,8 @@ impl Manager {
     }
 
     /// The working context for an engine session (None for an agent without history and
-    /// without a profile to send): the latest compaction's summary and everything after
-    /// its tail start verbatim (less than the compaction threshold, or it would have
-    /// compacted again). Without a compaction yet: a summary built on the fly of whatever
-    /// is older than the last 16 turns, and those turns.
+    /// without a profile to send). Bound the tail again even with a saved cursor:
+    /// old snapshots may already exceed the window, and more events can follow them.
     pub(super) fn working_context_for(&mut self, id: &str, profile: Option<&str>, resumed: bool) -> Option<String> {
         let n = self.store.get(id)?.clone();
         let prev = self.latest_compaction(id);
@@ -343,7 +346,60 @@ impl Manager {
                 (summary, tail_from_seq)
             }
         };
-        let tail = render_tail(&tail_events(events, tail_from_seq));
+        let tail = bounded_tail(events, tail_from_seq, n.usage.window);
         context::working_context(profile, summary.as_deref(), &tail, tools, resumed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn oversized_saved_tail_can_compact_once_without_losing_queued_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::from_env();
+        cfg.state_dir = temp.path().into();
+        cfg.projects_dir = temp.path().into();
+        cfg.compact_pct = 75;
+        let mut m = Manager::new(&cfg, Default::default());
+        let id = "a1";
+        let mut node: crate::protocol::TreeNode = serde_json::from_value(json!({
+            "id": id, "title": "Recovery", "engine": "codex", "model": "test",
+            "effort": "high", "perm_mode": "ask", "queue": ["READY", "keep this too"]
+        })).unwrap();
+        node.usage.context = 521218;
+        node.usage.window = 258400;
+        m.store.add(node);
+        let snapshot = Compaction {
+            ts: 1, up_to_seq: 7096, tail_from_seq: 7097, summary: "previous user goal".into(),
+            usage_before: 525835, usage_after: 521218, n: 33, state: Default::default(), by: "test".into(),
+        };
+        std::fs::write(m.store.compactions_path(id), format!("{}\n", serde_json::to_string(&snapshot).unwrap())).unwrap();
+        let path = m.store.transcript_path(id);
+        let mut original = String::new();
+        for turn in 0..6 {
+            let seq = 7097 + turn * 2;
+            original.push_str(&format!("{}\n", json!({"kind":"user","seq":seq,"text":format!("instruction {turn}")})));
+            original.push_str(&format!("{}\n", json!({"kind":"tool_call","seq":seq+1,"title":"T".repeat(210000),"output":"full result"})));
+        }
+        std::fs::write(&path, &original).unwrap();
+        let wc = m.working_context_for(id, None, true).unwrap();
+        assert!(context::wire_len(&wc) < 300_000);
+        assert_eq!(wc.matches("User: instruction").count(), 6);
+        let result = m.request_compact(id).unwrap();
+        assert_eq!(result["summary_model"], MECHANICAL);
+        // Hold the queue while applying the result, without starting an engine.
+        m.rt.get_mut(id).unwrap().turn = true;
+        let done = m.compact_rx.try_recv().unwrap();
+        m.finish_compact(done);
+        m.rt.get_mut(id).unwrap().turn = false;
+        m.apply_ready_compaction(id);
+        assert_eq!(m.store.get(id).unwrap().queue, ["READY", "keep this too"]);
+        assert!(m.usage_pct(id) < 75);
+        assert!(m.request_compact(id).unwrap_err().starts_with(NOTHING_YET));
+        assert!(m.working_context_for(id, None, false).unwrap().contains("previous user goal"));
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with(&original));
+        assert_eq!(m.store.range(id, 7098, 7098)[0]["title"].as_str().unwrap().len(), 210000);
     }
 }

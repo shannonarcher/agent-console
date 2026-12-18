@@ -1,7 +1,8 @@
 // Settings > Updates: channel, daily auto-update and its time, check now / update now, the
 // running build and what an available update brings. Also the update card in Main's chat.
-import { createSignal, For, Show } from "solid-js";
+import { For, Show } from "solid-js";
 import { send, updateStatus } from "../store";
+import { keptFlag, setKeptFlag } from "../kept";
 import type { Ev } from "../types";
 import { buildLine, cardHeadline, CHANNEL_LABEL, statusText } from "../updates";
 import { Icon } from "./icons";
@@ -77,7 +78,9 @@ export function UpdatesSection() {
 
 /** After an update (or a rollback, or a failed check): a small card in Main's chat. */
 export function UpdateCard(p: { ev: Ev }) {
-  const [open, setOpen] = createSignal(false);
+  const k = "update:" + p.ev.seq;
+  const open = () => keptFlag(k);
+  const setOpen = (v: boolean) => setKeptFlag(k, v);
   const ok = () => p.ev.state === "updated";
   const changes = () => (p.ev.changes as string[] | undefined) ?? [];
   return (

@@ -57,6 +57,10 @@ struct Driver {
     text_buf: String,
     think_buf: String,
     perms: HashMap<String, (Value, Vec<PermOption>)>,
+    /// The console's MCP server as an ACP McpServer (http), given to every session/new, load and
+    /// resume once initialize says the agent takes HTTP MCP servers.
+    console_mcp: Option<Value>,
+    mcp_http: bool,
     /// Open `_x.ai/ask_user_question` requests: console id -> JSON-RPC id.
     asks: HashMap<String, Value>,
 }
@@ -78,7 +82,7 @@ impl Driver {
     }
 
     fn base(&self) -> Value {
-        json!({ "cwd": self.cwd, "mcpServers": [] })
+        json!({ "cwd": self.cwd, "mcpServers": mcp_servers(self.mcp_http, self.console_mcp.as_ref()) })
     }
 
     fn handshake(&mut self) {
@@ -136,6 +140,10 @@ impl Driver {
                 if let Some(e) = error {
                     self.em.emit(EngineEvent::Error { message: format!("grok initialize failed: {e}") });
                     return;
+                }
+                self.mcp_http = result.as_ref().and_then(|r| r.pointer("/agentCapabilities/mcpCapabilities/http")).and_then(|v| v.as_bool()).unwrap_or(false);
+                if self.console_mcp.is_some() && !self.mcp_http {
+                    self.em.emit(EngineEvent::Status { text: "this grok version does not take HTTP MCP servers: console tools are off for this session".into() });
                 }
                 if let Some(sid) = self.resume_id.clone() {
                     let mut p = self.base();
@@ -414,8 +422,31 @@ fn acp_content(u: &Value) -> String {
     parts.join("\n")
 }
 
+/// The console's MCP endpoint as an ACP McpServer: streamable HTTP with the bearer token and the
+/// agent's node id as headers (sent over the agent's stdin, never on its command line).
+pub fn acp_mcp_server(url: &str, token: &str, node: &str) -> Value {
+    json!({
+        "type": "http",
+        "name": "console",
+        "url": url,
+        "headers": [
+            {"name": "Authorization", "value": format!("Bearer {token}")},
+            {"name": "X-Console-Node", "value": node}
+        ]
+    })
+}
+
+/// The mcpServers of a session request: the console's server when the agent takes HTTP ones.
+fn mcp_servers(http: bool, server: Option<&Value>) -> Value {
+    match server {
+        Some(s) if http => json!([s]),
+        _ => json!([]),
+    }
+}
+
 pub fn start(override_bin: Option<&str>, em: Emitter, opts: StartOpts) -> Handle {
     let (tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
+    let console_mcp = opts.console_mcp.as_ref().map(|(u, t)| acp_mcp_server(u, t, &em.node));
     let alive = Arc::new(AtomicBool::new(false));
     let Some(bin) = find_grok(override_bin) else {
         em.emit(EngineEvent::Error { message: "grok CLI not found (set GROK_BIN)".into() });
@@ -482,6 +513,8 @@ pub fn start(override_bin: Option<&str>, em: Emitter, opts: StartOpts) -> Handle
             think_buf: String::new(),
             perms: HashMap::new(),
             asks: HashMap::new(),
+            console_mcp,
+            mcp_http: false,
         };
         d.handshake();
         loop {
@@ -505,4 +538,24 @@ pub fn start(override_bin: Option<&str>, em: Emitter, opts: StartOpts) -> Handle
     });
 
     Handle::new(tx, alive, pid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn console_mcp_server_for_acp() {
+        let s = acp_mcp_server("http://127.0.0.1:4810/mcp", "tok", "a7");
+        assert_eq!(s["type"], "http");
+        assert_eq!(s["name"], "console");
+        assert_eq!(s["url"], "http://127.0.0.1:4810/mcp");
+        let h = s["headers"].as_array().unwrap();
+        assert!(h.iter().any(|x| x["name"] == "Authorization" && x["value"] == "Bearer tok"));
+        assert!(h.iter().any(|x| x["name"] == "X-Console-Node" && x["value"] == "a7"));
+        // only when initialize said the agent takes HTTP MCP servers
+        assert_eq!(mcp_servers(true, Some(&s)).as_array().unwrap().len(), 1);
+        assert_eq!(mcp_servers(false, Some(&s)), json!([]));
+        assert_eq!(mcp_servers(true, None), json!([]));
+    }
 }

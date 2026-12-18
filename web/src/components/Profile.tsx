@@ -2,7 +2,7 @@
 // notes file (memory). The rail also has the agent's routines and the shared skills
 // library. All of it is edited in the right rail; the New dialog can set the profile at spawn.
 import { createEffect, createSignal, For, on, Show } from "solid-js";
-import { current, memory, node, send, tree, userName } from "../store";
+import { current, facts, factsVersion, memory, node, send, tree, userName } from "../store";
 import type { Avatar, Profile, TreeNode } from "../types";
 import { Icon, stripeColor } from "./icons";
 import { RoutinesTab } from "./Routines";
@@ -214,7 +214,99 @@ function MemoryTab(p: { n: TreeNode }) {
       <p class="hint" title={memory[p.n.id]?.path}>
         In the agent's system prompt, and sent again with its next message whenever it changes (by you or by the agent). A top-level agent's memory is shared with every agent below it.
       </p>
+      <FactsSection n={p.n} />
     </div>
+  );
+}
+
+const KIND_LABEL: Record<string, string> = { user_profile: "About you", behavior: "Behavior", person: "Person", workstream: "Workstream", note: "Note" };
+
+/** Typed memory facts: the user's (every agent and harness sees them) and this agent's own. */
+function FactsSection(p: { n: TreeNode }) {
+  const [query, setQuery] = createSignal("");
+  const [kind, setKind] = createSignal("behavior");
+  const [scope, setScope] = createSignal("user");
+  const [editing, setEditing] = createSignal<string | null>(null);
+  let text!: HTMLInputElement;
+  let timer = 0;
+  const load = () => send({ op: "facts_list", node: p.n.id, query: query() });
+  // on open, on another agent, and whenever any agent or harness changes a fact
+  createEffect(on([() => p.n.id, factsVersion], load));
+  const list = () => {
+    const f = facts();
+    return f && f.node === p.n.id ? f.list : [];
+  };
+  const save = () => {
+    const t = text.value.trim();
+    if (!t) return;
+    send({ op: "fact_save", node: p.n.id, id: editing() ?? undefined, kind: kind(), scope: scope(), text: t });
+    text.value = "";
+    setEditing(null);
+  };
+  return (
+    <section class="facts" id="facts" aria-label="Memory facts">
+      <div class="facts-head">
+        <span class="lbl">Facts</span>
+        <span class="hint">{`${facts()?.total ?? 0} saved, shared by every agent and harness`}</span>
+      </div>
+      <input
+        type="search"
+        id="facts-search"
+        placeholder="Search facts"
+        aria-label="Search facts"
+        onInput={(e) => {
+          setQuery(e.currentTarget.value);
+          clearTimeout(timer);
+          timer = window.setTimeout(load, 150);
+        }}
+      />
+      <ul class="fact-list" id="fact-list">
+        <For each={list()} fallback={<li class="none">{query() ? "No facts match." : "No facts yet. Agents save them with memory_remember, or add one below."}</li>}>
+          {(f) => (
+            <li class="fact" data-fact={f.id}>
+              <span class={"fact-kind " + f.kind}>{KIND_LABEL[f.kind] ?? f.kind}</span>
+              <span class="fact-text" title={`${f.id} · ${f.scope === "user" ? "everyone" : "this agent only"} · from ${f.source.engine || "?"}${f.source.agent ? " " + f.source.agent : ""}`}>
+                {f.text}
+              </span>
+              <Show when={f.scope !== "user"}>
+                <span class="fact-scope">own</span>
+              </Show>
+              <button
+                type="button"
+                class="icon-btn"
+                title="Edit"
+                aria-label={`Edit fact ${f.id}`}
+                onClick={() => {
+                  setEditing(f.id);
+                  setKind(f.kind);
+                  setScope(f.scope === "user" ? "user" : "agent");
+                  text.value = f.text;
+                  text.focus();
+                }}
+              >
+                <Icon name="pencil" />
+              </button>
+              <button type="button" class="icon-btn" title="Forget" aria-label={`Forget fact ${f.id}`} onClick={() => send({ op: "fact_forget", node: p.n.id, id: f.id })}>
+                <Icon name="x" />
+              </button>
+            </li>
+          )}
+        </For>
+      </ul>
+      <div class="fact-add">
+        <select id="fact-kind" aria-label="Fact type" value={kind()} onChange={(e) => setKind(e.currentTarget.value)}>
+          <For each={Object.keys(KIND_LABEL)}>{(k) => <option value={k}>{KIND_LABEL[k]}</option>}</For>
+        </select>
+        <select id="fact-scope" aria-label="Who sees it" value={scope()} onChange={(e) => setScope(e.currentTarget.value)}>
+          <option value="user">Everyone</option>
+          <option value="agent">This agent</option>
+        </select>
+        <input id="fact-text" ref={text} placeholder={editing() ? "Edit the fact" : "Add a fact"} aria-label="Fact text" maxLength={1000} onKeyDown={(e) => e.key === "Enter" && save()} />
+        <button type="button" class="btn primary" id="fact-save" onClick={save}>
+          {editing() ? "Save" : "Add"}
+        </button>
+      </div>
+    </section>
   );
 }
 

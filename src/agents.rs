@@ -13,20 +13,26 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::approvals::{decide, describe_tool, infer_kind, Decision, ToolRequest};
 use crate::config::Config;
+use crate::context;
 use crate::engines::{Emitter, EngineEvent, Envelope, Handle, Registry, StartOpts, ToolStatus};
 use crate::metrics::Metrics;
 use crate::protocol::{now_ms, now_ms_f64, ClientOp, ThemeSettings, TreeNode, Usage};
 use crate::store::Store;
 
+mod choice;
 mod cleanup;
+mod codexlogin;
 mod compact;
 mod delegate;
+mod factflow;
 mod prflow;
 mod layout;
 mod profile;
+mod quota;
 mod runs;
 mod skillflow;
 mod spawn;
+mod standingflow;
 mod taskflow;
 mod tools;
 mod updates;
@@ -135,6 +141,8 @@ pub struct Manager {
     reserved: HashSet<String>,
     /// Tasks: one per delegation, plus the ones agents make for their own work (tasks.rs).
     tasks: crate::tasks::Tasks,
+    /// Typed memory facts shared by every agent and harness (facts.rs, agents/factflow.rs).
+    facts: crate::facts::Facts,
     /// Routines (routines.rs, agents/runs.rs), when due ones were last checked, whether the
     /// startup catch-up has run, and when the manager started.
     routines: crate::routines::Routines,
@@ -174,6 +182,10 @@ pub struct Manager {
     /// last round started, and the problems already noted in the main chat.
     health: Vec<crate::health::EngineHealth>,
     health_pending: usize,
+    quota: quota::Cache,
+    /// The Codex sign-in under way or last finished (codexlogin.rs), and how to cancel it.
+    codex_login: Value,
+    codex_login_cancel: Option<oneshot::Sender<()>>,
     health_at: Option<Instant>,
     health_mins: u64,
     health_noted: HashSet<String>,
@@ -207,12 +219,17 @@ pub struct Manager {
     poll_rx: mpsc::UnboundedReceiver<runs::PollDone>,
     polling: std::collections::HashSet<String>,
     compact_token: u64,
+    /// Standing docs pinned to each agent (standing.rs), and their action runs (agents/standingflow.rs).
+    docs: crate::standing::Docs,
+    doc_runs: standingflow::DocRuns,
 }
 
 impl Manager {
     pub fn new(cfg: &Config, agent_count: Arc<AtomicUsize>) -> Manager {
         let store = Store::open(&cfg.state_dir);
-        let theme = store.load_theme();
+        let mut theme = store.load_theme();
+        choice::repair_saved_pairs(&mut theme);
+        let codex_overrides: HashMap<String, String> = store.tree.nodes.iter().filter_map(|n| n.codex_perms.clone().map(|m| (n.id.clone(), m))).collect();
         let (engine_tx, engine_rx) = mpsc::unbounded_channel();
         let (spawn_tx, spawn_rx) = mpsc::unbounded_channel();
         let (compact_tx, compact_rx) = mpsc::unbounded_channel();
@@ -240,6 +257,7 @@ impl Manager {
                 }
                 t
             },
+            facts: crate::facts::Facts::open(&cfg.state_dir),
             routines: crate::routines::Routines::open(&cfg.state_dir),
             routine_check: Instant::now(),
             housekept: Instant::now(),
@@ -264,6 +282,9 @@ impl Manager {
             notified: HashMap::new(),
             health: vec![],
             health_pending: 0,
+            quota: quota::Cache::default(),
+            codex_login: json!({"state": "idle"}),
+            codex_login_cancel: None,
             health_at: None,
             health_mins: cfg.health_check_mins,
             health_noted: std::fs::read_to_string(cfg.state_dir.join("health").join("noted.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
@@ -272,8 +293,15 @@ impl Manager {
                 claude_bin: cfg.claude_bin.clone(),
                 grok_bin: cfg.grok_bin.clone(),
                 omp_bin: cfg.omp_bin.clone(),
+                codex_bin: cfg.codex_bin.clone(),
                 state_dir: cfg.state_dir.clone(),
                 mock_step_ms: cfg.mock_step_ms,
+                codex_policy: {
+                    let p = crate::engines::CodexPolicy::default();
+                    p.set_default(theme.codex_bypass);
+                    p.set_overrides(codex_overrides);
+                    Arc::new(p)
+                },
             },
             theme,
             default_cwd: cfg.default_cwd.clone(),
@@ -300,6 +328,8 @@ impl Manager {
             poll_rx,
             polling: Default::default(),
             compact_token: 0,
+            docs: crate::standing::Docs::open(&cfg.state_dir),
+            doc_runs: Default::default(),
         }
     }
 
@@ -310,6 +340,7 @@ impl Manager {
 
     pub async fn run(mut self, mut rx: mpsc::UnboundedReceiver<ManagerMsg>) {
         let mut tick = tokio::time::interval(Duration::from_millis(50));
+        let mut quota_tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
                 biased;
@@ -383,8 +414,10 @@ impl Manager {
                     }
                     None => { self.shutdown(); return; }
                 },
+                _ = quota_tick.tick() => self.tick_quota(),
                 _ = tick.tick() => {
                     self.store.flush_tree();
+                    self.flush_doc_runs();
                     self.idle_sweep();
                     self.tick_routines();
                     self.tick_health();
@@ -418,6 +451,10 @@ impl Manager {
             "layout": self.store.tree.layout,
             "notify": self.notify.public_json(),
             "health": self.health,
+            "codex_login": self.codex_login,
+            "codex_usage": self.quota.snapshot,
+            "docs": self.docs_json(),
+            "doc_runs": self.doc_runs_json(),
         })
     }
 
@@ -442,10 +479,11 @@ impl Manager {
         }
         self.health_at = Some(Instant::now());
         let dir = self.state_dir.join("health");
-        for engine in ["claude", "grok", "omp"].into_iter().filter(|e| self.registry.has(e)) {
+        for engine in ["claude", "codex", "grok", "omp"].into_iter().filter(|e| self.registry.has(e)) {
             let bin = match engine {
                 "claude" => crate::engines::claude::find_claude(self.registry.claude_bin.as_deref()),
                 "omp" => crate::engines::omp::find_omp(self.registry.omp_bin.as_deref()),
+                "codex" => crate::engines::codex::find_codex(self.registry.codex_bin.as_deref()),
                 _ => crate::engines::grok::find_grok(self.registry.grok_bin.as_deref()),
             };
             self.health_pending += 1;
@@ -525,7 +563,7 @@ impl Manager {
     /// The whole tree; the sidebar layout follows when the change moved, added or removed
     /// a top-level agent.
     fn emit_tree(&mut self) {
-        self.emit(json!({"type": "tree", "tree": self.tree_json()}));
+        self.emit(json!({"type": "tree", "tree": self.tree_json(), "last_agent": self.theme.last_agent}));
         if self.store.normalize_layout() {
             self.emit_layout();
         }
@@ -586,7 +624,7 @@ impl Manager {
                 if main && parent.is_some() {
                     return Err("only a top-level agent can be the main bot".into());
                 }
-                let section = section.filter(|_| parent.is_none() && !main);
+                let section = section.filter(|_| parent.is_none());
                 let reply = spawn::SpawnReply::Ui { client: client.clone(), prompt, main, request_id, section };
                 self.begin_spawn(parent, &engine, model, effort, title, cwd, git_init.unwrap_or(true), mode, None, profile, reply);
             }
@@ -614,6 +652,8 @@ impl Manager {
             op @ (ClientOp::ProfileSave { .. }
             | ClientOp::MemoryGet { .. }
             | ClientOp::MemorySave { .. }) => self.profile_op(client, op)?,
+            op @ (ClientOp::FactsList { .. } | ClientOp::FactSave { .. } | ClientOp::FactForget { .. }) => self.fact_op(client, op)?,
+            ClientOp::TaskAdd { title, due } => self.user_task_add(&title, due.as_deref())?,
             op @ (ClientOp::RoutineSave { .. } | ClientOp::RoutineToggle { .. } | ClientOp::RoutineDelete { .. } | ClientOp::RoutineRun { .. } | ClientOp::RoutineRuns { .. }) => self.routine_op(client, op, request_id)?,
             ClientOp::NodeGet { node } => {
                 let n = self.store.get(&node).ok_or("no such agent")?;
@@ -627,7 +667,9 @@ impl Manager {
             | ClientOp::SectionCollapse { .. }
             | ClientOp::SectionDelete { .. }
             | ClientOp::SectionMove { .. }
+            | ClientOp::ProjectMove { .. }
             | ClientOp::AgentMove { .. }) => self.layout_op(op)?,
+            op @ (ClientOp::DocSave { .. } | ClientOp::DocRun { .. } | ClientOp::DocStop { .. }) => self.doc_op(client, op)?,
             ClientOp::Redirect { node, brief } => {
                 let brief = brief.trim().to_string();
                 if brief.is_empty() {
@@ -681,7 +723,12 @@ impl Manager {
             }
             ClientOp::TaskClose { id } => {
                 let t = self.tasks.get(&id).cloned().ok_or("no such task")?;
-                if crate::tasks::is_live(&t.status) {
+                if t.is_user() {
+                    // the user's own to-do: closing it checks it off
+                    if crate::tasks::is_live(&t.status) {
+                        self.move_task(&id, "done", "checked off by the user");
+                    }
+                } else if crate::tasks::is_live(&t.status) {
                     self.move_task(&id, "stopped", "closed by the user");
                 }
             }
@@ -701,8 +748,14 @@ impl Manager {
                 self.touch(&node);
             }
             ClientOp::Mode { node, mode } => self.set_mode(&node, &mode),
+            ClientOp::CodexPerms { node, mode } => self.set_codex_perms(&node, &mode)?,
             ClientOp::AskRules { node, rules } => self.set_ask_rules(&node, rules)?,
             ClientOp::Model { node, model, effort } => self.set_model(&node, model, effort)?,
+            ClientOp::Engine { node, engine, model, effort } => self.set_engine(&node, &engine, model, effort)?,
+            ClientOp::CodexLogin { device } => self.codex_login_start(device.unwrap_or(false))?,
+            ClientOp::CodexUsageWatch => self.watch_quota(),
+            ClientOp::CodexLoginCancel => self.codex_login_cancel(),
+            ClientOp::CodexLogout => self.codex_logout()?,
             ClientOp::Cwd { node, cwd } => self.set_cwd(&node, &cwd)?,
             ClientOp::Theme { settings } => {
                 if let Some(t) = settings.get("theme").and_then(|v| v.as_str()) {
@@ -714,15 +767,7 @@ impl Manager {
                 if let Some(s) = settings.get("stripe").and_then(|v| v.as_bool()) {
                     self.theme.stripe = s;
                 }
-                if let Some(e) = settings.get("default_engine").and_then(|v| v.as_str()) {
-                    if !self.registry.has(e) {
-                        return Err(format!("unknown engine {e}"));
-                    }
-                    self.theme.default_engine = e.to_string();
-                }
-                if let Some(m) = settings.get("default_model").and_then(|v| v.as_str()).map(str::trim).filter(|m| !m.is_empty()) {
-                    self.theme.default_model = m.to_string();
-                }
+                self.update_agent_defaults(&settings)?;
                 if let Some(e) = settings.get("default_effort").and_then(|v| v.as_str()) {
                     if !["low", "medium", "high"].contains(&e) {
                         return Err(format!("effort must be low, medium or high, not {e}"));
@@ -731,6 +776,10 @@ impl Manager {
                 }
                 if let Some(a) = settings.get("auto_archive").and_then(|v| v.as_bool()) {
                     self.theme.auto_archive = a;
+                }
+                if let Some(b) = settings.get("codex_bypass").and_then(|v| v.as_bool()) {
+                    self.theme.codex_bypass = b;
+                    self.registry.codex_policy.set_default(b);
                 }
                 if let Some(m) = settings.get("archive_after_min").and_then(|v| v.as_u64()) {
                     if m > 24 * 60 {
@@ -752,7 +801,7 @@ impl Manager {
                 if self.health_pending > 0 {
                     return Err("a check is already running".into());
                 }
-                if !["claude", "grok", "omp"].iter().any(|e| self.registry.has(e)) {
+                if !["claude", "codex", "grok", "omp"].iter().any(|e| self.registry.has(e)) {
                     return Err("no engine CLI to check (only the mock engine is on)".into());
                 }
                 self.start_health();
@@ -806,16 +855,18 @@ impl Manager {
         r.generation += 1;
         let generation = r.generation;
         let emitter = Emitter { node: id.to_string(), generation, sink: self.engine_tx.clone() };
-        let (mcp_config, mut system_prompt_append) = match (&self.mcp, n.engine.as_str()) {
+        let (mcp_config, system_prompt_append) = match (&self.mcp, n.engine.as_str()) {
             (Some((url, token)), "claude") => match self.write_mcp_config(id, url, token) {
                 Some(p) => (Some(p), Some(tools::CONSOLE_PROMPT.to_string())),
                 None => (None, None),
             },
             // omp writes the console's MCP server into the agent's own omp folder (omp.rs)
-            (Some(_), "omp") => (None, Some(tools::CONSOLE_PROMPT.to_string())),
+            // so does Codex, through -c overrides (codex.rs)
+            // and grok, as an ACP McpServer in session/new (grok.rs)
+            (Some(_), "omp" | "codex" | "grok") => (None, Some(tools::CONSOLE_PROMPT.to_string())),
             _ => (None, None),
         };
-        let console_mcp = if n.engine == "omp" { self.mcp.clone().map(|(u, t)| (u.to_string(), t.to_string())) } else { None };
+        let console_mcp = if engine_writes_console_mcp(&n.engine) { self.mcp.clone().map(|(u, t)| (u.to_string(), t.to_string())) } else { None };
         // The profile: Claude takes it as a system prompt; other engines get it in the
         // working context. Every session also gets the latest summary and the recent
         // turns: the console's history, never the engine's own session store. A resumed
@@ -837,23 +888,23 @@ impl Manager {
             profile.push_str(&format!("\n\n{catalog}"));
         }
         profile.push_str(&format!("\n\n{memory}"));
-        let resume = resume && n.session_id.is_some();
-        let mut profile_in_context = Some(profile.clone());
-        if n.engine == "claude" || n.engine == "omp" {
-            system_prompt_append = Some(match system_prompt_append {
-                Some(s) => format!("{s}\n\n{profile}"),
-                None => profile,
-            });
-            profile_in_context = None;
-        }
+        // A rejected first turn may already have set context_mark. Discard that
+        // unusable session on restart and rebuild from the intact console history.
+        let resume = resume && n.session_id.is_some()
+            && !(n.engine == "codex" && n.usage.context >= n.usage.window.max(1));
+        let (system_prompt_append, profile_in_context) = session_prompts(&n.engine, system_prompt_append, profile);
         let preamble = if !resume || self.needs_context_on_resume(id) { self.working_context_for(id, profile_in_context.as_deref(), resume) } else { None };
         let k = self.context_n(id);
+        let profile_in_context_was_used = profile_in_context.is_some();
         if let Some(r) = self.rt.get_mut(id) {
             r.ctx_pending = None;
             r.preamble = preamble.map(|p| (p, k));
             r.resumed = resume;
             r.got_init = false;
-            r.memory_seen = Some(memory_hash);
+            // A resumed session that gets no working context and has no system prompt (grok,
+            // mock) still holds the memory it was last given: keep that hash, so memory and facts
+            // that changed while it was ended reach it with its next message.
+            r.memory_seen = if r.preamble.is_none() && resume && profile_in_context_was_used { r.memory_seen.or(Some(memory_hash)) } else { Some(memory_hash) };
             r.profile_seen = Some(profile_hash);
         }
         let handle = self.registry.start(
@@ -867,6 +918,7 @@ impl Manager {
                 system_prompt_append,
                 mcp_config,
                 console_mcp,
+                codex_policy: (n.engine == "codex").then(|| (self.registry.codex_policy.clone(), self.codex_chain(id))),
             },
         );
         let alive = handle.is_alive();
@@ -948,14 +1000,14 @@ impl Manager {
         let text = match fresh {
             Some((block, h)) if r.memory_seen.is_some_and(|seen| seen != h) => {
                 r.memory_seen = Some(h);
-                format!("[memory updated] Your memory changed since you last saw it. It now reads:\n\n{block}\n\n[end of memory]\n\n{text}")
+                context::prepend(&format!("[memory updated] Your memory changed since you last saw it. It now reads:\n\n{block}\n\n[end of memory]"), text)
             }
             _ => text,
         };
         let text = match fresh_profile.map(|p| (profile::text_hash(&p), p)) {
             Some((h, p)) if r.profile_seen.is_some_and(|seen| seen != h) => {
                 r.profile_seen = Some(h);
-                format!("[profile updated] Your profile changed since this session started and replaces the one you were given. It now reads:\n\n{p}\n\n[end of profile]\n\n{text}")
+                context::prepend(&format!("[profile updated] Your profile changed since this session started and replaces the one you were given. It now reads:\n\n{p}\n\n[end of profile]"), text)
             }
             _ => text,
         };
@@ -963,7 +1015,7 @@ impl Manager {
         let preamble = r.preamble.take();
         if let Some(h) = r.handle.as_ref() {
             match &preamble {
-                Some((p, _)) => h.send(format!("{p}\n\n{text}")),
+                Some((p, _)) => h.send(context::prepend(p, text)),
                 None => h.send(text),
             }
         }
@@ -997,7 +1049,15 @@ impl Manager {
     fn flush_queue(&mut self, id: &str) {
         let (shown, inbox) = match self.store.get_mut(id) {
             Some(n) if !n.queue.is_empty() || n.inbox.iter().any(|i| i["wake"] == true) => {
-                let q = std::mem::take(&mut n.queue);
+                // A large backlog must not overflow the turn as one joined prompt.
+                // Drain a complete FIFO prefix. Stop delivers the rest on later turns.
+                let count = if n.engine == "codex" { context::batch_len(&n.queue) } else { n.queue.len() };
+                if count == 0 && !n.queue.is_empty() {
+                    self.record(id, json!({"kind": "error", "text": "The first queued message alone exceeds the Codex input budget. It is still queued. Split it into smaller messages before retrying."}));
+                    self.touch(id);
+                    return;
+                }
+                let q: Vec<_> = n.queue.drain(..count).collect();
                 (if q.is_empty() { None } else { Some(q.join("\n\n")) }, std::mem::take(&mut n.inbox))
             }
             _ => return,
@@ -1019,9 +1079,13 @@ impl Manager {
         }
         let pre = Self::inbox_text(&inbox);
         let text = match &shown {
-            Some(s) if !pre.is_empty() => format!("{pre}\n\nThe user's message:\n{s}"),
+            Some(s) if !pre.is_empty() => {
+                let prefix = format!("{pre}\n\nThe user's message:\n");
+                let room = context::INPUT_BUDGET.saturating_sub(context::wire_len(s));
+                context::excerpt(&prefix, room) + s
+            }
             Some(s) => s.clone(),
-            None => pre,
+            None => context::excerpt(&pre, context::INPUT_BUDGET),
         };
         self.begin_turn(id, shown, text);
     }
@@ -1110,6 +1174,7 @@ impl Manager {
                 }
             }
             self.store.remove(m);
+            self.doc_forget(m);
             self.history.archive(m);
             self.compactions.remove(m);
             self.emit(json!({"type": "removed", "node": m}));
@@ -1129,6 +1194,34 @@ impl Manager {
                 let _ = tx.send(Box::new(move |m: &mut Manager| m.emit(json!({"type": "toast", "level": "info", "text": format!("Deleted: {}", notes.join("; "))}))));
             }
         });
+    }
+
+    /// The node and its ancestors, nearest first.
+    fn codex_chain(&self, id: &str) -> Vec<String> {
+        let mut chain = vec![id.to_string()];
+        let mut cur = self.store.get(id).and_then(|n| n.parent.clone());
+        while let Some(p) = cur {
+            if chain.contains(&p) {
+                break;
+            }
+            cur = self.store.get(&p).and_then(|n| n.parent.clone());
+            chain.push(p);
+        }
+        chain
+    }
+
+    /// A chat's own Codex permission choice: "bypass", "console" or "default".
+    fn set_codex_perms(&mut self, id: &str, mode: &str) -> Result<(), String> {
+        if !["bypass", "console", "default"].contains(&mode) {
+            return Err("Codex permissions must be bypass, console or default".into());
+        }
+        let n = self.store.get_mut(id).ok_or("no such agent")?;
+        n.codex_perms = (mode != "default").then(|| mode.to_string());
+        n.updated = now_ms();
+        self.store.mark_dirty();
+        self.registry.codex_policy.set_overrides(self.store.tree.nodes.iter().filter_map(|n| n.codex_perms.clone().map(|m| (n.id.clone(), m))).collect());
+        self.emit_node(id);
+        Ok(())
     }
 
     fn set_mode(&mut self, id: &str, mode: &str) {
@@ -1183,6 +1276,49 @@ impl Manager {
             cur = n.parent.as_deref().and_then(|p| self.store.get(p));
         }
         out
+    }
+
+    /// Moves an agent to another engine (and model): a fresh engine session in the same chat.
+    /// The console's transcript stays; the new session starts from the working context (the latest
+    /// compaction summary, or a summary built on the fly of what is older than the last turns, and
+    /// those turns), the same path a restart or a compaction uses.
+    fn set_engine(&mut self, id: &str, engine: &str, model: Option<String>, effort: Option<String>) -> Result<(), String> {
+        if !self.registry.has(engine) {
+            return Err(format!("engine {engine} is not enabled"));
+        }
+        let n = self.store.get(id).ok_or("no such agent")?;
+        if n.readonly {
+            return Err("this agent is read-only".into());
+        }
+        if n.engine == engine {
+            return self.set_model(id, model, effort);
+        }
+        if self.rt.get(id).map(|r| r.turn).unwrap_or(false) || self.compaction_pending(id) {
+            return Err("wait for the current turn to finish (or stop it) before switching engines".into());
+        }
+        let from = n.engine.clone();
+        let model = model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| if self.theme.default_engine == engine && !self.theme.default_model.is_empty() { self.theme.default_model.clone() } else { Registry::default_model(engine).to_string() });
+        if let Some(h) = self.rt.get_mut(id).and_then(|r| r.handle.take()) {
+            h.end();
+        }
+        if let Some(n) = self.store.get_mut(id) {
+            n.engine = engine.to_string();
+            n.model = model.clone();
+            if let Some(e) = effort.filter(|e| ["low", "medium", "high"].contains(&e.as_str())) {
+                n.effort = e;
+            }
+            n.session_id = None;
+            n.context_mark = None;
+            n.usage.context = 0;
+        }
+        self.compactions.remove(id);
+        self.record(id, json!({"kind": "status", "text": format!("switched from {} to {} ({model}); the new session starts from a summary of this conversation, on the next message", Registry::label(&from), Registry::label(engine))}));
+        self.touch(id);
+        self.set_status(id, "ended");
+        Ok(())
     }
 
     fn set_model(&mut self, id: &str, model: Option<String>, effort: Option<String>) -> Result<(), String> {
@@ -1653,6 +1789,7 @@ impl Manager {
                 self.cancel_approval(&id, &req_id);
                 self.after_approval_change(&id);
             }
+            EngineEvent::CodexLimitsChanged => self.quota.changed(),
             EngineEvent::Usage { context, window, input, output, cost } => {
                 if let Some(n) = self.store.get_mut(&id) {
                     if let Some(c) = context {
@@ -1730,6 +1867,9 @@ impl Manager {
                 self.record(&id, json!({"kind": "status", "text": text}));
             }
             EngineEvent::Error { message } => {
+                if message.starts_with(crate::engines::codex::LOGIN_ERROR) {
+                    self.codex_check_health(); // the sign-in card at the top of the chat follows the health
+                }
                 self.record(&id, json!({"kind": "error", "text": message}));
             }
             EngineEvent::Exit { code } => {
@@ -1827,6 +1967,7 @@ impl Manager {
             context_mark: None,
             main: false,
             delegated: false,
+            codex_perms: None,
             inbox: vec![],
             routine: None,
             parked: None,
@@ -1896,6 +2037,7 @@ impl Manager {
     /// running after a moment is killed with everything it started, so no engine CLI, MCP
     /// server or tool process outlives the console (START).
     fn shutdown(&mut self) {
+        self.doc_shutdown();
         let mut ending = vec![];
         for (id, r) in self.rt.iter_mut() {
             if let Some(h) = r.handle.take() {
@@ -1945,5 +2087,65 @@ fn clip(s: &str) -> String {
         format!("{}\n... ({} more chars)", &s[..cut], s.len() - cut)
     } else {
         s.to_string()
+    }
+}
+
+/// Engines that are handed the console's MCP endpoint and token and add it themselves: omp
+/// (its own mcp.json), Codex (-c overrides, the token in an environment variable) and grok
+/// (an ACP McpServer in session/new). Claude gets a per-agent --mcp-config file instead.
+pub(crate) fn engine_writes_console_mcp(engine: &str) -> bool {
+    matches!(engine, "omp" | "codex" | "grok")
+}
+
+/// The harness contract for prompts. Engines with a system-prompt slot (claude, omp, codex)
+/// get the console's tool preamble and the profile (memory and facts included) there; the
+/// others (grok, mock) get both in the working context ahead of their first message.
+/// Returns (system prompt, profile for the working context).
+pub(crate) fn session_prompts(engine: &str, console_prompt: Option<String>, profile: String) -> (Option<String>, Option<String>) {
+    let all = match console_prompt {
+        Some(s) => format!("{s}\n\n{profile}"),
+        None => profile,
+    };
+    if matches!(engine, "claude" | "omp" | "codex") {
+        (Some(all), None)
+    } else {
+        (None, Some(all))
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    #[test]
+    fn roadmap_guidance_reaches_every_console_engine() {
+        for engine in ["claude", "omp", "codex", "grok"] {
+            let (sys, ctx) = session_prompts(engine, Some(tools::CONSOLE_PROMPT.into()), String::new());
+            let prompt = sys.or(ctx).unwrap();
+            for rule in ["roadmap", "task_list(scope='tree')", "task_update", "scope='self'", "status='queued'", "personal Mine", "Do not start or delegate"] {
+                assert!(prompt.contains(rule), "{engine} missing {rule}");
+            }
+        }
+    }
+
+    /// Every real engine gets the console's tools, and the memory facts reach each one: in
+    /// the system prompt where it has one, else in the working context.
+    #[test]
+    fn every_engine_gets_tools_and_the_facts_block() {
+        let profile = "Persona: x\n\nYour memory (m.md):\n...\n\nMemory facts (1 saved, ...):\nBehavior rules:\n- [f1] Use bun".to_string();
+        for e in ["claude", "omp", "codex"] {
+            let (sys, ctx) = session_prompts(e, Some("You are running inside Agent Console.".into()), profile.clone());
+            let sys = sys.unwrap();
+            assert!(sys.starts_with("You are running inside Agent Console.") && sys.contains("- [f1] Use bun"), "{e}");
+            assert!(ctx.is_none(), "{e}");
+        }
+        let (sys, ctx) = session_prompts("grok", Some("You are running inside Agent Console.".into()), profile.clone());
+        assert!(sys.is_none());
+        let ctx = ctx.unwrap();
+        assert!(ctx.starts_with("You are running inside Agent Console.") && ctx.contains("- [f1] Use bun"));
+        let (sys, ctx) = session_prompts("mock", None, profile.clone());
+        assert!(sys.is_none() && ctx.unwrap().contains("Memory facts"));
+        assert!(["omp", "codex", "grok"].iter().all(|e| engine_writes_console_mcp(e)));
+        assert!(!engine_writes_console_mcp("claude") && !engine_writes_console_mcp("mock"));
     }
 }

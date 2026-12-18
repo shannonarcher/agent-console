@@ -1,6 +1,6 @@
 // Sidebar sections: create, rename, collapse (persisted), drag into / between / within
 // sections, reorder sections, the agent menu's Move to section, keyboard moves, children
-// staying with their parent, Pinned untouched, deleting a section, and everything surviving
+// staying with their parent, Main placement, deleting a section, and everything surviving
 // a full restart of the console.
 // It removes what it made at the end, so the specs after it see the sidebar as before.
 import { test, expect, type Locator, type Page } from "@playwright/test";
@@ -184,16 +184,20 @@ test("sections: create, rename, collapse persisted, drag and drop, menus, keyboa
   await page.getByRole("menuitem", { name: "Move down" }).click();
   await expect.poll(() => idsIn(page, "Shipping")).toEqual([ids.web, ids.docs]);
 
-  // ---- children and the main bot are not placeable; Pinned is unchanged ----
+  // ---- children stay under their parent, Main can move without losing its role ----
   await sec(page, "Research notes").locator(`.node[data-id="${ids.kid}"]`).click({ button: "right" });
   await expect(page.getByRole("menuitem", { name: "Rename" })).toBeVisible();
   await expect(page.getByRole("menuitem", { name: "Move to section" })).toHaveCount(0);
   await page.keyboard.press("Escape");
   await page.locator("#tree-pinned > .node").first().click({ button: "right" });
-  await expect(page.getByRole("menuitem", { name: "Rename" })).toBeVisible();
-  await expect(page.getByRole("menuitem", { name: "Move to section" })).toHaveCount(0);
+  await page.getByRole("menuitem", { name: "Move to section" }).click();
+  await flyout.getByRole("menuitem", { name: "Shipping" }).click();
+  await expect.poll(() => idsIn(page, "Shipping")).toEqual([ids.web, ids.docs, mainId]);
+  await expect(page.locator("#tree-pinned")).toHaveCount(0);
+  await row(page, mainId).click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "Unset main bot" })).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(mcp("move_to_section", { node: mainId, section: "Shipping" })).rejects.toThrow(/main bot/);
+  await mcp("move_to_section", { node: mainId, section: "none" });
   await expect(mcp("move_to_section", { node: ids.kid, section: "Shipping" })).rejects.toThrow(/children stay under their parent/);
   await expect(page.locator(`#tree-pinned > .node[data-id="${mainId}"]`)).toBeVisible();
   // dragging onto Pinned does nothing
@@ -277,4 +281,41 @@ test("sections: an archived agent leaves the section and comes back on restore; 
   for (const s of await mcp("list_sections", {}).then((l) => l.sections)) await mcp("section_delete", { section: s.id });
   for (const k of ["web", "api", "docs", "perf", "bench"]) await mcp("delete_agent", { node: ids[k] });
   await expect(page.locator("#tree .section")).toHaveCount(0);
+});
+
+test("section + keeps a new main bot in the section across reload and role changes", async ({ page }) => {
+  await page.goto("/");
+  await newSection(page, "Console");
+  await head(page, "Console").click();
+  await expect(head(page, "Console")).toHaveAttribute("aria-expanded", "false");
+  await head(page, "Console").hover();
+  await head(page, "Console").getByRole("button", { name: "New agent in Console" }).click();
+  const dlg = page.locator("#dlg-new");
+  await dlg.locator('[name="title"]').fill("Section main");
+  await dlg.locator('[name="engine"]').selectOption("mock");
+  await dlg.locator("#new-main").check();
+  await dlg.getByRole("button", { name: "Start" }).click();
+  const member = sec(page, "Console").locator(".node", { hasText: "Section main" });
+  await expect(member).toBeVisible();
+  const id = (await member.getAttribute("data-id"))!;
+  await page.reload();
+  await expect(member).toBeVisible();
+  await expect(page.locator(`#tree .node[data-id="${id}"]`)).toHaveCount(1);
+  await member.click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Unset main bot" }).click();
+  await member.click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Make main bot" }).click();
+  await member.click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "Unset main bot" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#tree-pinned")).toHaveCount(0);
+
+  await page.locator(`#tree .node[data-id="${mainId}"]`).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Make main bot" }).click();
+  await expect(page.locator(`#tree-pinned > .node[data-id="${mainId}"]`)).toBeVisible();
+  await member.click({ button: "right" });
+  await page.getByRole("menuitem", { name: /^Delete/ }).click();
+  await page.locator("#confirm-ok").click();
+  await expect(member).toHaveCount(0);
+  await mcp("section_delete", { section: "Console" });
 });

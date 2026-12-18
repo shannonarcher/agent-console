@@ -2,12 +2,16 @@
 // Escape to close and inert background for free).
 import { createSignal, For, Show } from "solid-js";
 import { accentWarn, appliedTheme, engines, expectNewAgent, health, notifySettings, send, setTheme, setUserName, theme, tree, userName } from "../store";
+import { agentChoice } from "../agentChoice";
 import { ago } from "../routines";
 import { swatchColor, THEMES } from "../themes";
 import type { Avatar, EngineInfo } from "../types";
 import { AvatarPicker, rulesOf } from "./Profile";
 import { UpdatesSection } from "./Updates";
 import { Icon } from "./icons";
+import { CodexLoginPanel } from "./CodexLogin";
+import { CodexPermsSetting } from "./CodexPerms";
+import { McpTokens } from "./McpTokens";
 
 const SECTIONS: [string, string][] = [
   ["set-general", "General"],
@@ -15,6 +19,7 @@ const SECTIONS: [string, string][] = [
   ["set-agents", "New agents"],
   ["set-finished", "Finished children"],
   ["set-engines", "Engines"],
+  ["set-mcp", "MCP tokens"],
   ["set-notify", "Notifications"],
   ["set-updates", "Updates"],
 ];
@@ -79,26 +84,16 @@ let newProfile!: HTMLDetailsElement;
 const el = (name: string) => formNew.elements.namedItem(name) as HTMLInputElement;
 const close = (e: MouseEvent) => (e.currentTarget as HTMLElement).closest("dialog")!.close();
 
-/** Every model of the chosen engine, plus the parent's or the saved default if they are custom. */
-const modelOptions = () => {
-  const e = engines().find((x) => x.name === engineName());
+// Snapshot the selection while the dialog is open. Background tree and settings
+// refreshes must not overwrite a pending choice.
+const [modelOptions, setModelOptions] = createSignal<string[]>([]);
+const [modelName, setModelName] = createSignal("");
+function syncEngine(engine?: string) {
   const parent = newParent() ? tree.nodes[newParent()!] : null;
-  const t = theme();
-  return [
-    ...new Set([
-      ...(e?.models ?? []),
-      ...(parent && parent.engine === e?.name && parent.model ? [parent.model] : []),
-      ...(e && e.name === t.default_engine && t.default_model ? [t.default_model] : []),
-    ]),
-  ];
-};
-
-function syncEngine(parentId: string | null) {
-  const e = engines().find((x) => x.name === engineName());
-  const parent = parentId ? tree.nodes[parentId] : null;
-  const t = theme();
-  el("model").value =
-    parent && parent.engine === e?.name ? parent.model : e && e.name === t.default_engine && t.default_model ? t.default_model : e?.defaultModel || "";
+  const choice = agentChoice(engines(), theme(), parent, engine);
+  setEngineName(choice?.engine ?? "");
+  setModelOptions(choice?.models ?? []);
+  setModelName(choice?.model ?? "");
 }
 
 export function openNewDialog(parentId: string | null, section?: { id: string; name: string }) {
@@ -107,14 +102,7 @@ export function openNewDialog(parentId: string | null, section?: { id: string; n
   setNewSection(parent ? null : section?.id ?? null);
   setNewTitle(parent ? `New child of "${parent.title}"` : section ? `New agent in "${section.name}"` : "New agent");
   const t = theme();
-  const preferred =
-    parent?.engine ||
-    engines().find((e) => e.available && e.name === t.default_engine)?.name ||
-    engines().find((e) => e.available && e.name !== "mock")?.name ||
-    "mock";
-  setEngineName(preferred);
-  el("engine").value = preferred;
-  syncEngine(parentId);
+  syncEngine();
   el("title").value = "";
   el("effort").value = t.default_effort || (parent ? "medium" : "low");
   el("mode").value = parent?.perm_mode || "auto";
@@ -140,6 +128,7 @@ export function confirmDialog(title: string, text: string, ok: () => void) {
   dlgConfirm.showModal();
 }
 
+const [settingsOpen, setSettingsOpen] = createSignal(false);
 export function openSettings() {
   setSwatches(swatches() ?? computeSwatches());
   const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim();
@@ -147,6 +136,7 @@ export function openSettings() {
   if (/^#[0-9a-f]{6}$/i.test(accent)) input.value = accent;
   send({ op: "update_get" });
   dlgSettings.showModal();
+  setSettingsOpen(true);
 }
 
 // Swatch colors are read from themes.css once; presets do not change at run time.
@@ -187,7 +177,7 @@ function OmpSettingsPanel(props: { e: EngineInfo }) {
                 ref={inp}
                 class="omp-key"
                 autocomplete="off"
-                placeholder={p.key_set ? "••••••••" : "paste a key"}
+                placeholder={p.key_set ? "Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢" : "paste a key"}
                 onKeyDown={(ev) => ev.key === "Enter" && (ev.preventDefault(), setKey())}
               />
               <button type="button" class="btn small" onClick={setKey}>
@@ -263,7 +253,7 @@ function EngineHealthList() {
                   {(c) => (
                     <span class={"pill " + (c.state === "ok" ? "done" : c.state === "needs_auth" || c.state === "failed" ? "failed" : "")} title={c.status}>
                       {c.name}
-                      {c.state === "ok" ? "" : ` · ${c.status}`}
+                      {c.state === "ok" ? "" : ` Ã‚Â· ${c.status}`}
                     </span>
                   )}
                 </For>
@@ -277,6 +267,9 @@ function EngineHealthList() {
             </Show>
             <Show when={of(e.name)}>
               <div class="hint">{`checked ${ago(of(e.name)!.checked)}`}</div>
+            </Show>
+            <Show when={e.name === "codex" && e.available}>
+              <CodexLoginPanel signedIn={of("codex")?.logged_in === true} />
             </Show>
             <Show when={e.name === "omp" && e.settings}>
               <OmpSettingsPanel e={e} />
@@ -427,19 +420,17 @@ export function Dialogs() {
           </label>
           <div class="row2">
             <label>
-              Engine{" "}
+              Engine (the harness this chat runs on){" "}
               <span class="select">
                 <select
                   name="engine"
                   id="new-engine"
-                  onChange={(e) => {
-                    setEngineName(e.currentTarget.value);
-                    syncEngine(newParent());
-                  }}
+                  required
+                  onChange={(e) => syncEngine(e.currentTarget.value)}
                 >
                   <For each={engines()}>
                     {(e) => (
-                      <option value={e.name}>
+                      <option value={e.name} disabled={!e.available} selected={e.name === engineName()}>
                         {e.label}
                         {e.available ? "" : " (not found)"}
                       </option>
@@ -451,8 +442,8 @@ export function Dialogs() {
             <label>
               Model{" "}
               <span class="select">
-                <select name="model">
-                  <For each={modelOptions()}>{(m) => <option value={m}>{m}</option>}</For>
+                <select name="model" required onChange={(e) => setModelName(e.currentTarget.value)}>
+                  <For each={modelOptions()}>{(m) => <option value={m} selected={m === modelName()}>{m}</option>}</For>
                 </select>
               </span>
             </label>
@@ -541,7 +532,7 @@ export function Dialogs() {
         </form>
       </dialog>
 
-      <dialog id="dlg-settings" class="settings" ref={dlgSettings}>
+      <dialog id="dlg-settings" class="settings" ref={dlgSettings} onClose={() => setSettingsOpen(false)}>
         <form method="dialog" id="form-settings">
           <nav class="set-nav" aria-label="Settings sections">
             <input
@@ -641,32 +632,49 @@ export function Dialogs() {
                 <div id="new-agent-defaults">
                   <label class="set-row">
                     <span class="set-text">
-                      <span class="set-label">Engine</span>
-                      <span class="set-desc">What a new agent runs on unless the New dialog says otherwise.</span>
+                      <span class="set-label">Engine and model</span>
+                      <span class="set-desc">Automatic remembers the last agent you started. Fixed keeps your saved choice even after a one-time change.</span>
                     </span>
                     <span class="select">
-                      <select
-                        id="set-default-engine"
-                        value={theme().default_engine}
-                        onChange={(e) => {
-                          const eng = engines().find((x) => x.name === e.currentTarget.value);
-                          setTheme({ default_engine: e.currentTarget.value, default_model: eng?.defaultModel });
-                        }}
-                      >
-                        <For each={engines()}>{(e) => <option value={e.name} selected={e.name === theme().default_engine}>{e.label}</option>}</For>
+                      <select id="set-default-mode" onChange={(e) => setTheme({ fixed_default: e.currentTarget.value === "fixed" })}>
+                        <option value="auto" selected={!theme().fixed_default}>Automatic (last used)</option>
+                        <option value="fixed" selected={theme().fixed_default}>Fixed</option>
                       </select>
                     </span>
                   </label>
-                  <label class="set-row">
-                    <span class="set-text">
-                      <span class="set-label">Model</span>
-                    </span>
-                    <span class="select">
-                      <select id="set-default-model" onChange={(e) => setTheme({ default_model: e.currentTarget.value })}>
-                        <For each={defaultModels()}>{(m) => <option value={m} selected={m === theme().default_model}>{m}</option>}</For>
-                      </select>
-                    </span>
-                  </label>
+                  <Show when={theme().fixed_default}>
+                    <label class="set-row">
+                      <span class="set-text">
+                        <span class="set-label">Engine</span>
+                        <span class="set-desc">What a new agent runs on unless the New dialog says otherwise.</span>
+                      </span>
+                      <span class="select">
+                        <select
+                          id="set-default-engine"
+                          value={theme().default_engine}
+                          onChange={(e) => {
+                            const eng = engines().find((x) => x.name === e.currentTarget.value);
+                            setTheme({ default_engine: e.currentTarget.value, default_model: eng?.defaultModel });
+                          }}
+                        >
+                          <Show when={!engines().some((e) => e.name === theme().default_engine)}>
+                            <option value={theme().default_engine} selected>{theme().default_engine} (disabled)</option>
+                          </Show>
+                          <For each={engines()}>{(e) => <option value={e.name} selected={e.name === theme().default_engine}>{e.label}{e.available ? "" : " (not found)"}</option>}</For>
+                        </select>
+                      </span>
+                    </label>
+                    <label class="set-row">
+                      <span class="set-text">
+                        <span class="set-label">Model</span>
+                      </span>
+                      <span class="select">
+                        <select id="set-default-model" onChange={(e) => setTheme({ default_model: e.currentTarget.value })}>
+                          <For each={defaultModels()}>{(m) => <option value={m} selected={m === theme().default_model}>{m}</option>}</For>
+                        </select>
+                      </span>
+                    </label>
+                  </Show>
                   <label class="set-row">
                     <span class="set-text">
                       <span class="set-label">Effort</span>
@@ -711,6 +719,11 @@ export function Dialogs() {
               <section class="set-sec" id="set-engines">
                 <h3>Engines</h3>
                 <EngineHealthList />
+                <CodexPermsSetting />
+              </section>
+              <section class="set-sec" id="set-mcp">
+                <h3>MCP tokens</h3>
+                <Show when={settingsOpen()}><McpTokens /></Show>
               </section>
               <section class="set-sec" id="set-notify">
                 <h3>Notifications</h3>
