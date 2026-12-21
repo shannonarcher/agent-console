@@ -6,7 +6,7 @@ import type { Layout } from "./types";
 export const emptyLayout = (): Layout => ({ sections: [], order: [], next: 1 });
 
 /** The section holding an agent: its id, null when it is in no section, undefined when the
- * layout does not know it (the pinned main bot, a child, or an agent the host has not placed yet). */
+ * layout does not know it (a child, or an agent the host has not placed yet). */
 export function sectionOf(l: Layout, id: string): string | null | undefined {
   for (const s of l.sections) if (s.agents.includes(id)) return s.id;
   return l.order.includes(id) ? null : undefined;
@@ -20,11 +20,8 @@ export function listOf(l: Layout, section: string | null): string[] {
 
 /** `ids` sorted by their place in `order`; ids not in it keep their order, after the rest. */
 export function orderBy(ids: string[], order: string[]): string[] {
-  const at = new Map(order.map((id, i) => [id, i]));
-  return ids
-    .map((id, i) => [id, at.get(id) ?? order.length + i] as const)
-    .sort((a, b) => a[1] - b[1])
-    .map(([id]) => id);
+  const remaining = new Set(ids);
+  return order.filter(id => remaining.delete(id)).concat([...remaining]);
 }
 
 export interface AgentMove { op: "agent_move"; node: string; section: string | null; before?: string }

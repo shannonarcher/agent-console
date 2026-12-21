@@ -52,6 +52,12 @@ impl Manager {
             s.push_str("\n\n");
             s.push_str(&facts);
         }
+        // the knowledge of the project this agent works in, and its libraries (cached: no disk)
+        let learned = self.knowledge_block(n);
+        if !learned.is_empty() {
+            s.push_str("\n\n");
+            s.push_str(&learned);
+        }
         let h = text_hash(&s);
         (s, h)
     }
@@ -121,9 +127,14 @@ impl Manager {
         (!paths.is_empty() && paths.iter().all(|p| crate::workdir::inside(&shared, p)) && crate::approvals::hard_deny_reason(&req).is_none()).then_some("shared")
     }
 
-    /// Who the agent is (Claude: --append-system-prompt; other engines: the working context).
+    /// Include the current role in both session instructions and live profile replacements.
     pub(super) fn profile_prompt(&self, n: &TreeNode) -> String {
         let mut s = format!("You are \"{}\", an agent in Agent Console.", n.title);
+        if let Some(role) = super::delegate::coordinator(n) {
+            s = format!("{}\n\n{s}", role.prompt());
+        } else if n.parent.is_none() {
+            s.push_str(" Your current role is a regular agent. Any earlier coordinator delegation defaults no longer apply.");
+        }
         if let Some(b) = &n.profile {
             if !b.persona.trim().is_empty() {
                 s.push_str(&format!("\nPersona: {}", b.persona.trim()));

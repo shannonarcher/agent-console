@@ -39,6 +39,8 @@ pub struct ModelDef {
     pub max_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -88,12 +90,66 @@ impl Provider {
     }
 }
 
-fn model(id: &str, name: &str, ctx: u64, max: u64) -> ModelDef {
-    ModelDef { id: id.into(), name: Some(name.into()), context_window: Some(ctx), max_tokens: Some(max), reasoning: Some(true) }
+// Public language-model metadata only. Never accept provider URLs, credentials or
+// headers from the catalog. A Settings override of "vercel" still wins in full.
+const CATALOG: &str = "gateway-models.json";
+static BUNDLED: std::sync::LazyLock<Vec<ModelDef>> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("gateway-models.json")).expect("bundled Gateway models")
+});
+
+fn gateway_models(bytes: &[u8]) -> Result<Vec<ModelDef>, &'static str> {
+    let body: Value = serde_json::from_slice(bytes).map_err(|_| "Invalid Gateway response")?;
+    let rows = body["data"].as_array().ok_or("Missing Gateway catalog")?;
+    let mut models = BTreeMap::new();
+    for row in rows.iter().filter(|r| r["type"] == "language") {
+        let Some(id) = row["id"].as_str() else { continue };
+        if id.len() > 160 || !id.contains('/') || id.split('/').any(|part| {
+            matches!(part, "" | "." | "..") || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+        }) {
+            continue;
+        }
+        let limit = |k: &str| row[k].as_u64().filter(|n| *n > 0);
+        models.insert(id, ModelDef {
+            id: id.into(),
+            name: row["name"].as_str().filter(|s| s.len() <= 160 && !s.chars().any(char::is_control)).map(String::from),
+            reasoning: row["tags"].as_array().map(|tags| tags.iter().any(|t| t == "reasoning")),
+            vision: row["tags"].as_array().map(|tags| tags.iter().any(|t| t == "vision")),
+            context_window: limit("context_window"),
+            max_tokens: limit("max_tokens"),
+        });
+    }
+    if models.is_empty() {
+        return Err("No language models in Gateway response");
+    }
+    Ok(models.into_values().collect())
+}
+
+/// Run off the manager thread. A failed refresh leaves the last good catalog intact.
+pub async fn refresh_gateway(state_dir: &Path) -> Result<usize, &'static str> {
+    let mut cmd = tokio::process::Command::new("curl");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let output = cmd.args(["-q", "-fsS", "--max-time", "15", "--max-filesize", "8388608", "https://ai-gateway.vercel.sh/v1/models"])
+        .kill_on_drop(true).output().await.map_err(|_| "Could not start curl")?;
+    if !output.status.success() {
+        return Err("Could not reach Vercel AI Gateway");
+    }
+    save_gateway(state_dir, &output.stdout)
+}
+
+fn save_gateway(state_dir: &Path, bytes: &[u8]) -> Result<usize, &'static str> {
+    let models = gateway_models(bytes)?;
+    let d = dir(state_dir);
+    let tmp = d.join("gateway-models.json.tmp");
+    let err = "Could not save Gateway catalog";
+    std::fs::create_dir_all(&d).map_err(|_| err)?;
+    std::fs::write(&tmp, serde_json::to_vec(&models).map_err(|_| err)?).map_err(|_| err)?;
+    std::fs::rename(tmp, d.join(CATALOG)).map_err(|_| err)?;
+    Ok(models.len())
 }
 
 /// The built-in providers: the Vercel AI Gateway.
-pub fn builtin_providers() -> Vec<Provider> {
+fn builtin_providers(models: &[ModelDef]) -> Vec<Provider> {
     vec![Provider {
         id: "vercel".into(),
         label: "Vercel AI Gateway".into(),
@@ -103,13 +159,7 @@ pub fn builtin_providers() -> Vec<Provider> {
         key_env: Some(GATEWAY_KEY_ENV.into()),
         omp_provider: None,
         headers: BTreeMap::new(),
-        models: vec![
-            model("anthropic/claude-sonnet-5.5", "Claude Sonnet 5.5 (AI Gateway)", 1_000_000, 128_000),
-            model("anthropic/claude-opus-5.5", "Claude Opus 5.5 (AI Gateway)", 1_000_000, 128_000),
-            model("anthropic/claude-haiku-5.5", "Claude Haiku 5.5 (AI Gateway)", 1_000_000, 128_000),
-            model("openai/gpt-5.5", "GPT-5.5 (AI Gateway)", 1_000_000, 128_000),
-            model("google/gemini-3.8-flash", "Gemini 3.8 Flash (AI Gateway)", 1_000_000, 65_535),
-        ],
+        models: models.to_vec(),
     }]
 }
 
@@ -131,6 +181,7 @@ pub struct OmpSettings {
 #[derive(Clone, Debug, Default)]
 pub struct OmpConfig {
     pub settings: OmpSettings,
+    catalog: Option<Vec<ModelDef>>,
     /// provider id -> key set in Settings.
     keys: BTreeMap<String, String>,
 }
@@ -153,7 +204,10 @@ impl OmpConfig {
         let d = dir(state_dir);
         let settings = std::fs::read_to_string(d.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let keys = std::fs::read_to_string(d.join("keys.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        OmpConfig { settings, keys }
+        let catalog = std::fs::read(d.join(CATALOG)).ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<ModelDef>>(&bytes).ok())
+            .filter(|models| !models.is_empty());
+        OmpConfig { settings, keys, catalog }
     }
 
     pub fn save(&self, state_dir: &Path) -> std::io::Result<()> {
@@ -172,7 +226,7 @@ impl OmpConfig {
 
     /// Built-in providers, with the ones from Settings added or replacing them by id.
     pub fn providers(&self) -> Vec<Provider> {
-        let mut out = builtin_providers();
+        let mut out = builtin_providers(self.catalog.as_deref().unwrap_or(&BUNDLED));
         for p in &self.settings.providers {
             if p.id.is_empty() || p.id.contains('/') {
                 continue;
@@ -196,8 +250,9 @@ impl OmpConfig {
     /// Every model for the pickers: each provider's models, Settings' extra models, the default.
     pub fn model_names(&self) -> Vec<String> {
         let mut out: Vec<String> = vec![];
+        let mut seen = std::collections::HashSet::new();
         let mut add = |m: String| {
-            if !m.is_empty() && !out.contains(&m) {
+            if !m.is_empty() && seen.insert(m.clone()) {
                 out.push(m);
             }
         };
@@ -216,6 +271,13 @@ impl OmpConfig {
     pub fn resolve(&self, model: &str) -> Resolved {
         let model = model.trim();
         if let Some((pid, rest)) = model.split_once('/') {
+            // Accept the native OMP prefix from MCP callers while preserving an
+            // explicitly configured provider with that name.
+            let pid = if pid == "vercel-ai-gateway" && !self.settings.providers.iter().any(|p| p.id == pid) {
+                "vercel"
+            } else {
+                pid
+            };
             if let Some(p) = self.provider(pid) {
                 return Resolved { omp_model: format!("{}/{rest}", p.omp_id()), model_id: rest.to_string(), provider: Some(p) };
             }
@@ -268,6 +330,7 @@ impl OmpConfig {
             })
             .collect();
         json!({
+            "gateway_catalog": !self.settings.providers.iter().any(|p| p.id == "vercel"),
             "default_model": self.default_model(),
             "models": self.settings.models,
             "providers": providers,
@@ -333,13 +396,15 @@ impl OmpConfig {
                 .models
                 .iter()
                 .map(|m| {
-                    json!({
+                    let mut def = json!({
                         "id": m.id,
                         "name": m.name.clone().unwrap_or_else(|| m.id.clone()),
                         "reasoning": m.reasoning.unwrap_or(true),
                         "contextWindow": m.context_window.unwrap_or(200_000),
                         "maxTokens": m.max_tokens.unwrap_or(32_000),
-                    })
+                    });
+                    if m.vision == Some(true) { def["input"] = json!(["text", "image"]); }
+                    def
                 })
                 .collect();
             // extra models of this provider from Settings, with generic limits
@@ -435,6 +500,36 @@ mod tests {
 
     fn no_env(_: &str) -> Option<String> {
         None
+    }
+
+    #[test]
+    fn gateway_catalog_survives_bad_updates_and_respects_overrides() {
+        let temp = tempfile::tempdir().unwrap();
+        let d = temp.path();
+        let cfg = OmpConfig::load(d);
+        let names = cfg.model_names();
+        for id in ["amazon/ergo-1.0", "google/gemini-4-neon", "google/gemini-4-neon-fast"] {
+            assert!(names.contains(&format!("vercel/{id}")));
+            assert_eq!(cfg.resolve(&format!("vercel/{id}")).omp_model, format!("ac-vercel/{id}"));
+        }
+        let data = br#"{"data":[{"id":"demo/one","type":"language","name":"One","context_window":8192,"max_tokens":512,"tags":["reasoning","vision"],"apiKey":"private"},
+            {"id":"demo/two","type":"image"},{"id":"demo/../bad","type":"language"},{"id":"demo/bad\nline","type":"language"}]}"#;
+        assert_eq!(save_gateway(d, data).unwrap(), 1);
+        assert!(save_gateway(d, br#"{"data":[]}"#).is_err());
+        assert!(save_gateway(d, b"broken").is_err());
+        let mut cfg = OmpConfig::load(d);
+        let yml: Value = serde_json::from_str(&cfg.models_yml()).unwrap();
+        let model = &yml["providers"]["ac-vercel"]["models"][0];
+        assert_eq!(model["id"], "demo/one");
+        assert_eq!(model["contextWindow"], 8192);
+        assert_eq!(model["maxTokens"], 512);
+        assert_eq!(model["reasoning"], true);
+        assert_eq!(model["input"], json!(["text","image"]));
+        assert!(!cfg.models_yml().contains("private"));
+        cfg.apply(&json!({"providers":[{"id":"vercel","base_url":"https://example.com","models":[{"id":"custom"}]}]})).unwrap();
+        assert!(!cfg.model_names().contains(&"vercel/demo/one".into()));
+        assert!(cfg.model_names().contains(&"vercel/custom".into()));
+        assert_eq!(cfg.public_json(no_env)["gateway_catalog"], false);
     }
 
     #[test]

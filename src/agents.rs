@@ -27,8 +27,12 @@ mod delegate;
 mod factflow;
 mod prflow;
 mod layout;
+mod knowledgeflow;
 mod profile;
+mod projects;
 mod quota;
+mod recovery;
+mod queue;
 mod runs;
 mod skillflow;
 mod spawn;
@@ -107,7 +111,9 @@ struct Runtime {
     resumed: bool,
     got_init: bool,
     /// The text of the current turn, to resend if the engine could not resume its session.
-    last_send: Option<String>,
+    last_send: Option<(String, Vec<crate::server::uploads::Image>)>,
+    report_only: bool,
+    unsafe_tools: HashSet<String>,
     /// The current turn was interrupted (by the user or a parent): it does not report up.
     interrupted: bool,
     /// Why the console stopped this routine run's turn (its run is marked failed with it).
@@ -120,6 +126,8 @@ struct Runtime {
     memory_seen: Option<u64>,
     /// Hash of the profile prompt this engine session was given (at start or as an update).
     profile_seen: Option<u64>,
+    /// The role in the live engine's instructions. It can change mid-turn.
+    coordinator_at_start: Option<delegate::Coordinator>,
 }
 
 /// A transcript nobody read or wrote for this long leaves memory (unless its agent runs).
@@ -139,10 +147,15 @@ pub struct Manager {
     spawn_rx: mpsc::UnboundedReceiver<spawn::SpawnDone>,
     /// Folders chosen for in-flight spawns (workdir::key), so two cannot claim one.
     reserved: HashSet<String>,
+    spawning: usize,
     /// Tasks: one per delegation, plus the ones agents make for their own work (tasks.rs).
     tasks: crate::tasks::Tasks,
     /// Typed memory facts shared by every agent and harness (facts.rs, agents/factflow.rs).
     facts: crate::facts::Facts,
+    /// The learning system: project knowledge, libraries, proposals (knowledge.rs, agents/knowledgeflow.rs),
+    /// and where each delegated child stands with its end-of-task write-up.
+    knowledge: crate::knowledge::Knowledge,
+    writeups: HashMap<String, knowledgeflow::Writeup>,
     /// Routines (routines.rs, agents/runs.rs), when due ones were last checked, whether the
     /// startup catch-up has run, and when the manager started.
     routines: crate::routines::Routines,
@@ -183,6 +196,8 @@ pub struct Manager {
     health: Vec<crate::health::EngineHealth>,
     health_pending: usize,
     quota: quota::Cache,
+    agy_quota: quota::Cache,
+    gateway_refresh: bool,
     /// The Codex sign-in under way or last finished (codexlogin.rs), and how to cancel it.
     codex_login: Value,
     codex_login_cancel: Option<oneshot::Sender<()>>,
@@ -192,7 +207,7 @@ pub struct Manager {
     registry: Registry,
     theme: ThemeSettings,
     default_cwd: String,
-    projects_dir: std::path::PathBuf,
+    projects: projects::Projects,
     idle_minutes: u64,
     history_page: usize,
     metrics: Metrics,
@@ -227,6 +242,7 @@ pub struct Manager {
 impl Manager {
     pub fn new(cfg: &Config, agent_count: Arc<AtomicUsize>) -> Manager {
         let store = Store::open(&cfg.state_dir);
+        let upgrading = store.tree.upgrade.is_some();
         let mut theme = store.load_theme();
         choice::repair_saved_pairs(&mut theme);
         let codex_overrides: HashMap<String, String> = store.tree.nodes.iter().filter_map(|n| n.codex_perms.clone().map(|m| (n.id.clone(), m))).collect();
@@ -250,15 +266,18 @@ impl Manager {
             spawn_tx,
             spawn_rx,
             reserved: HashSet::new(),
+            spawning: 0,
             tasks: {
-                let mut t = crate::tasks::Tasks::open(&cfg.state_dir);
+                let mut t = crate::tasks::Tasks::open_for_start(&cfg.state_dir, upgrading);
                 if t.prune(now_ms()) {
                     t.save();
                 }
                 t
             },
             facts: crate::facts::Facts::open(&cfg.state_dir),
-            routines: crate::routines::Routines::open(&cfg.state_dir),
+            knowledge: crate::knowledge::Knowledge::open(&cfg.state_dir),
+            writeups: HashMap::new(),
+            routines: crate::routines::Routines::open_for_start(&cfg.state_dir, upgrading),
             routine_check: Instant::now(),
             housekept: Instant::now(),
             fired_on_user: HashSet::new(),
@@ -283,6 +302,8 @@ impl Manager {
             health: vec![],
             health_pending: 0,
             quota: quota::Cache::default(),
+            agy_quota: quota::Cache::default(),
+            gateway_refresh: false,
             codex_login: json!({"state": "idle"}),
             codex_login_cancel: None,
             health_at: None,
@@ -291,6 +312,7 @@ impl Manager {
             registry: Registry {
                 enabled: cfg.engines.clone(),
                 claude_bin: cfg.claude_bin.clone(),
+                agy: crate::engines::antigravity::Catalog::new(cfg.agy_bin.clone()),
                 grok_bin: cfg.grok_bin.clone(),
                 omp_bin: cfg.omp_bin.clone(),
                 codex_bin: cfg.codex_bin.clone(),
@@ -305,7 +327,7 @@ impl Manager {
             },
             theme,
             default_cwd: cfg.default_cwd.clone(),
-            projects_dir: cfg.projects_dir.clone(),
+            projects: projects::Projects::load(&cfg.state_dir, cfg.projects_dir.clone()),
             idle_minutes: cfg.idle_minutes,
             history_page: cfg.history_page,
             metrics: Metrics::default(),
@@ -339,26 +361,40 @@ impl Manager {
     }
 
     pub async fn run(mut self, mut rx: mpsc::UnboundedReceiver<ManagerMsg>) {
+        if self.registry.has("antigravity") {
+            self.refresh_agy(None);
+        }
+        // A fresh connection discards broadcasts through its attach sequence. If the
+        // catalog changed after its initial hello, send the updated snapshot directly.
+        let mut awaiting_catalog = HashSet::new();
         let mut tick = tokio::time::interval(Duration::from_millis(50));
         let mut quota_tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
                 biased;
-                Some(env) = self.engine_rx.recv() => {
+                Some(env) = self.engine_rx.recv(), if self.store.tree.upgrade.is_none() => {
                     let t = Instant::now();
                     self.on_engine_event(env);
                     self.metrics.event.add(t.elapsed().as_secs_f64() * 1000.0);
                 }
                 Some(done) = self.spawn_rx.recv() => self.finish_spawn(done),
-                Some(job) = self.job_rx.recv() => job(&mut self),
+                Some(job) = self.job_rx.recv(), if self.store.tree.upgrade.is_none() => job(&mut self),
                 Some(done) = self.compact_rx.recv() => self.finish_compact(done),
-                Some(done) = self.poll_rx.recv() => self.finish_poll(done),
+                Some(done) = self.poll_rx.recv(), if self.store.tree.upgrade.is_none() => self.finish_poll(done),
                 Some(h) = self.health_rx.recv() => self.finish_health(h),
                 msg = rx.recv() => match msg {
                     Some(ManagerMsg::Connect { tx, reply }) => { let _ = reply.send(self.bus.connect(tx)); }
                     Some(ManagerMsg::Disconnect(id)) => self.bus.disconnect(id),
-                    Some(ManagerMsg::Hello(c)) => c.send(&self.hello()),
+                    Some(ManagerMsg::Hello(c)) => {
+                        if self.registry.agy.refreshing {
+                            awaiting_catalog.insert(c.id);
+                        }
+                        c.send(&self.hello());
+                    }
                     Some(ManagerMsg::Attach { client, since }) => {
+                        if awaiting_catalog.remove(&client.id) && since == 0 && !self.registry.agy.refreshing {
+                            client.send(&self.hello());
+                        }
                         if !self.bus.replay(&client, since) {
                             client.resync();
                         }
@@ -384,12 +420,17 @@ impl Manager {
                     Some(ManagerMsg::McpEndpoint { url, token }) => {
                         let first = self.mcp.is_none();
                         self.mcp = Some((url, token));
-                        if first {
+                        if first && self.store.tree.upgrade.is_none() {
+                            self.recover_work();
                             self.deliver_waiting_reports();
                         }
                     }
                     Some(ManagerMsg::Mcp { caller, tool, args, reply }) => {
-                        if tool == "spawn_agent" {
+                        if self.store.tree.upgrade.is_some() {
+                            let _ = reply.send(Err("Upgrade in progress".into()));
+                        } else if tool == "set_projects_dir" {
+                            self.set_projects_dir(caller.as_deref(), args, reply);
+                        } else if tool == "spawn_agent" {
                             // answered when the new agent's folder is ready
                             self.mcp_spawn(caller.as_deref(), &args, reply);
                         } else if tool == "delegate" {
@@ -414,18 +455,23 @@ impl Manager {
                     }
                     None => { self.shutdown(); return; }
                 },
-                _ = quota_tick.tick() => self.tick_quota(),
+                _ = quota_tick.tick(), if self.store.tree.upgrade.is_none() => self.tick_quota(),
                 _ = tick.tick() => {
+                    if self.store.tree.upgrade.is_some() {
+                        self.tick_recovery();
+                        continue;
+                    }
                     self.store.flush_tree();
                     self.flush_doc_runs();
                     self.idle_sweep();
                     self.tick_routines();
+                    self.tick_knowledge();
                     self.tick_health();
                     self.tick_prs();
-                    self.tick_updates();
                     self.tick_cleanup();
                     self.housekeep();
                     self.tick_health();
+                    self.tick_updates();
                 }
             }
         }
@@ -439,10 +485,12 @@ impl Manager {
     fn hello(&self) -> Value {
         json!({
             "type": "hello",
+            "upgrade": self.update_json(),
             "tree": self.tree_json(),
             "theme": self.theme,
             "engines": self.registry.infos(),
             "cwd": self.default_cwd,
+            "projects": self.projects.info(),
             "routines": self.routines_json(),
             "tasks": self.tasks_json(),
             "notify": self.notify.public_json(),
@@ -453,6 +501,7 @@ impl Manager {
             "health": self.health,
             "codex_login": self.codex_login,
             "codex_usage": self.quota.snapshot,
+            "antigravity_usage": self.agy_quota.snapshot,
             "docs": self.docs_json(),
             "doc_runs": self.doc_runs_json(),
         })
@@ -468,16 +517,19 @@ impl Manager {
             Some(t) => t.elapsed() >= Duration::from_secs(self.health_mins * 60),
         };
         if due {
-            self.start_health();
+            self.start_health(self.health_at.is_some());
         }
     }
 
     /// Checks every enabled engine CLI off the actor; each result arrives on its own.
-    fn start_health(&mut self) {
+    fn start_health(&mut self, refresh_models: bool) {
         if self.health_pending > 0 {
             return;
         }
         self.health_at = Some(Instant::now());
+        if refresh_models && self.registry.has("antigravity") && !self.registry.agy.refreshing {
+            self.refresh_agy(None);
+        }
         let dir = self.state_dir.join("health");
         for engine in ["claude", "codex", "grok", "omp"].into_iter().filter(|e| self.registry.has(e)) {
             let bin = match engine {
@@ -492,6 +544,27 @@ impl Manager {
                 let _ = tx.send(crate::health::check(engine, bin, dir).await);
             });
         }
+    }
+
+    // Keep the CLI off the manager loop, even during initial catalog discovery.
+    fn refresh_agy(&mut self, client: Option<Client>) {
+        self.registry.agy.refreshing = true;
+        self.health_pending += 1;
+        let bin = self.registry.agy.bin.clone();
+        let dir = self.state_dir.join("health");
+        let tx = self.job_tx.clone();
+        tokio::spawn(async move {
+            let result = crate::engines::antigravity::discover(&bin, &dir).await;
+            let _ = tx.send(Box::new(move |manager| {
+                let health = manager.registry.agy.finish(result);
+                if let Some(client) = client {
+                    let level = if health.error.is_some() { "error" } else { "info" };
+                    client.send(&json!({"type":"toast", "level":level, "text":health.error.as_ref().or(health.note.as_ref())}));
+                }
+                manager.finish_health(health);
+                manager.emit(manager.hello());
+            }));
+        });
     }
 
     /// A check finished: shown in Settings; anything new that needs a sign-in is noted
@@ -616,8 +689,11 @@ impl Manager {
 
     // ---- client ops ----
     fn on_op(&mut self, client: &Client, op: ClientOp, request_id: Option<Value>) -> Result<(), String> {
+        if self.store.tree.upgrade.is_some() && !matches!(op, ClientOp::Open { .. } | ClientOp::NodeGet { .. } | ClientOp::UpdateGet) {
+            return Err("Upgrade in progress. Wait for the console to reconnect.".into());
+        }
         match op {
-            ClientOp::Spawn { parent, engine, model, effort, title, cwd, mode, prompt, profile, main, git_init, section } => {
+            ClientOp::Spawn { workspace, parent, engine, model, effort, title, cwd, mode, prompt, profile, main, git_init, section } => {
                 if let Some(p) = &profile {
                     Self::valid_profile(p)?;
                 }
@@ -625,7 +701,10 @@ impl Manager {
                     return Err("only a top-level agent can be the main bot".into());
                 }
                 let section = section.filter(|_| parent.is_none());
-                let reply = spawn::SpawnReply::Ui { client: client.clone(), prompt, main, request_id, section };
+                if let Some(s) = &section && !self.store.tree.layout.section(s).is_some_and(|s| s.workspace == workspace) {
+                    return Err("Project unavailable in this workspace".into());
+                }
+                let reply = spawn::SpawnReply::Ui { workspace, client: client.clone(), prompt, main, request_id, section };
                 self.begin_spawn(parent, &engine, model, effort, title, cwd, git_init.unwrap_or(true), mode, None, profile, reply);
             }
             ClientOp::HistorySearch { node, query } => {
@@ -653,20 +732,30 @@ impl Manager {
             | ClientOp::MemoryGet { .. }
             | ClientOp::MemorySave { .. }) => self.profile_op(client, op)?,
             op @ (ClientOp::FactsList { .. } | ClientOp::FactSave { .. } | ClientOp::FactForget { .. }) => self.fact_op(client, op)?,
-            ClientOp::TaskAdd { title, due } => self.user_task_add(&title, due.as_deref())?,
+            op @ (ClientOp::KnowledgeGet { .. }
+            | ClientOp::ProposalDecide { .. }
+            | ClientOp::KnowledgeSave { .. }
+            | ClientOp::LibraryDocSave { .. }
+            | ClientOp::LibraryCreate { .. }
+            | ClientOp::LearningSet { .. }
+            | ClientOp::DreamingSet { .. }
+            | ClientOp::DreamNow { .. }) => self.knowledge_op(client, op)?,
+            ClientOp::TaskAdd { workspace, title, due } => self.user_task_add(&title, due.as_deref(), workspace)?,
             op @ (ClientOp::RoutineSave { .. } | ClientOp::RoutineToggle { .. } | ClientOp::RoutineDelete { .. } | ClientOp::RoutineRun { .. } | ClientOp::RoutineRuns { .. }) => self.routine_op(client, op, request_id)?,
             ClientOp::NodeGet { node } => {
                 let n = self.store.get(&node).ok_or("no such agent")?;
                 client.send(&json!({"type": "node", "node": node_for_browser(n)}));
             }
             op @ (ClientOp::SkillGet { .. } | ClientOp::SkillSave { .. } | ClientOp::SkillDelete { .. }) => self.skill_op(client, op)?,
-            op @ (ClientOp::UpdateGet | ClientOp::UpdateSettings { .. } | ClientOp::UpdateCheck | ClientOp::UpdateInstall) => self.update_op(client, op)?,
+            op @ (ClientOp::UpdateGet | ClientOp::UpdateSettings { .. } | ClientOp::UpdateCheck | ClientOp::UpdateInstall { .. } | ClientOp::UpdateRestart { .. } | ClientOp::UpdateCancel) => self.update_op(client, op)?,
             op @ (ClientOp::CleanupPreview | ClientOp::CleanupApply { .. } | ClientOp::ArchiveDone { .. }) => self.cleanup_op(client, op)?,
-            op @ (ClientOp::SectionCreate { .. }
+            op @ (ClientOp::WorkspaceMove { .. }
+            | ClientOp::SectionCreate { .. }
             | ClientOp::SectionRename { .. }
             | ClientOp::SectionCollapse { .. }
             | ClientOp::SectionDelete { .. }
             | ClientOp::SectionMove { .. }
+            | ClientOp::ProjectMerge { .. }
             | ClientOp::ProjectMove { .. }
             | ClientOp::AgentMove { .. }) => self.layout_op(op)?,
             op @ (ClientOp::DocSave { .. } | ClientOp::DocRun { .. } | ClientOp::DocStop { .. }) => self.doc_op(client, op)?,
@@ -683,12 +772,11 @@ impl Manager {
             }
             ClientOp::SendNow { node } => self.send_now(&node)?,
             ClientOp::SetMain { node, main } => self.set_main(&node, main)?,
+            ClientOp::QueueAction { node, revision, index, action } => {
+                self.queue_action(&node, Some(&revision), index, action)?;
+            }
             ClientOp::Unqueue { node, index } => {
-                let n = self.store.get_mut(&node).ok_or("no such agent")?;
-                if index < n.queue.len() {
-                    n.queue.remove(index);
-                }
-                self.touch(&node);
+                self.queue_action(&node, None, index, crate::protocol::QueueAction::Remove)?;
             }
             ClientOp::Open { node, before, after, from } => {
                 let t = Instant::now();
@@ -753,7 +841,8 @@ impl Manager {
             ClientOp::Model { node, model, effort } => self.set_model(&node, model, effort)?,
             ClientOp::Engine { node, engine, model, effort } => self.set_engine(&node, &engine, model, effort)?,
             ClientOp::CodexLogin { device } => self.codex_login_start(device.unwrap_or(false))?,
-            ClientOp::CodexUsageWatch => self.watch_quota(),
+            ClientOp::CodexUsageWatch => self.watch_quota("codex"),
+            ClientOp::AntigravityUsageWatch => self.watch_quota("antigravity"),
             ClientOp::CodexLoginCancel => self.codex_login_cancel(),
             ClientOp::CodexLogout => self.codex_logout()?,
             ClientOp::Cwd { node, cwd } => self.set_cwd(&node, &cwd)?,
@@ -801,16 +890,51 @@ impl Manager {
                 if self.health_pending > 0 {
                     return Err("a check is already running".into());
                 }
-                if !["claude", "codex", "grok", "omp"].iter().any(|e| self.registry.has(e)) {
+                if !["claude", "codex", "grok", "omp", "antigravity"].iter().any(|e| self.registry.has(e)) {
                     return Err("no engine CLI to check (only the mock engine is on)".into());
                 }
-                self.start_health();
+                self.start_health(true);
             }
             ClientOp::EngineSettings { engine, settings } => {
+                if engine == "antigravity" {
+                    if !self.registry.has(&engine) || settings["refresh_models"] != true {
+                        return Err("Enable antigravity in ENGINES and request refresh_models".into());
+                    }
+                    if self.registry.agy.refreshing {
+                        return Err("Already refreshing Google Antigravity models".into());
+                    }
+                    self.refresh_agy(Some(client.clone()));
+                    return Ok(());
+                }
                 if engine != "omp" {
                     return Err(format!("{engine} has no settings here"));
                 }
                 let mut cfg = crate::engines::omp_config::OmpConfig::load(&self.state_dir);
+                if settings["refresh_gateway"] == true {
+                    if !self.registry.has("omp") || cfg.settings.providers.iter().any(|p| p.id == "vercel") {
+                        return Err("The built-in Vercel provider is disabled".into());
+                    }
+                    if self.gateway_refresh {
+                        return Err("Already refreshing the Gateway catalog".into());
+                    }
+                    self.gateway_refresh = true;
+                    let (tx, dir, client) = (self.job_tx.clone(), self.state_dir.clone(), client.clone());
+                    client.send(&json!({"type":"toast", "level":"info", "text":"Refreshing Vercel models..."}));
+                    tokio::spawn(async move {
+                        let result = crate::engines::omp_config::refresh_gateway(&dir).await;
+                        let _ = tx.send(Box::new(move |manager| {
+                            manager.gateway_refresh = false;
+                            match result {
+                                Ok(count) => {
+                                    manager.emit(manager.hello());
+                                    client.send(&json!({"type":"toast", "level":"info", "text":format!("Loaded {count} Vercel language models")}));
+                                }
+                                Err(e) => client.send(&json!({"type":"toast", "level":"error", "text":format!("{e}. Kept the previous model list.")})),
+                            }
+                        }));
+                    });
+                    return Ok(());
+                }
                 cfg.apply(&settings)?;
                 cfg.save(&self.state_dir).map_err(|e| format!("could not save the omp settings: {e}"))?;
                 let hello = self.hello();
@@ -818,7 +942,7 @@ impl Manager {
                 if settings.get("key").is_some() {
                     // the key decides whether omp is ready: check again now
                     if self.health_pending == 0 {
-                        self.start_health();
+                        self.start_health(true);
                     }
                 }
             }
@@ -829,12 +953,12 @@ impl Manager {
                 self.notify("test", "Agent Console".into(), "Notifications are working.".into(), None);
                 client.send(&json!({"type": "toast", "level": "info", "text": "test notification sent"}));
             }
-            ClientOp::EndIdle => {
-                let ids: Vec<String> = self
-                    .rt
-                    .iter()
-                    .filter(|(_, r)| r.handle.as_ref().map(|h| h.is_alive()).unwrap_or(false) && !r.turn)
-                    .map(|(id, _)| id.clone())
+            ClientOp::EndIdle { workspace } => {
+                let ids: Vec<String> = self.store.tree.nodes.iter()
+                    .filter(|n| n.workspace == workspace && self.rt.get(&n.id).is_some_and(|r| {
+                        !r.turn && r.handle.as_ref().is_some_and(|h| h.is_alive())
+                    }))
+                    .map(|n| n.id.clone())
                     .collect();
                 for id in &ids {
                     self.end(id, "ended (idle sweep)");
@@ -848,6 +972,10 @@ impl Manager {
 
     fn start(&mut self, id: &str, resume: bool) {
         let Some(n) = self.store.get(id).cloned() else { return };
+        if let Err(message) = self.registry.validate_agy(&n.engine, Some(&n.model), Some(&n.effort)) {
+            self.record(id, json!({"kind":"error","text":message}));
+            return;
+        }
         let r = self.rt.entry(id.to_string()).or_default();
         if r.handle.as_ref().map(|h| h.is_alive()).unwrap_or(false) {
             return;
@@ -862,21 +990,17 @@ impl Manager {
             },
             // omp writes the console's MCP server into the agent's own omp folder (omp.rs)
             // so does Codex, through -c overrides (codex.rs)
-            // and grok, as an ACP McpServer in session/new (grok.rs)
-            (Some(_), "omp" | "codex" | "grok") => (None, Some(tools::CONSOLE_PROMPT.to_string())),
+            // and ACP engines via session/new or resume
+            (Some(_), "omp" | "codex" | "grok" | "antigravity") => (None, Some(tools::CONSOLE_PROMPT.to_string())),
             _ => (None, None),
         };
         let console_mcp = if engine_writes_console_mcp(&n.engine) { self.mcp.clone().map(|(u, t)| (u.to_string(), t.to_string())) } else { None };
-        // The profile: Claude takes it as a system prompt; other engines get it in the
-        // working context. Every session also gets the latest summary and the recent
-        // turns: the console's history, never the engine's own session store. A resumed
+        // Engines without a system prompt receive their profile in the working context.
+        // Every session also gets the latest summary and recent turns from Console. A resumed
         // session gets them unless it was already given this compaction's working context.
         let (memory, memory_hash) = self.memory_block(&n);
         let mut profile = self.profile_prompt(&n);
         let profile_hash = profile::text_hash(&profile);
-        if n.main {
-            profile = format!("{}\n\n{profile}", delegate::MAIN_PROMPT);
-        }
         if let Some(c) = self.child_prompt(&n) {
             profile.push_str(&format!("\n\n{c}"));
         }
@@ -906,6 +1030,7 @@ impl Manager {
             // that changed while it was ended reach it with its next message.
             r.memory_seen = if r.preamble.is_none() && resume && profile_in_context_was_used { r.memory_seen.or(Some(memory_hash)) } else { Some(memory_hash) };
             r.profile_seen = Some(profile_hash);
+            r.coordinator_at_start = delegate::coordinator(&n);
         }
         let handle = self.registry.start(
             &n.engine,
@@ -934,11 +1059,21 @@ impl Manager {
         if n.readonly {
             return Err("subagent nodes are read-only".into());
         }
+        self.registry.validate_agy(&n.engine, Some(&n.model), Some(&n.effort))?;
+        let held = self.held(id);
+        self.release_hold(id);
         if self.rt.get(id).map(|r| r.turn).unwrap_or(false) || self.held_for_compaction(id) {
             // Queue, never cancel: goes out as one prompt when the turn ends (or, near the
             // end of the window, when the compaction under way is applied).
             if let Some(m) = self.store.get_mut(id) {
                 m.queue.push(text);
+                m.queue_changed();
+            }
+            self.store.tree.recovery.entry(id.into()).or_insert(crate::protocol::Recovery::Queued { attempts: 0 });
+            if let Err(e) = self.save_work(id) {
+                *self.store.get_mut(id).unwrap() = n;
+                if held { self.hold_work(id); }
+                return Err(e);
             }
             self.touch(id);
             return Ok(());
@@ -950,8 +1085,17 @@ impl Manager {
         // through the queue, so notes waiting in the inbox go out with it
         if let Some(m) = self.store.get_mut(id) {
             m.queue.push(text);
+            m.queue_changed();
         }
-        self.flush_queue(id);
+        if let Err(e) = self.try_flush_queue(id) {
+            // The caller still owns a rejected message (including any upload).
+            let m = self.store.get_mut(id).unwrap();
+            m.queue.pop();
+            m.queue_changed();
+            if held || self.held(id) { self.hold_work(id); }
+            self.touch(id);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -961,10 +1105,12 @@ impl Manager {
 
     /// Starts a turn: `shown` is recorded as the user's message (None for a turn that only
     /// carries child reports, which are in the log already); `text` goes to the engine.
-    fn begin_turn(&mut self, id: &str, shown: Option<String>, text: String) {
+    fn begin_turn(&mut self, id: &str, shown: Option<String>, text: String) -> Result<(), String> {
         {
             let r = self.rt.entry(id.to_string()).or_default();
             r.turn = true;
+            r.report_only = shown.is_none();
+            r.unsafe_tools.clear();
             r.interrupted = false;
             r.user_stop = false;
             r.live_index += 1;
@@ -972,31 +1118,53 @@ impl Manager {
             r.first_token_seen = false;
             r.first_frame_seen = false;
         }
-        let message = shown.clone();
-        if let Some(t) = shown {
-            self.record(id, json!({"kind": "user", "text": t}));
+        let message = shown;
+        let row = message.as_ref().map(|t| self.store.append_prepare(id, json!({"kind":"user", "text":t})));
+        if let Some(n) = self.store.get_mut(id) {
+            n.usage.turns += 1;
+        }
+        let mut images = Vec::new();
+        if let Some(t) = &message && let Some(n) = self.store.get_mut(id) {
+            n.queued_images.retain(|img| {
+                if !img.in_message(t) { return true; }
+                if images.len() < 8 { images.push(img.clone()); }
+                n.queue.iter().any(|s| img.in_message(s))
+            });
+        }
+        let turn = crate::protocol::UpgradeTurn { images: images.clone(), report: message.is_none().then(|| text.clone()) };
+        let saved = self.checkpoint_turn(id, row.clone(), turn).and_then(|_| {
+            self.dispatch(id, text, images).then_some(()).ok_or_else(|| "Engine disconnected before delivery.".to_string())
+        });
+        if let Err(e) = saved {
+            self.rt.get_mut(id).unwrap().turn = false;
+            if row.is_some() { self.store.discard_prepared(id); }
+            self.store.get_mut(id).unwrap().usage.turns -= 1;
+            self.record(id, json!({"kind":"error","text":e}));
+            return Err(e);
+        }
+        if let Some(row) = row {
+            self.store.append_commit(id, &row);
+            self.history.put(id, &row);
+            self.emit(json!({"type":"event","node":id,"event":row}));
         }
         self.set_status(id, "working");
         self.emit(json!({"type": "turn", "node": id, "state": "start"}));
         self.task_turn_started(id);
-        if let Some(n) = self.store.get_mut(id) {
-            n.usage.turns += 1;
-        }
-        self.dispatch(id, text);
         self.arm_idle(id);
         if let Some(t) = message {
             self.routine_message(id, "user", &t);
         }
+        Ok(())
     }
 
     /// Hands the text to the engine, behind the working context on a new session's first message.
-    fn dispatch(&mut self, id: &str, text: String) {
+    fn dispatch(&mut self, id: &str, text: String, images: Vec<crate::server::uploads::Image>) -> bool {
         // Memory is live: a session whose memory changed since it was given it hears the new text.
         let fresh = self.store.get(id).cloned().map(|n| self.memory_block(&n));
         // So is the profile (persona, instructions, rules): a change saved while the process
         // is alive reaches it with the next message, not only at the next start.
         let fresh_profile = self.store.get(id).map(|n| self.profile_prompt(n));
-        let Some(r) = self.rt.get_mut(id) else { return };
+        let Some(r) = self.rt.get_mut(id) else { return false };
         let text = match fresh {
             Some((block, h)) if r.memory_seen.is_some_and(|seen| seen != h) => {
                 r.memory_seen = Some(h);
@@ -1011,24 +1179,33 @@ impl Manager {
             }
             _ => text,
         };
-        r.last_send = Some(text.clone());
+        r.last_send = Some((text.clone(), images.clone()));
         let preamble = r.preamble.take();
         if let Some(h) = r.handle.as_ref() {
-            match &preamble {
-                Some((p, _)) => h.send(context::prepend(p, text)),
-                None => h.send(text),
-            }
-        }
+            let prompt = match (&preamble, r.coordinator_at_start) {
+                (Some((p, _)), _) => context::prepend(p, text),
+                // A fresh working context already accompanies the full role. On
+                // subsequent requests keep the default visible without classifying
+                // user text or adding generated guidance to reports or history.
+                (None, Some(role)) if !r.report_only => {
+                    let reminder = context::working_context(Some(&role.reminder()), None, "", false, false).unwrap();
+                    context::prepend(&reminder, text)
+                }
+                _ => text,
+            };
+            if !h.send_with_images(prompt, images) { return false; }
+        } else { return false; }
         // The session now holds this working context: mark it once the engine has named it.
         if let Some((_, k)) = preamble {
             if r.got_init {
                 if let Some(n) = self.store.get_mut(id) {
-                    n.context_mark = n.session_id.as_ref().map(|s| format!("{s}#{k}"));
+                    n.context_mark = n.session_id.as_ref().map(|s| compact::context_mark(s, k, &n.engine, r.coordinator_at_start));
                 }
             } else {
                 r.ctx_pending = Some(k);
             }
         }
+        true
     }
 
     fn send_now(&mut self, id: &str) -> Result<(), String> {
@@ -1036,47 +1213,61 @@ impl Manager {
         if n.queue.is_empty() {
             return Ok(());
         }
-        if self.rt.get(id).map(|r| r.turn).unwrap_or(false) {
-            self.interrupt(id); // the queued text goes out when the interrupted turn stops
-            return Ok(());
+        if self.rt.get(id).is_some_and(|r| r.turn) {
+            return self.queue_action(id, None, 0, crate::protocol::QueueAction::StartQueue);
         }
-        self.flush_queue(id);
-        Ok(())
+        self.release_hold(id);
+        self.try_flush_queue(id)
     }
 
     /// Sends what is waiting as one turn: child reports and notes first, then the user's
     /// queued messages. Notes alone wait for the next message; a report starts a turn.
     fn flush_queue(&mut self, id: &str) {
-        let (shown, inbox) = match self.store.get_mut(id) {
-            Some(n) if !n.queue.is_empty() || n.inbox.iter().any(|i| i["wake"] == true) => {
-                // A large backlog must not overflow the turn as one joined prompt.
-                // Drain a complete FIFO prefix. Stop delivers the rest on later turns.
-                let count = if n.engine == "codex" { context::batch_len(&n.queue) } else { n.queue.len() };
-                if count == 0 && !n.queue.is_empty() {
-                    self.record(id, json!({"kind": "error", "text": "The first queued message alone exceeds the Codex input budget. It is still queued. Split it into smaller messages before retrying."}));
-                    self.touch(id);
-                    return;
-                }
-                let q: Vec<_> = n.queue.drain(..count).collect();
-                (if q.is_empty() { None } else { Some(q.join("\n\n")) }, std::mem::take(&mut n.inbox))
-            }
-            _ => return,
-        };
+        // Background deliveries have no requester. Errors are recorded in the chat.
+        let _ = self.try_flush_queue(id);
+    }
+
+    fn try_flush_queue(&mut self, id: &str) -> Result<(), String> {
+        if self.held(id) || self.rt.get(id).is_some_and(|r| r.turn) { return Ok(()); }
+        let Some(n) = self.store.get(id) else { return Ok(()) };
+        if n.queue.is_empty() && !n.inbox.iter().any(|i| i["wake"] == true) { return Ok(()); }
+        let batch = if n.queue_solo > 0 && !n.queue.is_empty() { &n.queue[..1] } else { &n.queue[..] };
+        let count = if n.engine == "codex" { context::batch_len(batch) } else { batch.len() };
+        if count == 0 && !n.queue.is_empty() {
+            self.record(id, json!({"kind": "error", "text": "The first queued message alone exceeds the Codex input budget. It is still queued. Split it into smaller messages before retrying."}));
+            self.touch(id);
+            return Ok(());
+        }
+        // A promotion or demotion during a turn must reach even an already queued
+        // message. Refresh the engine here, after the old turn has finished.
+        if let Some(r) = self.rt.get_mut(id)
+            && self.store.get(id).and_then(delegate::coordinator) != r.coordinator_at_start
+            && let Some(h) = r.handle.take()
+        {
+            h.end();
+        }
         if !self.alive(id) {
             if let Err(e) = self.claim_folder(id) {
-                if let Some(n) = self.store.get_mut(id) {
-                    n.inbox = inbox;
-                    if let Some(s) = shown {
-                        n.queue.insert(0, s);
-                    }
-                }
                 self.record(id, json!({"kind": "error", "text": format!("could not start to deliver messages: {e}")}));
                 self.touch(id);
-                return;
+                return Err(e);
             }
             let has_session = self.store.get(id).and_then(|n| n.session_id.clone()).is_some();
             self.start(id, has_session);
         }
+        if !self.alive(id) {
+            self.record(id, json!({"kind":"error", "text":"The engine could not start."}));
+            return Err("The engine could not start.".into());
+        }
+        // Leave the durable queue intact until startup succeeds. The checkpoint below
+        // atomically replaces the dispatched prefix with its active turn.
+        let n = self.store.get_mut(id).unwrap();
+        let q: Vec<_> = n.queue.drain(..count).collect();
+        let solo = n.queue_solo;
+        n.queue_solo = solo.saturating_sub(count);
+        if count > 0 { n.queue_changed(); }
+        let shown = (!q.is_empty()).then(|| q.join("\n\n"));
+        let inbox = if solo == 0 { std::mem::take(&mut n.inbox) } else { vec![] };
         let pre = Self::inbox_text(&inbox);
         let text = match &shown {
             Some(s) if !pre.is_empty() => {
@@ -1087,19 +1278,32 @@ impl Manager {
             Some(s) => s.clone(),
             None => context::excerpt(&pre, context::INPUT_BUDGET),
         };
-        self.begin_turn(id, shown, text);
+        let images = self.store.get(id).unwrap().queued_images.clone();
+        if let Err(e) = self.begin_turn(id, shown, text) {
+            let n = self.store.get_mut(id).unwrap();
+            n.queue.splice(..0, q);
+            n.queue_solo = solo;
+            n.queued_images = images;
+            if solo == 0 { n.inbox = inbox; }
+            self.hold_work(id);
+            self.touch(id);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn end(&mut self, id: &str, reason: &str) {
         if self.store.get(id).is_none() {
             return;
         }
+        if self.store.tree.recovery.contains_key(id) { self.hold_work(id); }
         let (was_turn, pending): (bool, Vec<String>) = {
             let r = self.rt.entry(id.to_string()).or_default();
             r.idle_deadline = None;
             if let Some(h) = r.handle.take() {
                 h.end();
             }
+            r.generation += 1;
             let was_turn = std::mem::replace(&mut r.turn, false);
             (was_turn, r.approvals.keys().cloned().collect())
         };
@@ -1120,13 +1324,14 @@ impl Manager {
         if n.readonly {
             return Ok(());
         }
+        self.registry.validate_agy(&n.engine, Some(&n.model), Some(&n.effort))?;
         if !self.alive(id) {
             self.claim_folder(id)?;
         }
+        self.release_hold(id);
         self.start(id, n.session_id.is_some());
         self.record(id, json!({"kind": "status", "text": if n.session_id.is_some() { "resumed" } else { "started" }}));
-        self.flush_queue(id);
-        Ok(())
+        self.try_flush_queue(id)
     }
 
     fn archive(&mut self, id: &str, archived: bool) {
@@ -1151,6 +1356,7 @@ impl Manager {
                 self.unpark(m);
             }
         }
+        self.store.flush_tree();
         self.emit_tree();
     }
 
@@ -1182,6 +1388,7 @@ impl Manager {
                 self.emit_routines();
             }
         }
+        self.store.flush_tree();
         self.agent_count.store(self.store.tree.nodes.len(), Ordering::Relaxed);
         self.emit_tree();
         if folders.is_empty() {
@@ -1290,6 +1497,7 @@ impl Manager {
         if n.readonly {
             return Err("this agent is read-only".into());
         }
+        self.registry.validate_agy(engine, model.as_deref(), effort.as_deref())?;
         if n.engine == engine {
             return self.set_model(id, model, effort);
         }
@@ -1307,7 +1515,9 @@ impl Manager {
         if let Some(n) = self.store.get_mut(id) {
             n.engine = engine.to_string();
             n.model = model.clone();
-            if let Some(e) = effort.filter(|e| ["low", "medium", "high"].contains(&e.as_str())) {
+            if engine == "antigravity" {
+                n.effort.clear();
+            } else if let Some(e) = effort.filter(|e| ["low", "medium", "high"].contains(&e.as_str())) {
                 n.effort = e;
             }
             n.session_id = None;
@@ -1323,13 +1533,20 @@ impl Manager {
 
     fn set_model(&mut self, id: &str, model: Option<String>, effort: Option<String>) -> Result<(), String> {
         let n = self.store.get_mut(id).ok_or("no such agent")?;
+        self.registry.validate_agy(&n.engine, model.as_deref(), effort.as_deref())?;
+        if n.engine == "antigravity" {
+            if self.rt.get(id).is_some_and(|r| r.turn) {
+                return Err("Wait for the current turn before changing Google Antigravity models".into());
+            }
+            n.effort.clear();
+        }
         if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
             n.model = m.trim().to_string();
         }
         if let Some(e) = effort.filter(|e| ["low", "medium", "high"].contains(&e.as_str())) {
             n.effort = e;
         }
-        let label = format!("{}@{}", n.model, n.effort);
+        let label = if n.effort.is_empty() { n.model.clone() } else { format!("{}@{}", n.model, n.effort) };
         self.touch(id);
         // Takes effect on the next start: end an idle process so the next message restarts with the new settings.
         let in_turn = self.rt.get(id).map(|r| r.turn).unwrap_or(false);
@@ -1357,6 +1574,7 @@ impl Manager {
     /// (claude --resume keeps the conversation across folders).
     fn claim_folder(&mut self, id: &str) -> Result<(), String> {
         let n = self.store.get(id).ok_or("no such agent")?.clone();
+        self.registry.validate_agy(&n.engine, Some(&n.model), Some(&n.effort))?;
         // a workspace folder (holding repos, not one) has no checkout to fight over
         if n.branch.is_none() && crate::workdir::is_workspace(&n.cwd) {
             return Ok(());
@@ -1376,7 +1594,7 @@ impl Manager {
         if n.own_folder {
             return Err(format!("{} is in use by {} ({}); end or archive that agent first", n.cwd, owner.1, owner.0));
         }
-        let wd = crate::workdir::worktree(&n.cwd, id, &n.title)
+        let wd = crate::workdir::worktree(self.projects.path(), &n.cwd, id, &n.title)
             .map_err(|e| format!("{} is in use by {} ({}) and a worktree could not be made: {e}", n.cwd, owner.1, owner.0))?;
         let text = format!("moved to its own worktree {} (branch {}): {} was in use by {}", wd.cwd, wd.branch.clone().unwrap_or_default(), n.cwd, owner.1);
         if let Some(m) = self.store.get_mut(id) {
@@ -1507,6 +1725,7 @@ impl Manager {
     }
 
     fn after_approval_change(&mut self, id: &str) {
+        self.refresh_block(id);
         let (empty, turn) = self.rt.get(id).map(|r| (r.approvals.is_empty(), r.turn)).unwrap_or((true, false));
         if empty && turn {
             self.set_status(id, "working");
@@ -1619,13 +1838,13 @@ impl Manager {
             EngineEvent::Init { session_id, .. } => {
                 let pending = self.rt.get_mut(&id).and_then(|r| {
                     r.got_init = true;
-                    r.ctx_pending.take()
+                    r.ctx_pending.take().map(|k| (k, r.coordinator_at_start))
                 });
                 let changed = match self.store.get_mut(&id) {
                     Some(n) => {
                         let old = n.session_id.replace(session_id.clone());
                         match (pending, &old) {
-                            (Some(k), _) => n.context_mark = Some(format!("{session_id}#{k}")),
+                            (Some((k, role)), _) => n.context_mark = Some(compact::context_mark(&session_id, k, &n.engine, role)),
                             // a resumed session under a new id still holds what the old one was given
                             (None, Some(o)) if *o != session_id => {
                                 if let Some(k) = n.context_mark.as_deref().and_then(|m| m.strip_prefix(&format!("{o}#"))).map(String::from) {
@@ -1639,6 +1858,9 @@ impl Manager {
                     _ => false,
                 };
                 if changed {
+                    if self.store.tree.recovery.contains_key(&id) {
+                        let _ = self.save_work(&id);
+                    }
                     self.touch(&id);
                 }
             }
@@ -1657,7 +1879,15 @@ impl Manager {
             }
             EngineEvent::Text { text, parent } => {
                 let node = target(self.rt.get(&id).unwrap(), &parent);
-                self.record(&node, json!({"kind": "text", "text": text}));
+                let mut event = json!({"kind":"text"});
+                if text.contains("![") && let Some(n) = self.store.get(&id) {
+                    let shots = crate::screenshots::scan(&self.state_dir, &n.cwd, &text);
+                    if !shots.is_empty() {
+                        event["screenshots"] = Value::Array(shots);
+                    }
+                }
+                event["text"] = Value::String(text);
+                self.record(&node, event);
                 self.rt.get_mut(&id).unwrap().live_index += 1;
                 self.note_first_frame(&id);
             }
@@ -1670,6 +1900,10 @@ impl Manager {
             EngineEvent::ToolCall { id: tid, name, input, title, tool_kind: hint, parent } => {
                 let kind = infer_kind(&name, hint.as_deref(), &input);
                 let title = title.unwrap_or_else(|| describe_tool(&name, &input));
+                if !matches!(kind, "read" | "search") {
+                    self.rt.get_mut(&id).unwrap().unsafe_tools.insert(tid.clone());
+                    self.block_recovery(&id, true);
+                }
                 let node = target(self.rt.get(&id).unwrap(), &parent);
                 let ev = self.record(
                     &node,
@@ -1697,6 +1931,8 @@ impl Manager {
                     self.update(&node, seq, changes);
                     if matches!(status, Some(ToolStatus::Done) | Some(ToolStatus::Failed)) {
                         self.rt.get_mut(&id).unwrap().tools.remove(&tid);
+                        self.rt.get_mut(&id).unwrap().unsafe_tools.remove(&tid);
+                        self.refresh_block(&id);
                     }
                 }
             }
@@ -1709,6 +1945,8 @@ impl Manager {
                     changes.insert("output".into(), json!(stop.map(String::from).unwrap_or_else(|| clip(&output))));
                     self.update(&node, seq, changes);
                 }
+                self.rt.get_mut(&id).unwrap().unsafe_tools.remove(&tid);
+                self.refresh_block(&id);
                 if let Some(sub) = self.rt.get(&id).and_then(|r| r.subagents.get(&tid).cloned()) {
                     self.record(&sub, json!({"kind": "stop", "reason": if is_error { "failed" } else { "done" }}));
                     self.set_status(&sub, "ended");
@@ -1731,6 +1969,14 @@ impl Manager {
                     Decision::Allow(by) => ("allowed", Some(*by), None),
                     Decision::Ask(reason) => ("pending", None, *reason),
                 };
+                // Some providers request permission without a prior tool row.
+                // No matching result can prove that side effect finished.
+                if !matches!(kind, "read" | "search") && self.rt[&id].unsafe_tools.is_empty() {
+                    self.rt.get_mut(&id).unwrap().unsafe_tools.insert(format!("permission:{req_id}"));
+                }
+                if matches!(d, Decision::Ask(_)) || !self.rt[&id].unsafe_tools.is_empty() {
+                    self.block_recovery(&id, true);
+                }
                 let rule = rule.filter(|_| reason == Some(crate::approvals::ASK_RULE));
                 let ev = self.record(
                     &id,
@@ -1760,6 +2006,7 @@ impl Manager {
                 self.note_first_frame(&id);
             }
             EngineEvent::Question { id: req_id, questions, .. } => {
+                self.block_recovery(&id, true);
                 // Never answered by rules or auto mode: the card waits for the user (or a bot).
                 let title = questions.get(0).and_then(|q| q.get("question")).and_then(|q| q.as_str()).unwrap_or("question").to_string();
                 let ev = self.record(&id, json!({"kind": "question", "id": req_id, "questions": questions, "status": "pending"}));
@@ -1814,11 +2061,20 @@ impl Manager {
                 self.touch(&id);
             }
             EngineEvent::Stop { reason, cost, duration_ms } => {
+                if !self.rt.get(&id).is_some_and(|r| r.turn) { return; }
+                if reason.starts_with("error") && matches!(self.store.tree.recovery.get(&id),
+                    Some(crate::protocol::Recovery::Active { attempts: 1.., .. }))
+                {
+                    self.recovery_failed(&id, "The engine could not complete the continuation.");
+                } else {
+                    self.finish_work(&id);
+                }
                 let stopped = self.rt.get(&id).is_some_and(|r| r.interrupted);
                 let reason = if stopped { "stopped".to_string() } else { reason };
                 let (tools, started) = {
                     let r = self.rt.get_mut(&id).unwrap();
                     r.turn = false;
+                    r.unsafe_tools.clear();
                     r.live_index += 1;
                     (std::mem::take(&mut r.tools), r.turn_started.take())
                 };
@@ -1878,10 +2134,11 @@ impl Manager {
                     r.handle = None;
                     let was_turn = std::mem::replace(&mut r.turn, false);
                     // --resume failed (unknown or expired session): the session id was only a hint
-                    let retry = if was_turn && r.resumed && !r.got_init { r.last_send.take() } else { None };
+                    // ACP negotiation failures must never trigger a second launch with a fresh session.
+                    let retry = if was_turn && !r.interrupted && r.resumed && !r.got_init && !self.store.get(&id).is_some_and(|n| n.engine == "antigravity") { r.last_send.take() } else { None };
                     (was_turn, r.approvals.keys().cloned().collect::<Vec<_>>(), retry)
                 };
-                if let Some(text) = retry.filter(|_| pending.is_empty()) {
+                if let Some((text, images)) = retry.filter(|_| pending.is_empty()) {
                     if let Some(n) = self.store.get_mut(&id) {
                         n.session_id = None;
                     }
@@ -1890,11 +2147,12 @@ impl Manager {
                     if self.alive(&id) {
                         self.rt.get_mut(&id).unwrap().turn = true;
                         self.set_status(&id, "working");
-                        self.dispatch(&id, text);
+                        self.dispatch(&id, text, images);
                         return;
                     }
                 }
                 if was_turn {
+                    self.hold_work(&id);
                     let reason = match code {
                         Some(c) => format!("process exited (code {c})"),
                         None => "process exited".into(),
@@ -1941,6 +2199,7 @@ impl Manager {
             .unwrap_or_else(|| "subagent".into());
         let t = now_ms();
         let s = TreeNode {
+            workspace: parent.workspace,
             id: id.clone(),
             parent: Some(parent.id.clone()),
             title: title.clone(),
@@ -1959,6 +2218,9 @@ impl Manager {
             updated: t,
             usage: Usage { window: parent.usage.window, ..Usage::default() },
             queue: vec![],
+            queue_revision: crate::automation::random_hex(12),
+            queue_solo: 0,
+            queued_images: vec![],
             origin: None,
             project: parent.project.clone(),
             branch: parent.branch.clone(),
@@ -2038,6 +2300,12 @@ impl Manager {
     /// server or tool process outlives the console (START).
     fn shutdown(&mut self) {
         self.doc_shutdown();
+        if self.store.tree.upgrade.is_none() {
+            for state in self.store.tree.recovery.values_mut() {
+                *state = crate::protocol::Recovery::Held;
+            }
+            self.store.mark_dirty();
+        }
         let mut ending = vec![];
         for (id, r) in self.rt.iter_mut() {
             if let Some(h) = r.handle.take() {
@@ -2066,6 +2334,7 @@ fn node_for_browser(n: &TreeNode) -> Value {
     let mut v = json!(n);
     if let Some(o) = v.as_object_mut() {
         o.remove("inbox");
+        o.remove("queued_images");
     }
     v
 }
@@ -2074,7 +2343,7 @@ fn node_for_browser(n: &TreeNode) -> Value {
 fn excerpt(s: &str) -> String {
     let one = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if one.chars().count() > 200 {
-        format!("{}…", one.chars().take(200).collect::<String>())
+        format!("{}Ã¢â‚¬Â¦", one.chars().take(200).collect::<String>())
     } else {
         one
     }
@@ -2091,22 +2360,26 @@ fn clip(s: &str) -> String {
 }
 
 /// Engines that are handed the console's MCP endpoint and token and add it themselves: omp
-/// (its own mcp.json), Codex (-c overrides, the token in an environment variable) and grok
+/// (its own mcp.json), Codex (-c overrides, the token in an environment variable) and the ACP engines
 /// (an ACP McpServer in session/new). Claude gets a per-agent --mcp-config file instead.
 pub(crate) fn engine_writes_console_mcp(engine: &str) -> bool {
-    matches!(engine, "omp" | "codex" | "grok")
+    matches!(engine, "omp" | "codex" | "grok" | "antigravity")
+}
+
+fn has_system_prompt(engine: &str) -> bool {
+    matches!(engine, "claude" | "omp" | "codex")
 }
 
 /// The harness contract for prompts. Engines with a system-prompt slot (claude, omp, codex)
 /// get the console's tool preamble and the profile (memory and facts included) there; the
-/// others (grok, mock) get both in the working context ahead of their first message.
+/// others (grok, antigravity, mock) get both in the working context ahead of their first message.
 /// Returns (system prompt, profile for the working context).
 pub(crate) fn session_prompts(engine: &str, console_prompt: Option<String>, profile: String) -> (Option<String>, Option<String>) {
     let all = match console_prompt {
         Some(s) => format!("{s}\n\n{profile}"),
         None => profile,
     };
-    if matches!(engine, "claude" | "omp" | "codex") {
+    if has_system_prompt(engine) {
         (Some(all), None)
     } else {
         (None, Some(all))
@@ -2116,6 +2389,30 @@ pub(crate) fn session_prompts(engine: &str, console_prompt: Option<String>, prof
 #[cfg(test)]
 mod contract_tests {
     use super::*;
+
+    #[test]
+    fn codex_project_role_uses_developer_instructions_without_replaying_history() {
+        let node = json!({
+            "id":"project", "title":"Codex Main", "parent":null, "main":false,
+            "engine":"codex", "model":"mock", "effort":"", "perm_mode":"auto"
+        });
+        let root: TreeNode = serde_json::from_value(node.clone()).unwrap();
+        let role = delegate::coordinator(&root).unwrap();
+        let (sys, ctx) = session_prompts(&root.engine, Some(tools::CONSOLE_PROMPT.into()), role.prompt());
+        let instructions = sys.unwrap();
+        assert!(instructions.contains("this project's coordinator") && instructions.contains("actionable feedback"));
+        assert!(ctx.is_none());
+        assert_eq!(compact::context_mark("thread", 1, "codex", Some(role)), "thread#1");
+        for (field, value) in [
+            ("parent", json!("parent")), ("routine", json!("run")), ("readonly", json!(true)),
+            ("delegated", json!(true)), ("title", json!("Main")), ("workspace", json!("life_admin")),
+        ] {
+            let mut variant = node.clone();
+            variant[field] = value;
+            let other: TreeNode = serde_json::from_value(variant).unwrap();
+            assert!(delegate::coordinator(&other).is_none(), "{field}");
+        }
+    }
 
     #[test]
     fn roadmap_guidance_reaches_every_console_engine() {
@@ -2145,7 +2442,7 @@ mod contract_tests {
         assert!(ctx.starts_with("You are running inside Agent Console.") && ctx.contains("- [f1] Use bun"));
         let (sys, ctx) = session_prompts("mock", None, profile.clone());
         assert!(sys.is_none() && ctx.unwrap().contains("Memory facts"));
-        assert!(["omp", "codex", "grok"].iter().all(|e| engine_writes_console_mcp(e)));
+        assert!(["omp", "codex", "grok", "antigravity"].iter().all(|e| engine_writes_console_mcp(e)));
         assert!(!engine_writes_console_mcp("claude") && !engine_writes_console_mcp("mock"));
     }
 }

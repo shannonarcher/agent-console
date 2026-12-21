@@ -1,11 +1,12 @@
-import { createSignal, For, onMount, Show } from "solid-js";
-import { current, engineLabel, engines, inTurnOf, modelsOf, node, send, setTheme, toast, turn, view } from "../store";
+import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { connected, upgrading, current, engineLabel, engines, inTurnOf, modelsOf, node, removeForEdit, send, setTheme, toast, turn, view } from "../store";
 import { THEME_ALIASES } from "../themes";
 import type { TreeNode } from "../types";
 import { openNewDialog } from "./Dialogs";
 import { Icon } from "./icons";
 import { Dropdown } from "./Dropdown";
 import { effortItems, engineItems, modelItems } from "../menus";
+import { queueOp, queueRows, type QueueRow } from "../queue";
 import { UserAvatar } from "./Profile";
 
 const COMMANDS: [string, string][] = [
@@ -21,17 +22,29 @@ const COMMANDS: [string, string][] = [
   ["/help", "list commands"],
 ];
 
+function commands(n?: TreeNode) {
+  if (n?.engine !== "antigravity") return COMMANDS;
+  return COMMANDS.filter(([cmd]) => cmd !== "/effort ").map(([cmd, help]): [string, string] =>
+    [cmd, cmd === "/model " ? "exact ID from agy models (includes effort)" : help]);
+}
+
 function runCommand(n: TreeNode, text: string) {
   const [cmd, ...rest] = text.split(/\s+/);
   const arg = rest.join(" ");
   switch (cmd) {
     case "/model": {
+      if (n.engine === "antigravity") {
+        if (!modelsOf(n).includes(arg)) return toast("Choose an exact ID from agy models. Effort is part of the ID.", "error");
+        send({ op: "model", node: n.id, model: arg });
+        break;
+      }
       if (!arg) return toast("usage: /model <model>[@effort]", "error");
       const [model, effort] = arg.split("@");
       send({ op: "model", node: n.id, model, effort: effort || undefined });
       break;
     }
     case "/effort":
+      if (n.engine === "antigravity") return toast("Choose a model ID with the desired effort.", "error");
       if (!["low", "medium", "high"].includes(arg)) return toast("usage: /effort low|medium|high", "error");
       send({ op: "model", node: n.id, effort: arg });
       break;
@@ -58,61 +71,81 @@ function runCommand(n: TreeNode, text: string) {
       setTheme({ theme: THEME_ALIASES[arg] || arg });
       break;
     case "/help":
-      toast(COMMANDS.map(([c]) => c.trim()).join("  "));
+      toast(commands(n).map(([c]) => c.trim()).join("  "));
       break;
     default:
       toast(`unknown command ${cmd}`, "error");
   }
 }
 
-function Queue(p: { input: () => HTMLTextAreaElement; autosize: () => void }) {
+function Queue(p: { edit: (row: QueueRow) => void }) {
   const n = () => node(current());
-  const q = () => n()?.queue ?? [];
+  const rows = () => queueRows(n());
+  const disabled = () => !connected() || upgrading() || n()?.readonly || n()?.archived || uploading();
+  const waiting = () => n()?.status === "waiting";
   return (
-    <div id="queue" class="queue" hidden={!q().length}>
-      <Show when={q().length}>
-        <span class="hint">Queued for the next turn</span>
-        <Show when={turn[n()!.id]}>
-          <span class="hint queue-enter" id="queue-enter-hint">Enter on the empty box sends now</span>
-        </Show>
-        <For each={q()}>
-          {(t, i) => (
-            <span
-              class="chip"
-              data-i={i()}
-              title="Click to edit"
-              onClick={(e) => {
-                const id = n()!.id;
-                if ((e.target as HTMLElement).dataset.x !== undefined) {
-                  send({ op: "unqueue", node: id, index: i() });
-                  return;
-                }
-                const el = p.input();
-                el.value = t;
-                p.autosize();
-                send({ op: "unqueue", node: id, index: i() });
-                el.focus();
-              }}
-            >
-              {t.slice(0, 60) + (t.length > 60 ? "…" : "") + " "}
-              <b data-x={i()} title="Remove">
-                ✕
-              </b>
-            </span>
-          )}
-        </For>
-        <Show when={turn[n()!.id]}>
-          <button class="ghost-btn" id="btn-send-now" onClick={() => send({ op: "send_now", node: n()!.id })}>
-            Send now
+    <div id="queue" class="queue" hidden={!n()?.queue?.length}>
+      <div class="queue-head">
+        <span class="hint">Queued ({n()?.queue?.length})</span>
+        <Show when={turn[n()?.id ?? ""] && n()?.queue?.length}>
+          <span class="hint queue-enter" id="queue-enter-hint">Empty Enter starts the queue</span>
+          <button class="ghost-btn" id="btn-send-now" disabled={disabled() || waiting()}
+            onClick={() => send(queueOp(rows()[0], "start_queue"))}>
+            Interrupt &amp; start queue
           </button>
         </Show>
-      </Show>
+      </div>
+      <For each={rows()}>
+        {(row) => (
+          <div class="chip" role="group" data-i={row.index} aria-label={"Queued message " + (row.index + 1)}>
+            <button class="queue-edit" aria-label={"Edit queued message " + (row.index + 1) + ", " + row.text} title={"Edit queued message\n" + row.text} disabled={disabled()}
+              onClick={() => p.edit(row)}>
+              <Show when={row.solo}><strong>{row.index ? "Solo" : "Next"} &middot; </strong></Show>
+              {row.text}
+            </button>
+            <div class="queue-actions">
+              <Show when={row.revision}>
+                <button class="ghost-btn" disabled={disabled() || (row.solo && !row.index)}
+                  title="Send alone after this turn" onClick={() => send(queueOp(row, "next"))}>Send next</button>
+                <button class="ghost-btn" disabled={disabled() || waiting()}
+                  title="Interrupt this turn and send only this message"
+                  onClick={() => send(queueOp(row, "now"))}>Send this now</button>
+                <button class="ghost-btn" aria-label="Move up" title="Move up" disabled={disabled() || !row.up}
+                  onClick={() => send(queueOp(row, "up"))}>&#8593;</button>
+                <button class="ghost-btn" aria-label="Move down" title="Move down" disabled={disabled() || !row.down}
+                  onClick={() => send(queueOp(row, "down"))}>&#8595;</button>
+              </Show>
+              <button class="ghost-btn" aria-label="Remove" title="Remove" disabled={disabled()}
+                onClick={() => send(queueOp(row, "remove"))}>&#215;</button>
+            </div>
+          </div>
+        )}
+      </For>
     </div>
   );
 }
 
 // The composer and the status bar share the draft state: Send lives in the status bar.
 const [hasText, setHasText] = createSignal(false);
+const [byChat, setByChat] = createSignal<Record<string, File[]>>({});
+const [sending, setSending] = createSignal<Record<string, boolean>>({});
+const files = () => byChat()[current() ?? ""] ?? [];
+const uploading = () => !!sending()[current() ?? ""];
+const hasDraft = () => hasText() || !!files().length;
+const MiB = 1024 * 1024;
+
+function FileChip(p: { file: File; remove: () => void }) {
+  const url = /^image\/(png|jpeg|webp|gif)$/.test(p.file.type) ? URL.createObjectURL(p.file) : "";
+  onCleanup(() => { if (url) URL.revokeObjectURL(url); });
+  return (
+    <span class="file-chip" title={p.file.name}>
+      <Show when={url} fallback={<Icon name="file" />}><img src={url} alt="" /></Show>
+      <span>{p.file.name}</span>
+      <button type="button" class="icon-btn" aria-label={"Remove " + p.file.name} disabled={uploading()} onClick={p.remove}><Icon name="x" /></button>
+    </span>
+  );
+}
+
 let submitDraft: () => void = () => {};
 
 /** Delta's composer: a blank line at the end of the document, the user's avatar in the
@@ -139,11 +172,92 @@ export function Composer() {
     autosize();
   };
 
+  let picker!: HTMLInputElement;
+  const drafts = new Map<string, string>();
+  let last: string | null = null;
+  createEffect(() => {
+    const id = current();
+    if (last && last !== id) {
+      if (input.value) drafts.set(last, input.value);
+      else drafts.delete(last);
+      input.value = "";
+    }
+    if (id) input.value = drafts.get(id) ?? input.value;
+    last = id;
+    setMenu(null);
+    autosize();
+  });
+
+  function editQueued(row: QueueRow) {
+    const id = row.node;
+    if (id !== current() || !connected() || uploading() || upgrading()) return;
+    if (input.value || files().length) return toast("Finish your draft before editing a queued message.");
+    const restore = (ok: boolean) => {
+      setSending(prev => ({ ...prev, [id]: false }));
+      if (!ok) return;
+      if (current() !== id) drafts.set(id, row.text);
+      else {
+        input.value = row.text;
+        autosize();
+        input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+      }
+    };
+    const op = queueOp(row, "remove");
+    if (row.revision) {
+      setSending(prev => ({ ...prev, [id]: true }));
+      removeForEdit(op, restore);
+    } else {
+      send(op);
+      restore(true);
+    }
+  }
+
+  function addFiles(incoming: FileList | null) {
+    const id = current();
+    if (!id || ro() || uploading() || !incoming?.length) return;
+    const next = files().concat(Array.from(incoming));
+    if (next.some(f => f.size > 8 * MiB)) return toast("Each file must be 8 MiB or smaller.", "error");
+    if (next.length > 8 || next.reduce((sum, f) => sum + f.size, 0) > 16 * MiB)
+      return toast("Attach up to 8 files and 16 MiB per message.", "error");
+    setByChat(prev => ({ ...prev, [id]: next }));
+    setMenu(null);
+    input.focus();
+  }
+
+  async function sendFiles(id: string, text: string, selected: File[]) {
+    setSending(prev => ({ ...prev, [id]: true }));
+    setMenu(null);
+    try {
+      const meta = { node: id, text, files: selected.map(({ name, size }) => ({ name, size })) };
+      const response = await fetch("/chat-upload", {
+        method: "POST", headers: { "x-console-upload": "1" },
+        body: new Blob([JSON.stringify(meta) + "\n", ...selected], { type: "application/octet-stream" }),
+      });
+      if (!response.ok) throw new Error(response.status === 413 ? "Message and files are too large." : (await response.text()).slice(0, 180));
+      const delivery = await response.json();
+      if (!delivery.sent) throw new Error("Upload was not acknowledged.");
+      if (delivery.path_only) toast("Files sent by path. This host can’t attach images directly.");
+      setByChat(prev => ({ ...prev, [id]: [] }));
+      drafts.delete(id);
+      if (current() === id) {
+        input.value = "";
+        autosize();
+      }
+    } catch (err) {
+      toast("Could not confirm file delivery. " + (err instanceof Error ? err.message : "Check the connection."), "error");
+    } finally {
+      setSending(prev => ({ ...prev, [id]: false }));
+      if (current() === id) input.focus();
+    }
+  }
+
   function updateSlash() {
+    if (files().length) return setMenu(null);
     const v = input.value;
     if (!v.startsWith("/") || v.includes("\n") || v.includes(" ")) return setMenu(null);
     const word = v.split(" ")[0];
-    const list = COMMANDS.filter(([c]) => c.trim().startsWith(word));
+    const list = commands(n()).filter(([c]) => c.trim().startsWith(word));
     if (!list.length) return setMenu(null);
     setSel(0);
     setMenu(list);
@@ -158,8 +272,12 @@ export function Composer() {
 
   function submit() {
     const x = n();
-    if (!x || x.readonly) return;
+    if (!x || x.readonly || uploading() || !connected() || upgrading()) return;
     const text = input.value.trim();
+    if (files().length) {
+      void sendFiles(x.id, text, files());
+      return;
+    }
     if (!text) return;
     input.value = "";
     autosize();
@@ -172,8 +290,15 @@ export function Composer() {
   onMount(autosize);
 
   return (
-    <footer id="composer">
-      <Queue input={() => input} autosize={autosize} />
+    <footer id="composer"
+      onDragOver={(e) => { if (e.dataTransfer?.types.includes("Files")) e.preventDefault(); }}
+      onDrop={(e) => {
+        if (!e.dataTransfer?.files.length) return;
+        e.preventDefault();
+        addFiles(e.dataTransfer.files);
+      }}
+    >
+      <Queue edit={editQueued} />
       <div id="slash-menu" class="slash-menu" hidden={!menu()}>
         <For each={menu() ?? []}>
           {([c, d], i) => (
@@ -188,8 +313,31 @@ export function Composer() {
         <span class="gutter composer-gutter">
           <UserAvatar />
         </span>
+        <Show when={files().length}>
+          <div class="file-chips" aria-label="Attachments">
+            <For each={files()}>{(file, index) => (
+              <FileChip file={file} remove={() => {
+                const id = current()!;
+                setByChat(prev => ({ ...prev, [id]: prev[id].filter((_, i) => i !== index()) }));
+                input.focus();
+              }} />
+            )}</For>
+            <Show when={uploading()}><span role="status">Sending files...</span></Show>
+          </div>
+        </Show>
+        <input type="file" multiple hidden ref={picker} onChange={(e) => {
+          addFiles(e.currentTarget.files);
+          e.currentTarget.value = "";
+        }} />
+        <button type="button" class="icon-btn attach-files" title="Attach files or images (8 MiB each, 16 MiB total)" aria-label="Attach files or images"
+          disabled={ro() || uploading()} onClick={() => picker.click()}><Icon name="plus" /></button>
         <textarea
           id="input"
+          onPaste={(e) => {
+            if (!e.clipboardData?.files.length) return;
+            e.preventDefault();
+            addFiles(e.clipboardData.files);
+          }}
           ref={input}
           rows={1}
           placeholder={
@@ -198,7 +346,7 @@ export function Composer() {
               : `Message ${n()?.title ?? "the agent"}…  / for commands, Shift+Enter for a new line`
           }
           aria-label="Message"
-          disabled={ro()}
+          disabled={ro() || uploading()}
           onInput={() => {
             autosize();
             updateSlash();
@@ -227,8 +375,8 @@ export function Composer() {
               // (the second Enter after queueing a message during a turn).
               if (e.isComposing || e.keyCode === 229) return;
               const x = n();
-              if (!input.value.trim() && x && !x.readonly && (x.queue?.length ?? 0) > 0 && turn[x.id]) {
-                send({ op: "send_now", node: x.id });
+              if (!files().length && !input.value.trim() && x && !x.readonly && (x.queue?.length ?? 0) > 0 && turn[x.id]) {
+                if (x.status !== "waiting") send(queueOp(queueRows(x)[0], "start_queue"));
                 return;
               }
               submit();
@@ -238,12 +386,9 @@ export function Composer() {
               // (the same as clicking that queued chip).
               const x = n();
               const q = x?.queue ?? [];
-              if (x && !x.readonly && input.value === "" && input.selectionStart === 0 && input.selectionEnd === 0 && q.length) {
+              if (!files().length && x && !x.readonly && input.value === "" && input.selectionStart === 0 && input.selectionEnd === 0 && q.length) {
                 e.preventDefault();
-                input.value = q[q.length - 1];
-                autosize();
-                send({ op: "unqueue", node: x.id, index: q.length - 1 });
-                input.setSelectionRange(input.value.length, input.value.length);
+                editQueued(queueRows(x)[q.length - 1]);
               }
             }
           }}
@@ -271,7 +416,7 @@ export function StatusBar() {
     const u = usage();
     return u.window ? Math.min(100, (u.context / u.window) * 100) : 0;
   };
-  const stopping = () => inTurn() && !hasText() && !ro();
+  const stopping = () => inTurn() && !hasDraft() && !ro();
   return (
     <footer id="statusbar" class="statusbar">
       <span class="sb-item sb-project" title={(n()?.cwd ?? "") + (n()?.project ? `\nworktree of ${n()!.project}` : "")}>
@@ -305,21 +450,23 @@ export function StatusBar() {
       >
         <Icon name={n()?.perm_mode === "auto" ? "zap" : "shield"} />
       </button>
-            <Dropdown
-        id="sb-effort"
-        variant="bar"
-        right
-        title="Effort"
-        disabled={ro()}
-        items={effortItems(n()?.effort ?? "")}
-        onPick={(v) => send({ op: "model", node: current(), effort: v })}
-        label={
-          <>
-            <Icon name="bulb" />
-            <span>{cap(n()?.effort ?? "")}</span>
-          </>
-        }
-      />
+      <Show when={n()?.engine !== "antigravity"}>
+        <Dropdown
+          id="sb-effort"
+          variant="bar"
+          right
+          title="Effort"
+          disabled={ro()}
+          items={effortItems(n()?.effort ?? "")}
+          onPick={(v) => send({ op: "model", node: current(), effort: v })}
+          label={
+            <>
+              <Icon name="bulb" />
+              <span>{cap(n()?.effort ?? "")}</span>
+            </>
+          }
+        />
+      </Show>
       <span
         id="ctx-meter"
         class={"sb-item ctx" + (pct() >= 90 ? " hot" : pct() >= 70 ? " warn" : "")}
@@ -349,6 +496,7 @@ export function StatusBar() {
       <span class="sb-slash">/</span>
       <Dropdown
         id="sb-model"
+        search={n()?.engine === "omp" || n()?.engine === "antigravity" ? "Search models" : undefined}
         variant="bar"
         right
         class="sb-model"
@@ -361,10 +509,10 @@ export function StatusBar() {
       />
       <button
         id="btn-send"
-        class={"send-btn" + (hasText() ? " ready" : "") + (stopping() ? " stop" : "")}
+        class={"send-btn" + (hasDraft() ? " ready" : "") + (stopping() ? " stop" : "")}
         title={stopping() ? "Stop the current turn" : "Send (Enter)"}
         aria-label={stopping() ? "Stop" : "Send"}
-        disabled={ro() || (!hasText() && !stopping())}
+        disabled={!connected() || upgrading() || ro() || uploading() || (!hasDraft() && !stopping())}
         onClick={() => (stopping() ? send({ op: "interrupt", node: current() }) : submitDraft())}
       >
         <Icon name={stopping() ? "stop" : "plane"} />

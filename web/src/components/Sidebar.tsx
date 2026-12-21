@@ -1,10 +1,13 @@
+import { openUpgrade } from "./Updates";
+import { workspaceNames, type Workspace } from "../workspaces";
 import { createEffect, createMemo, createRoot, createSelector, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
-import { archivedOpen, connected, current, engineLabel, layout, openNode, routines, send, setArchivedOpen, tree, turn, unread, userName } from "../store";
-import { orderBy, stepAgent, stepSection } from "../sections";
+import { workspace, defaultWorkspace, rememberWorkspace, switchWorkspace, archivedOpen, connected, current, engineLabel, layout, openNode, routines, send, setArchivedOpen, tree, turn, unread, userName } from "../store";
+import { orderBy, stepAgent } from "../sections";
 import type { Section, TreeNode } from "../types";
 import { confirmDialog, openNewDialog, openSettings } from "./Dialogs";
 import { CleanupDialog, openCleanup } from "./Cleanup";
 import { beginDrag, dragging, hoverSection, line } from "./dnd";
+import { ResizablePane } from "./ResizablePane";
 import { Icon, stripeColor, type IconName } from "./icons";
 import { AgentAvatar, avatarOf, UserAvatar } from "./Profile";
 import { openPalette } from "./Palette";
@@ -26,13 +29,20 @@ const byParent = createRoot(() => createMemo(() => {
 }));
 const isActive = createRoot(() => createSelector(current));
 
-const folderOf = (id: string) => tree.nodes[id]?.project || tree.nodes[id]?.cwd || "";
-const sameList = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
+// Two repositories may have the same basename. Identify the destination before a move or merge.
+const duplicateNames = createRoot(() => createMemo(() => {
+  const names = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const s of layout.sections) {
+    const name = s.name.toLowerCase();
+    if (names.has(name)) duplicates.add(name);
+    names.add(name);
+  }
+  return duplicates;
+}));
+const projectLabel = (s: Section) => duplicateNames().has(s.name.toLowerCase()) ? s.name + " (" + (s.key ?? s.id) + ")" : s.name;
 
-/** Where each live top-level agent shows: a section, Pinned (unsectioned Main), or a project
- * folder group (Threads: no folder), each list in the user's order. It reads the layout and
- * each node's parent, archived, main and folder, never its status, so a turn starting or
- * ending does not recompute it. */
+// Placement depends on tree structure and project membership, never on turn updates.
 export const view = createRoot(() =>
   createMemo(() => {
     const roots = (byParent().get(null) || []).filter((id) => !tree.nodes[id]?.archived);
@@ -44,30 +54,16 @@ export const view = createRoot(() =>
       for (const id of ids) inSection.set(id, s.id);
       sections.set(s.id, ids);
     }
-    const pinned = [...remaining].filter((id) => tree.nodes[id]?.main);
-    for (const id of pinned) remaining.delete(id);
-    const rest = orderBy([...remaining], layout.order);
-    // folder groups keep today's order (by their first agent in the tree); the agents in a
-    // group follow the layout's order
-    const groups = new Map<string, string[]>();
-    for (const id of remaining) if (!groups.has(folderOf(id))) groups.set(folderOf(id), []);
-    for (const id of rest) groups.get(folderOf(id))!.push(id);
-    const loose = groups.get("") ?? [];
-    groups.delete("");
-    return { pinned, sections, inSection, groups, loose };
+    return { sections, inSection, loose: orderBy([...remaining], layout.order) };
   }),
 );
-/** The project folders shown, as a stable list (it only changes when a folder comes or goes). */
-const projectPaths = createRoot(() => createMemo(() => orderBy([...view().groups.keys()], layout.projects ?? []), [], { equals: sameList }));
 
 /** The section a shown agent is in (null: none), and the agents shown next to it. */
 function placeOf(id: string): { section: string | null; peers: string[] } {
   const v = view();
   const section = v.inSection.get(id) ?? null;
   if (section) return { section, peers: v.sections.get(section) ?? [] };
-  if (v.pinned.includes(id)) return { section: null, peers: v.pinned };
-  const f = folderOf(id);
-  return { section: null, peers: f ? v.groups.get(f) ?? [] : v.loose };
+  return { section: null, peers: v.loose };
 }
 /** A top-level agent that can go in a section: live and writable. */
 export const placeable = (n: TreeNode) => !n.parent && !n.readonly && !n.archived;
@@ -123,35 +119,20 @@ export function deleteSection(s: Section) {
   const hidden = s.agents.length - shown;
   const go = () => send({ op: "section_delete", id: s.id });
   if (!s.agents.length) return go();
-  const destination = s.agents.some((id) => tree.nodes[id]?.main) ? "outside the section (the main bot returns to Pinned)" : "back to Projects";
+  const destination = "to No project";
   const what = s.agents.length === 1 ? "its agent moves" : `its ${s.agents.length} agents move`;
-  confirmDialog("Delete section?", `"${s.name}" goes away and ${what} ${destination}${hidden ? ` (${hidden} archived)` : ""}. No agent is archived or deleted.`, go);
+  confirmDialog("Delete project?", `"${s.name}" goes away and ${what} ${destination}${hidden ? ` (${hidden} archived)` : ""}. No agent is archived or deleted.`, go);
 }
 const focusSection = (id: string) => setTimeout(() => document.querySelector<HTMLElement>(`.section[data-sec="${id}"] > .sec-head`)?.focus(), 0);
-/** Moves a project folder one place up or down among the projects shown. */
-function moveProject(path: string, dir: -1 | 1) {
-  const paths = projectPaths();
-  const i = paths.indexOf(path);
-  const j = i + dir;
-  if (i < 0 || j < 0 || j >= paths.length) return;
-  refocus = projectSel(path);
-  // up: before the previous folder; down: before the one after the next, or the end
-  const before = dir < 0 ? paths[j] : paths[j + 1];
-  send({ op: "project_move", path, ...(before ? { before } : {}) });
-}
-const projectSel = (path: string) => "#tree .project[data-project=" + JSON.stringify(path) + "] > .folder-row";
-function projectItems(path: string): Entry[] {
-  const paths = projectPaths();
-  const i = paths.indexOf(path);
-  const out: Entry[] = [];
-  if (i > 0) out.push({ label: "Move up", icon: "up", run: () => moveProject(path, -1) });
-  if (i >= 0 && i < paths.length - 1) out.push({ label: "Move down", icon: "down", run: () => moveProject(path, 1) });
-  return out;
-}
-
+// Keep projects with only archived agents out of the way until Archived opens.
+const visibleProjects = createRoot(() => createMemo(() => layout.sections.filter(s =>
+  archivedOpen() || !s.agents.length || !!view().sections.get(s.id)?.length
+)));
 function moveSection(id: string, dir: -1 | 1) {
-  const index = stepSection(layout, id, dir);
-  if (index === null) return;
+  const shown = visibleProjects();
+  const neighbor = shown[shown.findIndex(s => s.id === id) + dir];
+  if (!neighbor) return;
+  const index = layout.sections.findIndex(s => s.id === neighbor.id);
   refocus = `#tree .section[data-sec="${id}"] > .sec-head`;
   send({ op: "section_move", id, index });
 }
@@ -165,7 +146,7 @@ function toggleSection(s: Section) {
   send({ op: "section_collapse", id: s.id, collapsed: !now });
 }
 export function newAgentIn(s: Section) {
-  openNewDialog(null, { id: s.id, name: s.name });
+  openNewDialog(null, s);
 }
 
 /** The name field that creates or renames a section. Enter or leaving the field saves,
@@ -187,7 +168,7 @@ function NameField(p: { value: string; label: string; done: (name: string | null
       ref={input}
       class="sec-input"
       value={p.value}
-      placeholder="Section name"
+      placeholder="Project name"
       aria-label={p.label}
       maxlength={120}
       spellcheck={false}
@@ -206,7 +187,7 @@ function NameField(p: { value: string; label: string; done: (name: string | null
 }
 
 // ---------- context menus (right-click, Shift+F10 or the Menu key; ⋯ on hover) ----------
-interface MenuState { kind: "agent" | "section" | "project"; id: string; x: number; y: number; anchor: HTMLElement }
+interface MenuState { kind: "agent" | "section"; id: string; x: number; y: number; anchor: HTMLElement }
 const [menu, setMenu] = createSignal<MenuState | null>(null);
 function openMenu(id: string, x: number, y: number, anchor: HTMLElement, kind: MenuState["kind"] = "agent") {
   setMenu({ kind, id, x, y, anchor });
@@ -239,18 +220,36 @@ interface Item { label: string; icon: IconName; run?: () => void; danger?: boole
 const SEP = "sep" as const;
 type Entry = Item | typeof SEP;
 
-/** "Move to section ▸": every section, then No section and New section…. */
+/** "Move to project ▸": every section, then No project and New project…. */
+function otherWorkspace(): Workspace {
+  return workspace() === "development" ? "life_admin" : "development";
+}
+
+function moveWorkspaceItem(name: string, target: { node: string } | { section: string }): Entry {
+  const next = otherWorkspace();
+  const label = workspaceNames[next];
+  const detail = "section" in target
+    ? "All agents and children, project knowledge and library links will move with the project."
+    : "This agent and its children will move to No project. Knowledge stays with the original project.";
+  return {
+    label: "Move to " + label, icon: "folder",
+    run: () => confirmDialog('Move "' + name + '" to ' + label + '?',
+      detail + " Working folders stay in place.", () => send({ op: "workspace_move", workspace: next, ...target })),
+  };
+}
+
 function sectionChoices(n: TreeNode): Entry[] {
   const here = view().inSection.get(n.id) ?? null;
   const out: Entry[] = layout.sections.map((s) => ({
-    label: s.name,
+    label: projectLabel(s),
     icon: (s.id === here ? "check" : "folder") as IconName,
     current: s.id === here,
     run: () => s.id !== here && send({ op: "agent_move", node: n.id, section: s.id }),
   }));
   if (out.length) out.push(SEP);
-  if (here) out.push({ label: "No section", icon: "x", run: () => send({ op: "agent_move", node: n.id, section: null }) });
-  out.push({ label: "New section…", icon: "folder-plus", keep: true, run: () => startNewSection(n.id) });
+  if (here) out.push({ label: "No project", icon: "x", run: () => send({ op: "agent_move", node: n.id, section: null }) });
+  out.push({ label: "New project…", icon: "folder-plus", keep: true, run: () => startNewSection(n.id) });
+  out.push(SEP, moveWorkspaceItem(n.title, { node: n.id }));
   return out;
 }
 
@@ -264,7 +263,7 @@ function itemsFor(n: TreeNode): Entry[] {
         : { label: "Make main bot", icon: "star", run: () => send({ op: "set_main", node: n.id, main: true }) },
     );
   if (placeable(n)) {
-    out.push({ label: "Move to section", icon: "folder", sub: () => sectionChoices(n) });
+    out.push({ label: "Move to project", icon: "folder", sub: () => sectionChoices(n) });
     const { peers } = placeOf(n.id);
     const i = peers.indexOf(n.id);
     if (i > 0) out.push({ label: "Move up", icon: "up", run: () => stepRow(n.id, -1) });
@@ -289,14 +288,29 @@ function itemsFor(n: TreeNode): Entry[] {
 }
 
 function sectionItems(s: Section): Entry[] {
-  const i = layout.sections.findIndex((x) => x.id === s.id);
+  const i = visibleProjects().findIndex((x) => x.id === s.id);
   const out: Entry[] = [
     { label: "Rename", icon: "pencil", keep: true, run: () => startRenameSection(s.id) },
     { label: "New agent here", icon: "plus", run: () => newAgentIn(s) },
   ];
   if (i > 0) out.push({ label: "Move up", icon: "up", run: () => moveSection(s.id, -1) });
-  if (i < layout.sections.length - 1) out.push({ label: "Move down", icon: "down", run: () => moveSection(s.id, 1) });
-  out.push(SEP, { label: "Delete section…", icon: "trash", run: () => deleteSection(s), danger: true });
+  if (i < visibleProjects().length - 1) out.push({ label: "Move down", icon: "down", run: () => moveSection(s.id, 1) });
+  if (layout.sections.length > 1) {
+    out.push({
+      label: "Merge into", icon: "folder",
+      sub: () => layout.sections.filter(other => other.id !== s.id).map(other => ({
+        label: projectLabel(other), icon: "folder" as const,
+        run: () => {
+          const source = s.id, keep = other.id;
+          confirmDialog(`Merge "${projectLabel(s)}" into "${projectLabel(other)}"?`,
+            `Keep "${other.name}" and move all agents, including children and archived agents, into it. Combine project knowledge and attached libraries. Working folders stay in place. This removes "${s.name}" from the sidebar.`,
+            () => send({ op: "project_merge", source, keep }));
+        },
+      })),
+    });
+  }
+  out.push(moveWorkspaceItem(s.name, { section: s.id }));
+  out.push(SEP, { label: "Delete project…", icon: "trash", run: () => deleteSection(s), danger: true });
   return out;
 }
 
@@ -338,8 +352,7 @@ function ContextMenu() {
   let subEl: HTMLDivElement | undefined;
   const node = () => (menu()?.kind === "agent" ? tree.nodes[menu()!.id] : undefined);
   const section = () => (menu()?.kind === "section" ? layout.sections.find((s) => s.id === menu()!.id) : undefined);
-  const project = () => (menu()?.kind === "project" ? menu()!.id : undefined);
-  const entries = (): Entry[] => (node() ? itemsFor(node()!) : section() ? sectionItems(section()!) : project() ? projectItems(project()!) : []);
+  const entries = (): Entry[] => (node() ? itemsFor(node()!) : section() ? sectionItems(section()!) : []);
   const [sub, setSub] = createSignal<{ label: string; items: Entry[]; top: number; focus: boolean } | null>(null);
   const hover = (it: Item, btn: HTMLElement, focus = false) => {
     if (!it.sub) {
@@ -409,7 +422,7 @@ function ContextMenu() {
     else return;
     e.preventDefault();
   };
-  const title = () => node()?.title ?? section()?.name ?? (project() ? baseName(project()!) : "");
+  const title = () => node()?.title ?? section()?.name ?? "";
   return (
     <Show when={entries().length}>
       <div class="menu" role="menu" aria-label={`Actions for ${title()}`} ref={el} onKeyDown={onKey} onContextMenu={(e) => e.preventDefault()}>
@@ -489,6 +502,7 @@ function NodeRow(p: { id: string; depth: number }) {
         if (act === "restore") return send({ op: "restore", node: p.id });
         if (act === "child") return openNewDialog(p.id);
         openNode(p.id);
+        if (window.matchMedia("(max-width: 600px)").matches) setSideOpen(false);
       }}
       onContextMenu={(e) => {
         e.preventDefault();
@@ -586,49 +600,7 @@ function TopLevel(p: { id: string; zone: string }) {
   );
 }
 
-const baseName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 const monthOf = (ms: number) => new Date(ms).toLocaleDateString([], { month: "long", year: "numeric" });
-
-/** A project folder and the agents working in it (Delta's Projects group). */
-function ProjectGroup(p: { path: string }) {
-  const key = () => "p:" + p.path;
-  const open = () => !folds()[key()];
-  const ids = () => view().groups.get(p.path) ?? [];
-  return (
-    <div class={"project" + (dragging()?.kind === "project" && dragging()?.id === p.path ? " dragging" : "")} data-project={p.path}>
-      <div
-        class="folder-row"
-        onPointerDown={(e) => beginDrag(e, "project", p.path)}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          openMenu(p.path, e.clientX, e.clientY, e.currentTarget, "project");
-        }}
-        role="button"
-        tabindex={0}
-        aria-expanded={open()}
-        title={p.path}
-        onClick={() => toggleFold(key())}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") toggleFold(key());
-          else if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) moveProject(p.path, e.key === "ArrowDown" ? 1 : -1);
-          else if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
-            const r = e.currentTarget.getBoundingClientRect();
-            openMenu(p.path, r.left + 24, r.bottom - 2, e.currentTarget, "project");
-          } else return;
-          e.preventDefault();
-        }}
-      >
-        <span class="folder-ic">
-          <Icon name={open() ? "folder-open" : "folder"} />
-        </span>
-        <span class="title">{baseName(p.path) || p.path}</span>
-      </div>
-      <Show when={open()}>
-        <For each={ids()}>{(id) => <TopLevel id={id} zone="none" />}</For>
-      </Show>
-    </div>
-  );
-}
 
 /** A user's section: a quiet header (chevron, name, count; + and ⋯ on hover) and its agents. */
 function SectionBlock(p: { s: Section }) {
@@ -640,7 +612,7 @@ function SectionBlock(p: { s: Section }) {
   return (
     <div
       class={"section" + (p.s.collapsed ? " collapsed" : "") + (dragging()?.id === p.s.id ? " dragging" : "") + (hoverSection() === p.s.id ? " drop-into" : "")}
-      data-sec={p.s.id}
+      data-sec={p.s.id} data-project={p.s.folders?.[0] ?? p.s.id}
     >
       <div
         ref={head}
@@ -648,7 +620,7 @@ function SectionBlock(p: { s: Section }) {
         role="button"
         tabindex={0}
         aria-expanded={open()}
-        title={p.s.name}
+        title={p.s.folders?.join("\n") || projectLabel(p.s)}
         onPointerDown={(e) => beginDrag(e, "section", p.s.id)}
         onClick={(e) => {
           const act = (e.target as HTMLElement).closest<HTMLElement>("[data-act]")?.dataset.act;
@@ -686,11 +658,11 @@ function SectionBlock(p: { s: Section }) {
         </span>
         <Show
           when={renaming() === p.s.id}
-          fallback={<span class="sec-name">{p.s.name}</span>}
+          fallback={<span class="sec-name">{projectLabel(p.s)}</span>}
         >
           <NameField
             value={p.s.name}
-            label="Section name"
+            label="Project name"
             done={(name) => {
               setRenaming(null);
               if (name && name !== p.s.name) send({ op: "section_rename", id: p.s.id, name });
@@ -705,7 +677,7 @@ function SectionBlock(p: { s: Section }) {
           <button class="icon-btn" data-act="new" tabindex={-1} title={`New agent in ${p.s.name}`} aria-label={`New agent in ${p.s.name}`}>
             <Icon name="plus" />
           </button>
-          <button class="icon-btn" data-act="menu" tabindex={-1} title="Section actions" aria-label={`Actions for section ${p.s.name}`}>
+          <button class="icon-btn" data-act="menu" tabindex={-1} title="Project actions" aria-label={`Actions for project ${p.s.name}`}>
             <Icon name="more" />
           </button>
         </span>
@@ -745,7 +717,7 @@ export function Sidebar() {
   const draggingAgent = () => dragging()?.kind === "agent";
   // a row moved with Alt+Arrow or "Move up / down" gets its focus back after the redraw
   createEffect(
-    on([view, projectPaths], () => {
+    on(view, () => {
       const sel = refocus;
       if (!sel) return;
       refocus = null;
@@ -753,7 +725,7 @@ export function Sidebar() {
     }),
   );
   return (
-    <aside id="sidebar" hidden={!sideOpen()}>
+    <ResizablePane id="sidebar" label="Agent list" hidden={!sideOpen()}>
       <div class="side-head bar">
         <button id="btn-side-close" class="icon-btn" title="Hide the agent list" aria-label="Hide the agent list" onClick={() => setSideOpen(false)}>
           <Icon name="sidebar" />
@@ -767,9 +739,23 @@ export function Sidebar() {
         </button>
       </div>
       <div class="side-org">
-        <span class="org-name">Agent Console</span>
+        <select id="workspace" aria-label="Workspace" title="Switch workspace"
+          value={workspace()} onChange={e => {
+            setCreating(null);
+            setRenaming(null);
+            switchWorkspace(e.currentTarget.value as Workspace);
+          }}>
+          <option value="development">Development</option>
+          <option value="life_admin">Life Admin</option>
+        </select>
+        <button type="button" class="icon-btn" id="workspace-default"
+          title={workspace() === defaultWorkspace() ? "Default workspace on this device" : "Make this the default on this device"}
+          aria-label={"Use " + workspaceNames[workspace()] + " by default on this device"}
+          aria-pressed={workspace() === defaultWorkspace()} onClick={rememberWorkspace}>
+          <Icon name="star" />
+        </button>
         <span class="grow" />
-        <button id="btn-new-section" class="icon-btn" title="New section" aria-label="New section" onClick={() => startNewSection()}>
+        <button id="btn-new-section" class="icon-btn" title="New project" aria-label="New project" onClick={() => startNewSection()}>
           <Icon name="folder-plus" />
         </button>
         <button id="btn-cleanup" class="icon-btn" title="Clean up finished: archive children whose job is done" aria-label="Clean up finished" onClick={openCleanup}>
@@ -782,15 +768,9 @@ export function Sidebar() {
             No agents yet. Press <kbd>Ctrl</kbd>+<kbd>N</kbd> to start one.
           </div>
         </Show>
-        <Show when={view().pinned.length}>
-          <div class="tree-group" id="tree-pinned">
-            <div class="group-label">Pinned</div>
-            <For each={view().pinned}>{(id) => <Subtree id={id} depth={0} />}</For>
-          </div>
-        </Show>
-        <Show when={layout.sections.length || creating()}>
+        <Show when={visibleProjects().length || creating()}>
           <div class="tree-group" id="tree-sections">
-            <For each={layout.sections}>{(s) => <SectionBlock s={s} />}</For>
+            <For each={visibleProjects()}>{(s) => <SectionBlock s={s} />}</For>
             <Show when={creating()}>
               {(c) => (
                 <div class="section new-section">
@@ -800,7 +780,7 @@ export function Sidebar() {
                     </span>
                     <NameField
                       value=""
-                      label="New section name"
+                      label="New project name"
                       done={(name) => {
                         const node = c().node;
                         setCreating(null);
@@ -813,18 +793,10 @@ export function Sidebar() {
             </Show>
           </div>
         </Show>
-        <Show when={projectPaths().length || (draggingAgent() && !view().loose.length)}>
-          <div class="tree-group" id="tree-projects">
-            <div class="group-label">Projects</div>
-            <For each={projectPaths()}>{(path) => <ProjectGroup path={path} />}</For>
-            <Show when={!projectPaths().length}>
-              <div class="sec-empty">Drop here for no section</div>
-            </Show>
-          </div>
-        </Show>
-        <Show when={view().loose.length}>
+        <Show when={view().loose.length || draggingAgent()}>
           <div class="tree-group" id="tree-threads">
-            <div class="group-label">Threads</div>
+            <div class="group-label">No project</div>
+            <Show when={!view().loose.length}><div class="sec-empty">Drop here to remove from project</div></Show>
             <For each={view().loose}>{(id) => <TopLevel id={id} zone="none" />}</For>
           </div>
         </Show>
@@ -866,13 +838,16 @@ export function Sidebar() {
         </span>
         <span class="grow" />
         <span id="conn" class={"conn" + (connected() ? " on" : "")} title={connected() ? "connected" : "disconnected"} role="status" aria-label={connected() ? "connected" : "disconnected"} />
-        <button id="btn-end-idle" class="icon-btn" title="End all idle agents now" aria-label="End all idle agents now" onClick={() => send({ op: "end_idle" })}>
+        <button type="button" id="btn-upgrade" class="ghost-btn" title="Check for updates and restart Agent Console" onClick={openUpgrade}>
+          <Icon name="restart" /> Restart
+        </button>
+        <button id="btn-end-idle" class="icon-btn" title="End idle agents in this workspace" aria-label="End idle agents in this workspace" onClick={() => send({ op: "end_idle" })}>
           <Icon name="broom" />
         </button>
         <button id="btn-settings" class="icon-btn" title="Settings" aria-label="Settings" onClick={openSettings}>
           <Icon name="gear" />
         </button>
       </div>
-    </aside>
+    </ResizablePane>
   );
 }

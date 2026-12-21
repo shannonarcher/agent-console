@@ -27,6 +27,9 @@ pub fn is_live(status: &str) -> bool {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Task {
+    /// Personal tasks have no agent to inherit membership from.
+    #[serde(default)]
+    pub workspace: crate::protocol::Workspace,
     pub id: String,
     pub title: String,
     /// The agent doing the work (None while a delegated child's folder is being made).
@@ -121,13 +124,17 @@ impl Tasks {
     /// Loads `tasks.json`. Delegated work that was in flight when the console stopped is
     /// marked stopped: its agents come back ended and nothing will report for that turn.
     pub fn open(state_dir: &Path) -> Tasks {
+        Self::open_for_start(state_dir, false)
+    }
+
+    pub(crate) fn open_for_start(state_dir: &Path, upgrading: bool) -> Tasks {
         let path = state_dir.join("tasks.json");
         let f: File = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let next = f.next.max(f.tasks.iter().filter_map(|t| t.id.strip_prefix('t')?.parse::<u64>().ok()).max().unwrap_or(0) + 1);
         let mut t = Tasks { path, list: f.tasks, next };
         let now = now_ms();
         let mut changed = false;
-        for task in t.list.iter_mut().filter(|x| x.auto && is_open(&x.status)) {
+        for task in t.list.iter_mut().filter(|x| !upgrading && x.auto && is_open(&x.status)) {
             task.status = if task.owner.is_some() { "stopped" } else { "failed" }.into();
             task.update = "the console restarted while this was in flight; resume the agent to continue".into();
             task.needs = None;
@@ -154,6 +161,7 @@ impl Tasks {
     pub fn create(&mut self, title: &str, owner: Option<&str>, creator: Option<&str>, auto: bool, status: &str, brief: &str) -> Task {
         let now = now_ms();
         let t = Task {
+            workspace: Default::default(),
             id: format!("t{}", self.next),
             title: one_line(title, 80),
             owner: owner.map(String::from),

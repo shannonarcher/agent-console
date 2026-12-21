@@ -14,6 +14,7 @@ pub struct Config {
     /// Where brand-new projects get their own folder (PROJECTS_DIR; default: the parent of AGENT_CWD).
     pub projects_dir: PathBuf,
     pub claude_bin: Option<String>,
+    pub agy_bin: Option<String>,
     pub grok_bin: Option<String>,
     /// The omp CLI (OMP_BIN; default: %LOCALAPPDATA%\omp\omp.exe, ~/.bun/bin, PATH).
     pub omp_bin: Option<String>,
@@ -86,11 +87,9 @@ impl Config {
             idle_minutes: env::var("IDLE_MINUTES").ok().and_then(|p| p.parse().ok()).unwrap_or(15),
             history_page: env::var("HISTORY_PAGE").ok().and_then(|p| p.parse().ok()).unwrap_or(400),
             default_cwd: env::var("AGENT_CWD").unwrap_or_else(|_| cwd.to_string_lossy().to_string()),
-            projects_dir: env::var("PROJECTS_DIR").map(PathBuf::from).unwrap_or_else(|_| {
-                let base = env::var("AGENT_CWD").map(PathBuf::from).unwrap_or_else(|_| cwd.clone());
-                base.parent().map(PathBuf::from).unwrap_or(base)
-            }),
+            projects_dir: projects_default(&cwd, env::var("PROJECTS_DIR").ok(), env::var("AGENT_CWD").ok()),
             claude_bin: env::var("CLAUDE_BIN").ok().filter(|s| !s.is_empty()),
+            agy_bin: env::var("AGY_BIN").ok().filter(|s| !s.trim().is_empty()),
             grok_bin: env::var("GROK_BIN").ok().filter(|s| !s.is_empty()),
             omp_bin: env::var("OMP_BIN").ok().filter(|s| !s.is_empty()),
             codex_bin: env::var("CODEX_BIN").ok().filter(|s| !s.is_empty()),
@@ -119,6 +118,22 @@ impl Config {
             gh_bin: env::var("GH_BIN").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "gh".into()),
         }
     }
+}
+
+fn projects_default(cwd: &PathBuf, configured: Option<String>, agent_cwd: Option<String>) -> PathBuf {
+    if let Some(folder) = configured.filter(|s| !s.trim().is_empty()) {
+        return absolutize(cwd, folder.into());
+    }
+    let base = agent_cwd.map(|s| absolutize(cwd, s.into())).unwrap_or_else(|| cwd.clone());
+    base.parent().map(PathBuf::from).unwrap_or(base)
+}
+
+#[test]
+fn projects_fallback() {
+    let cwd = std::env::current_dir().unwrap();
+    assert_eq!(projects_default(&cwd, Some("configured".into()), None), cwd.join("configured"));
+    assert_eq!(projects_default(&cwd, None, Some("projects/demo".into())), cwd.join("projects"));
+    assert_eq!(projects_default(&cwd, None, None), cwd.parent().unwrap_or(&cwd));
 }
 
 fn absolutize(cwd: &PathBuf, p: PathBuf) -> PathBuf {

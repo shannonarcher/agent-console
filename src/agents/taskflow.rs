@@ -114,6 +114,7 @@ impl Manager {
         if let Some(r) = self.store.get_mut(&root) {
             r.inbox.push(json!({"kind": "needs_you", "child": id, "text": text, "wake": true, "at": now_ms()}));
         }
+        let _ = self.save_work(&root);
         let busy = self.rt.get(&root).map(|r| r.turn).unwrap_or(false);
         if !busy && !self.held_for_compaction(&root) {
             self.flush_queue(&root);
@@ -132,7 +133,7 @@ impl Manager {
     pub(super) fn task_turn_quiet(&mut self, id: &str, interrupted: bool, held: &[String]) {
         let Some(t) = self.own_task(id).filter(|t| is_open(&t.status)) else { return };
         // interrupted to send something new (a redirect, message now): the work goes on
-        let next = self.store.get(id).is_some_and(|n| !n.queue.is_empty());
+        let next = !self.held(id) && self.store.get(id).is_some_and(|n| !n.queue.is_empty());
         if interrupted && next {
             if t.status == "needs_you" {
                 self.tasks.set_status(&t.id, "working");
@@ -176,7 +177,7 @@ impl Manager {
     }
 
     /// A task on the user's own list, added from the task panel.
-    pub(super) fn user_task_add(&mut self, title: &str, due: Option<&str>) -> Result<(), String> {
+    pub(super) fn user_task_add(&mut self, title: &str, due: Option<&str>, workspace: crate::protocol::Workspace) -> Result<(), String> {
         let title = title.trim();
         if title.is_empty() {
             return Err("a task needs a title".into());
@@ -185,6 +186,7 @@ impl Manager {
         let t = self.tasks.create(title, None, None, false, "queued", "");
         let m = self.tasks.get_mut(&t.id).unwrap();
         m.scope = Some("user".into());
+        m.workspace = workspace;
         m.due = due;
         self.emit_tasks();
         Ok(())
@@ -192,6 +194,7 @@ impl Manager {
 
     /// `task_create`, `task_update`, `task_list`, `inspect_child`, `redirect_child`.
     pub(super) fn task_call(&mut self, caller: Option<&str>, tool: &str, args: &Value) -> Result<Value, String> {
+        let workspace = caller.and_then(|id| self.store.get(id)).map(|n| n.workspace).unwrap_or_default();
         let s = |k: &str| args.get(k).and_then(|v| v.as_str()).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         match tool {
             "task_create" if s("scope").as_deref() == Some("user") => {
@@ -205,6 +208,7 @@ impl Manager {
                 let t = self.tasks.create(&title, None, caller, false, "queued", "");
                 let m = self.tasks.get_mut(&t.id).unwrap();
                 m.scope = Some("user".into());
+                m.workspace = workspace;
                 m.due = due;
                 if let Some(u) = s("update") {
                     m.update = one_line(&u, 200);
@@ -254,7 +258,7 @@ impl Manager {
                         .ok_or("you have no delegated task of your own; pass task (task_list shows them)")?,
                 };
                 let t = self.tasks.get(&tid).cloned().ok_or_else(|| format!("no such task: {tid}"))?;
-                let mine = t.is_user() || caller.is_none_or(|c| t.owner.as_deref().is_some_and(|o| self.store.in_subtree(c, o)) || t.creator.as_deref() == Some(c));
+                let mine = if t.is_user() { t.workspace == workspace } else { caller.is_none_or(|c| t.owner.as_deref().is_some_and(|o| self.store.in_subtree(c, o)) || t.creator.as_deref() == Some(c)) };
                 if !mine {
                     return Err(format!("{tid} is not yours or one of your descendants'"));
                 }
@@ -300,7 +304,7 @@ impl Manager {
                     .tasks
                     .list
                     .iter()
-                    .filter(|t| t.is_user() || caller.is_none_or(|c| t.owner.as_deref().is_some_and(|o| self.store.in_subtree(c, o)) || t.creator.as_deref() == Some(c)))
+                    .filter(|t| if t.is_user() { t.workspace == workspace } else { caller.is_none_or(|c| t.owner.as_deref().is_some_and(|o| self.store.in_subtree(c, o)) || t.creator.as_deref() == Some(c)) })
                     .filter(|t| match args.get("scope").and_then(|v| v.as_str()) {
                         Some("user") => t.is_user(),
                         Some("tree") => !t.is_user(),
@@ -459,7 +463,11 @@ impl Manager {
             self.interrupt(id);
             if let Some(n) = self.store.get_mut(id) {
                 n.queue.insert(0, text);
+                if n.queue_solo > 0 { n.queue_solo += 1; }
+                n.queue_changed();
             }
+            self.store.tree.recovery.insert(id.into(), crate::protocol::Recovery::Queued { attempts: 0 });
+            self.save_work(id)?;
             self.touch(id);
         } else {
             self.send(id, text)?;

@@ -1,4 +1,4 @@
-import type { CodexUsage, QuotaWindow } from "./types";
+import type { QuotaSnapshot, QuotaWindow } from "./types";
 
 export function countdown(reset: number | null, now: number) {
   if (!reset || reset <= now) return null;
@@ -20,7 +20,18 @@ export function duration(w: QuotaWindow, slot: string) {
   return m % 60 === 0 ? `${m / 60}-hour` : `${m}-minute`;
 }
 
-export function quotaStatus(data: CodexUsage | null, online: boolean, now: number, installed: boolean) {
+// Never let a separate model pool or a window past its reset drive the ring.
+export function ringWindow(data: QuotaSnapshot | null, now: number) {
+  const pool = data?.pools[0];
+  let highest: QuotaWindow | undefined;
+  for (const w of [pool?.primary, pool?.secondary]) {
+    if (!w || !Number.isFinite(w.used) || w.used < 0 || w.used > 100 || (w.reset !== null && w.reset <= now)) continue;
+    if (!highest || w.used > highest.used) highest = w;
+  }
+  return highest;
+}
+
+export function quotaStatus(data: QuotaSnapshot | null, online: boolean, now: number, installed: boolean) {
   if (!online) return "Offline";
   if (!installed) return "Unavailable";
   if (!data) return "Checking";

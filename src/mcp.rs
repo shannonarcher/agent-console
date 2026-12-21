@@ -67,10 +67,50 @@ pub fn tool_names() -> Vec<String> {
     tools().as_array().map(|a| a.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
+/// The learning-system tools (their own array: one json! literal for all of them is too deep for the macro).
+fn knowledge_tools() -> Vec<Value> {
+    let s = |d: &str| json!({"type": "string", "description": d});
+    let learning = json!({
+        "text": s("The learning: one short, self-contained statement"),
+        "target": s("Where it belongs: omit for this project's own knowledge, or a library's name when it would hold in other projects too"),
+        "section": s("Topic it goes under (free-form, e.g. Rules, Lessons, Decisions, or your own); reuse an existing one"),
+        "why": s("What the user said or what happened"),
+        "evidence": {"type": "array", "items": {"type": "string"}, "description": "Short quotes, file paths or commits that back it"}
+    });
+    vec![
+        tool("knowledge_read", "The knowledge of a project that has the learning system on (what every agent of the project is already given): its entries, the attached libraries' rules and the index of their docs. Default project: the one you work in.",
+            json!({"project": s("Sidebar project key from list_sections (default: yours)")}), &[]),
+        tool("learn", "Write a learning back to the project's learning system: a durable rule or preference the user stated, a decision and why, what worked or failed, how something behaves. Call it as soon as you learn it, not at the end. It is filed for the user to approve with one click; nothing changes before, so file it and carry on. Do not repeat what your knowledge already says. action add (default), remove or replace (old_text names the existing entry exactly).",
+            json!({"text": s("The learning: one short, self-contained statement"), "target": s("omit: this project's own knowledge; or a library's name when it would hold in other projects too"), "section": s("Topic (free-form); reuse an existing one"), "action": {"type": "string", "enum": ["add", "remove", "replace"]}, "old_text": s("remove / replace: the existing entry"), "why": s("What the user said or what happened"), "evidence": {"type": "array", "items": {"type": "string"}}}), &["text"]),
+        tool("learning_writeup", "The end-of-task write-up. When you finish a task in a project with the learning system, call this with everything durable the task taught you (a list of learnings, same fields as learn), or none=true with a reason if nothing did. A delegated child is asked for it before its report goes up.",
+            json!({"learnings": {"type": "array", "items": {"type": "object", "properties": learning}, "description": "The learnings"}, "none": {"type": "boolean", "description": "Nothing durable came out of this task"}, "reason": s("With none: why")}), &[]),
+        tool("library_doc", "Libraries are knowledge shared between projects, made by the user. Without library: the list with their docs. With library: its rules and docs. With library and name: that doc. Read the doc for your area before you work in it.",
+            json!({"library": s("Library name"), "name": s("Doc name")}), &[]),
+        tool("library_doc_propose", "Propose adding to (action append, with a section heading) or rewriting (write) a library doc when something it covers was settled or the code changed. Name the code: file paths and commit hashes in evidence. The user approves with one click; nothing changes before.",
+            json!({"library": s("Library name"), "name": s("Doc name"), "text": s("The text to append, or the whole new doc"), "action": {"type": "string", "enum": ["append", "write"]}, "section": s("append: the heading of the new section"), "why": s("Why"), "evidence": {"type": "array", "items": {"type": "string"}}, "links": {"type": "array", "items": {"type": "string"}, "description": "Code files and commits this part of the doc describes"}}), &["library", "name", "text"]),
+        tool("library_create", "Create a knowledge library (top-level agents only): a named set of shared rules and docs, such as one per kind of work. Attach it to projects with learning_set.",
+            json!({"name": s("Library name"), "description": s("What it covers")}), &["name"]),
+        tool("learning_set", "Turn a project's learning system on or off (top-level agents only). On: the project's knowledge is created (empty, or copied from a parent project with `from`, which also attaches the parent's libraries) and every agent in the project, on any harness and including children, is given it and writes learnings back. libraries is the full list of libraries attached; writeup asks finishing children for a write-up (default on); dreaming turns the hourly dreaming pass on or off.",
+            json!({"project": s("Sidebar project key from list_sections (default: yours)"), "enabled": {"type": "boolean"}, "from": s("A parent project to start from: copies its knowledge and attaches its libraries"), "libraries": {"type": "array", "items": {"type": "string"}}, "writeup": {"type": "boolean"}, "dreaming": {"type": "boolean"}}), &[]),
+        tool("dream_material", "For the dreaming pass: the user's new messages in a project's sessions since the last dream (each with what it was reacting to), the project's knowledge, its libraries and the proposals already waiting. Marks the material as used; since_hours reads further back without marking.",
+            json!({"project": s("Project (default: yours)"), "since_hours": {"type": "number"}}), &[]),
+        tool("dreaming_set", "Turn the project's hourly dreaming pass on or off (a routine that runs only when the project has new user messages and files learnings for the user to approve).",
+            json!({"project": s("Project (default: yours)"), "enabled": {"type": "boolean"}}), &[]),
+    ]
+}
+
 fn tools() -> Value {
+    let mut all = core_tools();
+    all.extend(knowledge_tools());
+    Value::Array(all)
+}
+
+fn core_tools() -> Vec<Value> {
     let node = json!({"type": "string", "description": "Agent id, e.g. a3"});
     let s = |d: &str| json!({"type": "string", "description": d});
-    json!([
+    vec![
+        tool("show_image", "Attach a local PNG to your chat and any parent report. Use your own working folder or an allowed screenshot directory. No upload. Maximum 8 MiB.",
+            json!({"path":s("Absolute path or path relative to your working folder"), "alt":s("Short image description")}), &["path"]),
         tool("list_agents", "List the agents in the console tree (id, parent, title, engine, model, status, pending approvals).",
             json!({"include_archived": {"type": "boolean"}, "parent": s("Only children of this agent id")}), &[]),
         tool("get_agent", "Status of one agent: state, usage, pending approvals and its latest reply since the last user message.",
@@ -121,10 +161,10 @@ fn tools() -> Value {
             json!({
                 "prompt": s("First message for the agent"),
                 "title": s("Tab title"),
-                "engine": {"type": "string", "enum": ["claude", "codex", "grok", "omp", "mock"], "description": "Defaults to the caller's engine"},
+                "engine": {"type": "string", "description": "Defaults to the caller's engine"},
                 "model": s("Model name, engine specific"),
                 "effort": {"type": "string", "enum": ["low", "medium", "high"]},
-                "cwd": s("Project folder. The agent works in its own git worktree of it (default: the parent's folder; none and no parent: a new project folder). A missing or empty folder is used directly"),
+                "cwd": s("Absolute path or name under the projects folder. The agent gets its own git worktree (default: the parent's folder; none and no parent: a new project folder). An empty folder is used directly"),
                 "git_init": {"type": "boolean", "description": "Whether a missing or empty cwd is git-initialised (default true). false: use it as a plain folder"},
                 "mode": {"type": "string", "enum": ["auto", "ask"], "description": "Permission mode; defaults to the parent's"},
                 "parent": s("Parent agent id; defaults to the caller")
@@ -134,7 +174,7 @@ fn tools() -> Value {
                 "brief": s("The task, self-contained: goal, constraints, what done means. Ask it to commit on its branch and report."),
                 "project": s("Project folder: a name under the projects folder (see list_projects) or an absolute path. The child gets its own worktree; the main checkout is never touched. Default: your own project"),
                 "title": s("Short human title, a few words with the project first, e.g. \"units-cli: --list flag\". It names the child's tab and branch; always pass one"),
-                "engine": {"type": "string", "enum": ["claude", "codex", "grok", "omp", "mock"], "description": "Defaults to the console's fixed or last-used choice, then the parent's engine"},
+                "engine": {"type": "string", "description": "Defaults to the console's fixed or last-used choice, then the parent's engine"},
                 "model": s("Optional model for that engine"),
                 "effort": {"type": "string", "enum": ["low", "medium", "high"]},
                 "mode": {"type": "string", "enum": ["auto", "ask"], "description": "Permission mode; defaults to yours"}
@@ -145,6 +185,9 @@ fn tools() -> Value {
             json!({"node": node, "end": {"type": "boolean"}}), &["node"]),
         tool("resume_child", "Resume an ended child (its session continues), optionally with a message.",
             json!({"node": node, "text": s("Optional message")}), &["node"]),
+        tool("get_projects_dir", "Read the active projects folder, startup default and override status for this console.", json!({}), &[]),
+        tool("set_projects_dir", "Only on explicit user request, change the shared projects folder for lookup, new projects and new worktrees. Top-level agents only. No existing files move. Supply path or reset=true.",
+            json!({"path": s("Absolute local directory on the console host. Created if missing."), "reset": {"type":"boolean", "description":"Clear the override and use the startup default."}}), &[]),
         tool("list_projects", "Project folders under the console's projects folder (name, path, whether it is a git repo).", json!({}), &[]),
         tool("inspect_child", "What one of your children (or deeper descendants) is doing right now, without messaging it: a one-line summary, its status and task, the tool running now (and for how long) or the approval or question it is waiting on, its last tool calls, the tail of its log, queued messages and its own children. Use it to answer \"what is it doing / stuck on?\".",
             json!({"node": node, "tools": {"type": "integer", "description": "Recent tool calls to list, 1-40, default 8"}, "log": {"type": "integer", "description": "Recent log events, 1-60, default 12"}}), &["node"]),
@@ -167,21 +210,21 @@ fn tools() -> Value {
             json!({"node": node, "archived": {"type": "boolean"}}), &["node"]),
         tool("delete_agent", "Delete an agent and its children from the console. Only agents spawned through MCP can be deleted.",
             json!({"node": node}), &["node"]),
-        tool("list_sections", "The user's sidebar sections in order (id, name, collapsed, agents) and unsectioned agents outside Pinned. Children follow their parent. The main bot appears in Pinned unless placed in a section.",
+        tool("list_sections", "Sidebar projects in order (id, name, key, collapsed, agents). The unsectioned list is No project. Children follow their parent.",
             json!({}), &[]),
-        tool("section_create", "Create a sidebar section, optionally moving top-level agents into it. Returns its id.",
-            json!({"name": s("Section name"), "agents": {"type": "array", "items": {"type": "string"}, "description": "Top-level agent ids to move in"}, "position": {"type": "integer", "description": "0-based place among the sections (default: last)"}}), &["name"]),
-        tool("section_rename", "Rename a sidebar section.", json!({"section": s("Section id, or its name if unique"), "name": s("New name")}), &["section", "name"]),
-        tool("section_delete", "Delete a sidebar section. The main bot returns to Pinned and other agents become unsectioned. No agents are archived or deleted.",
-            json!({"section": s("Section id, or its name if unique")}), &["section"]),
-        tool("move_to_section", "Move a top-level agent (including the main bot) into a section, or out of every section (section omitted or \"none\"). Removing the main bot from a section returns it to Pinned without changing its role. Children stay under their parent.",
-            json!({"node": node, "section": s("Section id or unique name; omit or \"none\" for no section"), "position": {"type": "integer", "description": "0-based place in that list (default: last)"}}), &["node"]),
-        tool("reorder_sections", "Put sidebar sections in this order; sections left out follow in their current order.",
+        tool("section_create", "Create a sidebar project, optionally moving top-level agents into it. Returns its id.",
+            json!({"name": s("Project name"), "agents": {"type": "array", "items": {"type": "string"}, "description": "Top-level agent ids to move in"}, "position": {"type": "integer", "description": "0-based place among the sections (default: last)"}}), &["name"]),
+        tool("section_rename", "Rename a sidebar project. Its knowledge key stays the same.", json!({"section": s("Project id, or its name if unique"), "name": s("New name")}), &["section", "name"]),
+        tool("section_delete", "Remove a project from the sidebar. Its agents move to No project. No agents are archived or deleted.",
+            json!({"section": s("Project id, or its name if unique")}), &["section"]),
+        tool("move_to_section", "Move a top-level agent (including the main bot) into a project, or out of every project (section omitted or \"none\"). Removing an agent puts it in No project without changing its role or working directory. Children stay under their parent.",
+            json!({"node": node, "section": s("Project id or unique name; omit or \"none\" for no section"), "position": {"type": "integer", "description": "0-based place in that list (default: last)"}}), &["node"]),
+        tool("reorder_sections", "Reorder sidebar projects. Omitted projects follow in their current order.",
             json!({"order": {"type": "array", "items": {"type": "string"}, "description": "Section ids or unique names"}}), &["order"]),
         tool("rename_agent", "Change an agent's tab title.", json!({"node": node, "title": s("New title")}), &["node", "title"]),
         tool("set_mode", "Set permission mode for an agent and its children.",
             json!({"node": node, "mode": {"type": "string", "enum": ["auto", "ask"]}}), &["node", "mode"]),
-        tool("set_model", "Change an agent's model and/or effort; takes effect on its next start.",
+        tool("set_model", "Change model or effort on next start. For Antigravity send only an exact agy model ID, which includes effort.",
             json!({"node": node, "model": s("Model name"), "effort": {"type": "string", "enum": ["low", "medium", "high"]}}), &["node"]),
         tool("set_cwd", "Change an agent's working directory (absolute, or relative to its current one). The directory must exist. Takes effect on its next start; the session resumes there. An agent mid-turn, including the caller itself, keeps its old directory until it is restarted (end_agent then resume_agent).",
             json!({"node": node, "cwd": s("New working directory")}), &["node", "cwd"]),
@@ -260,7 +303,7 @@ fn tools() -> Value {
         tool("answer_question", "Answer another agent's pending question (from list_pending_approvals, kind \"question\"). An agent cannot answer its own.",
             json!({"node": node, "id": s("Question id from list_pending_approvals"), "answers": {"type": "object", "description": "Question text -> chosen option label (a list of labels for multi-select, or free text)"}}),
             &["node", "id", "answers"]),
-    ])
+    ]
 }
 
 fn rpc_ok(id: &Value, result: Value) -> Value {
@@ -307,7 +350,37 @@ async fn handle_one(s: &AppState, caller: Option<String>, msg: &Value) -> Option
             }))
         }
         "ping" => rpc_ok(&id, json!({})),
-        "tools/list" => rpc_ok(&id, json!({"tools": tools()})),
+        "tools/list" => {
+            let mut list = tools();
+            // During a rolling upgrade an older host may not support this query.
+            // Leave the optional engine unconstrained rather than guess availability.
+            if let Ok(Value::Array(available)) = call_manager(s, caller, "_available_engines", json!({})).await {
+                for t in list.as_array_mut().unwrap() {
+                    if matches!(t["name"].as_str(), Some("delegate" | "spawn_agent")) {
+                        let props = &mut t["inputSchema"]["properties"];
+                        if available.is_empty() {
+                            props.as_object_mut().unwrap().remove("engine");
+                        } else {
+                            props["engine"]["enum"] = json!(available);
+                        }
+                        let mut help = String::from("Engine-specific model.");
+                        if available.iter().any(|e| e == "omp") {
+                            help.push_str(" For omp use provider/model, e.g. vercel/google/gemini-4-neon.");
+                        }
+                        if available.iter().any(|e| e == "antigravity") {
+                            help.push_str(" For antigravity use an exact agy models ID and omit effort. An explicit model overrides task_class.");
+                            props["task_class"] = json!({
+                                "type": "string",
+                                "enum": ["architecture", "diagnosis", "review", "feature", "visual", "regression", "logs", "evidence"],
+                                "description": "Only with explicit engine=antigravity. Architecture, diagnosis or review use gemini-helium-high. Scoped feature or visual iteration uses gemini-4-neon-high. Bounded regression, logs or evidence use gemini-4-carbon-medium."
+                            });
+                        }
+                        props["model"]["description"] = json!(help);
+                    }
+                }
+            }
+            rpc_ok(&id, json!({"tools": list}))
+        }
         "tools/call" => {
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));

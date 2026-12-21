@@ -338,7 +338,7 @@ pub fn start(step_ms: u64, em: Emitter, opts: StartOpts) -> Handle {
         let mut turns = 0u64;
         while let Some(cmd) = rx.recv().await {
             match cmd {
-                Cmd::Send(text) => {
+                Cmd::Send(text, _) => {
                     // A resumed session the engine no longer knows: exit before init, like claude --resume.
                     if turns == 0 && opts.resume_session_id.as_deref().is_some_and(|s| s.contains("expired")) {
                         alive2.store(false, Ordering::SeqCst);
@@ -382,7 +382,7 @@ pub fn start(step_ms: u64, em: Emitter, opts: StartOpts) -> Handle {
                                         let _ = tx.send(Some(answers));
                                     }
                                 }
-                                Some(Cmd::Send(_)) | Some(Cmd::Raw(_)) => {}
+                                Some(Cmd::Send(..)) | Some(Cmd::Raw(_)) => {}
                             }
                         }
                     }

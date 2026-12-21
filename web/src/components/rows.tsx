@@ -1,7 +1,7 @@
 // Transcript rows. `renderers` is the pluggable map from event kind to component: add a
 // kind by adding an entry here.
 import { createMemo, For, Show, type Component } from "solid-js";
-import { md, settledCut, userHtml } from "../markdown";
+import { md, settledCut, userHtml, withScreenshots } from "../markdown";
 import { asking, jumpTo, openNode, openTools, send, setOpenTools, tasks, tree, turn, type NodeLog, type Row } from "../store";
 import { STATUS_LABEL as TASK_LABEL } from "../tasks";
 import type { Ev } from "../types";
@@ -27,7 +27,8 @@ const toggleOpen = (key: string) => setOpenTools(key, (v) => !v);
 // Every row root carries data-seq, so a history-search jump can find it.
 export const renderers: Record<string, Component<RowProps>> = {
   user: (p) => <UserRow ev={p.ev} node={p.node} />,
-  text: (p) => <div class="row text" data-seq={p.ev.seq} innerHTML={md(p.ev.text ?? "")} />,
+  text: (p) => <div class="row text" data-seq={p.ev.seq} innerHTML={md(withScreenshots(p.ev.text ?? "", p.ev.screenshots))} />,
+  screenshot: (p) => <div class="row text" data-seq={p.ev.seq} innerHTML={md(withScreenshots("", p.ev.screenshots))} />,
   thinking: (p) => (
     <div class="row thinking" data-seq={p.ev.seq}>
       <details
@@ -84,7 +85,7 @@ export const renderers: Record<string, Component<RowProps>> = {
 };
 
 // what a progress note says, by the task's new state
-const PROGRESS_VERB: Record<string, string> = { started: "started", needs_you: "needs you", done: "finished", failed: "failed", update: "update" };
+const PROGRESS_VERB: Record<string, string> = { started: "started", needs_you: "needs you", done: "finished", failed: "failed" };
 const PROGRESS_ICON: Record<string, IconName> = { started: "st-working", update: "st-working", needs_you: "st-needs_you", done: "st-done", failed: "st-failed" };
 
 /** A short progress note in the main chat: a task started, needs the user, finished or failed,
@@ -94,13 +95,17 @@ function ProgressRow(p: RowProps) {
   const state = String(p.ev.state ?? "");
   return (
     <div class={"row slim progress " + state} data-seq={p.ev.seq} data-task={String(p.ev.task ?? "")}>
-      <span class={"slim-ic st " + state}>
+      <span class={"slim-ic st " + state} role={state === "update" ? "img" : undefined} aria-label={state === "update" ? "Progress update" : undefined}>
         <Icon name={PROGRESS_ICON[state] ?? "st-working"} />
       </span>
-      <a href={"?chat=" + id} onClick={openChild(id)}>
-        {String(p.ev.title ?? id)}
-      </a>
-      <span class="verb">{PROGRESS_VERB[state] ?? state}</span>
+      <div class="progress-head">
+        <a href={"?chat=" + id} onClick={openChild(id)}>
+          {String(p.ev.title ?? id)}
+        </a>
+        <Show when={state !== "update"}>
+          <span class="verb">{PROGRESS_VERB[state] ?? state}</span>
+        </Show>
+      </div>
       <Show when={p.ev.text && p.ev.text !== state}>
         <span class="what">{p.ev.text}</span>
       </Show>
@@ -284,7 +289,7 @@ function ReportCard(p: RowProps) {
           </a>
         </Show>
       </div>
-      <ReportBody text={String(p.ev.text ?? "")} keep={p.node + ":report:" + p.ev.seq} />
+      <ReportBody text={withScreenshots(String(p.ev.text ?? ""), p.ev.screenshots)} keep={p.node + ":report:" + p.ev.seq} />
     </div>
   );
 }

@@ -1,16 +1,19 @@
 // Native <dialog> elements, as in the vanilla app (showModal gives focus trapping,
 // Escape to close and inert background for free).
 import { createSignal, For, Show } from "solid-js";
-import { accentWarn, appliedTheme, engines, expectNewAgent, health, notifySettings, send, setTheme, setUserName, theme, tree, userName } from "../store";
+import { accentWarn, appliedTheme, engines, workspace, health, notifySettings, send, setTheme, setUserName, theme, tree, userName } from "../store";
 import { agentChoice } from "../agentChoice";
 import { ago } from "../routines";
 import { swatchColor, THEMES } from "../themes";
 import type { Avatar, EngineInfo } from "../types";
 import { AvatarPicker, rulesOf } from "./Profile";
-import { UpdatesSection } from "./Updates";
+import { UpgradeDialog, openUpgrade } from "./Updates";
+import { Dropdown } from "./Dropdown";
+import { modelItems } from "../menus";
 import { Icon } from "./icons";
 import { CodexLoginPanel } from "./CodexLogin";
 import { CodexPermsSetting } from "./CodexPerms";
+import { ProjectsFolder } from "./ProjectsFolder";
 import { McpTokens } from "./McpTokens";
 
 const SECTIONS: [string, string][] = [
@@ -48,10 +51,10 @@ const [newTitle, setNewTitle] = createSignal("New agent");
 const [isChild, setIsChild] = createSignal(false);
 
 // The project folder last used for a new top-level agent (per browser).
-const LAST_PROJECT = "ac.lastProject";
+const lastProjectKey = () => workspace() === "development" ? "ac.lastProject" : "ac.lastProject.life_admin";
 const lastProject = () => {
   try {
-    return localStorage.getItem(LAST_PROJECT) || "";
+    return localStorage.getItem(lastProjectKey()) || "";
   } catch {
     return "";
   }
@@ -96,7 +99,7 @@ function syncEngine(engine?: string) {
   setModelName(choice?.model ?? "");
 }
 
-export function openNewDialog(parentId: string | null, section?: { id: string; name: string }) {
+export function openNewDialog(parentId: string | null, section?: { id: string; name: string; folders?: string[] }) {
   const parent = parentId ? tree.nodes[parentId] : null;
   setNewParent(parentId);
   setNewSection(parent ? null : section?.id ?? null);
@@ -111,7 +114,9 @@ export function openNewDialog(parentId: string | null, section?: { id: string; n
   // a top-level agent is the main bot by default only while there is none
   const main = formNew.elements.namedItem("main") as HTMLInputElement | null;
   if (main) main.checked = !section && !tree.order.some((id) => tree.nodes[id]?.main);
-  el("cwd").value = parent ? "" : lastProject();
+  // A project-specific launch should never inherit a different project's last checkout.
+  const folders = section?.folders ?? [];
+  el("cwd").value = parent ? "" : section ? (folders.length === 1 ? folders[0] : "") : lastProject();
   const gitInit = formNew.elements.namedItem("git_init") as HTMLInputElement | null;
   if (gitInit) gitInit.checked = true;
   el("prompt").value = "";
@@ -155,6 +160,15 @@ function OmpSettingsPanel(props: { e: EngineInfo }) {
   const keyed = () => s().providers.filter((p) => p.key_env);
   return (
     <div class="omp-settings">
+      <Show when={s().gateway_catalog}>
+        <div class="set-row">
+          <span class="set-text">
+            <span class="set-label">Vercel AI Gateway</span>
+            <span class="set-desc">{s().providers.find((p) => p.id === "vercel")?.models.length} language models. Tool support varies by model.</span>
+          </span>
+          <button type="button" onClick={() => save({ refresh_gateway: true })}>Refresh models</button>
+        </div>
+      </Show>
       <For each={keyed()}>
         {(p) => {
           let inp!: HTMLInputElement;
@@ -242,7 +256,7 @@ function EngineHealthList() {
           <div class="eng-health" data-engine={e.name}>
             <div class="eng-line">
               <b>{e.label}</b>
-              <span class={"hint" + (bad(e.name) ? " warn" : "")}>{e.available ? login(e.name) : "CLI not found"}</span>
+              <span class={"hint" + (bad(e.name) ? " warn" : "")}>{e.available ? login(e.name) : e.name === "antigravity" ? "Unavailable" : "CLI not found"}</span>
             </div>
             <Show when={expiry(of(e.name))}>
               <div class={"hint" + (bad(e.name) ? " warn" : "")}>{expiry(of(e.name))}</div>
@@ -270,6 +284,15 @@ function EngineHealthList() {
             </Show>
             <Show when={e.name === "codex" && e.available}>
               <CodexLoginPanel signedIn={of("codex")?.logged_in === true} />
+            </Show>
+            <Show when={e.name === "antigravity"}>
+              <div class="set-acts">
+                <span class="hint">{e.available ? `${e.models.length} models from agy models. Effort is included in the model ID.` : e.note || "Check AGY_BIN."}</span>
+                <button type="button" class="btn small" id="refresh-agy-models"
+                  onClick={() => send({ op: "engine_settings", engine: "antigravity", settings: { refresh_models: true } })}>
+                  Refresh models
+                </button>
+              </div>
             </Show>
             <Show when={e.name === "omp" && e.settings}>
               <OmpSettingsPanel e={e} />
@@ -368,7 +391,12 @@ export function Dialogs() {
     return [...new Set([...(e?.models ?? []), ...(t.default_model ? [t.default_model] : [])])];
   };
   const eng = () => engines().find((x) => x.name === engineName());
+  const google = () => engineName() === "antigravity";
+  const catalog = () => google() ? eng()?.models ?? [] : modelOptions();
+  const stale = () => google() && (!eng()?.available || !catalog().includes(modelName()));
   const note = () => {
+    if (stale()) return "Google Antigravity selection unavailable. Refresh models in Settings > Engines or choose another model.";
+    if (google()) return "Runs agy acp. Effort is included in the model ID.";
     const e = eng();
     return e?.available ? (e.name === "mock" ? "Mock streams a scripted answer; no keys, no cost." : `Runs ${e.note || e.label} as a child process with its own login.`) : e?.note || "";
   };
@@ -381,6 +409,7 @@ export function Dialogs() {
           ref={formNew}
           onSubmit={(e) => {
             e.preventDefault();
+            if (stale()) return;
             // Optional: blank fields and no avatar picked leave the defaults (an avatar from the id).
             const profile = {
               persona: el("persona").value.trim(),
@@ -393,9 +422,9 @@ export function Dialogs() {
               op: "spawn",
               ...(custom ? { profile } : {}),
               parent: newParent(),
-              engine: el("engine").value,
-              model: el("model").value.trim(),
-              effort: el("effort").value,
+              engine: engineName(),
+              model: modelName(),
+              ...(!google() ? { effort: el("effort").value } : {}),
               title: el("title").value.trim(),
               cwd: el("cwd").value.trim(),
               mode: el("mode").value,
@@ -406,12 +435,10 @@ export function Dialogs() {
             });
             if (!newParent() && el("cwd").value.trim()) {
               try {
-                localStorage.setItem(LAST_PROJECT, el("cwd").value.trim());
+                localStorage.setItem(lastProjectKey(), el("cwd").value.trim());
               } catch {}
             }
             dlgNew.close();
-            // Open the new node when it arrives.
-            expectNewAgent();
           }}
         >
           <h2 id="dlg-new-title">{newTitle()}</h2>
@@ -428,31 +455,42 @@ export function Dialogs() {
                   required
                   onChange={(e) => syncEngine(e.currentTarget.value)}
                 >
+                  <Show when={google() && !eng()}><option value="antigravity" selected disabled>Google Antigravity (disabled)</option></Show>
                   <For each={engines()}>
                     {(e) => (
                       <option value={e.name} disabled={!e.available} selected={e.name === engineName()}>
                         {e.label}
-                        {e.available ? "" : " (not found)"}
+                        {e.available ? "" : " (unavailable)"}
                       </option>
                     )}
                   </For>
                 </select>
               </span>
             </label>
-            <label>
-              Model{" "}
-              <span class="select">
-                <select name="model" required onChange={(e) => setModelName(e.currentTarget.value)}>
-                  <For each={modelOptions()}>{(m) => <option value={m} selected={m === modelName()}>{m}</option>}</For>
-                </select>
-              </span>
-            </label>
+            <Show when={engineName() === "omp"} fallback={
+              <label>
+                Model{" "}
+                <span class="select">
+                  <select name="model" required onChange={(e) => setModelName(e.currentTarget.value)}>
+                    <Show when={stale()}><option value="" selected disabled>{modelName() || "Model"} (unavailable)</option></Show>
+                    <For each={catalog()}>{(m) => <option value={m} selected={m === modelName()}>{m}</option>}</For>
+                  </select>
+                </span>
+              </label>
+            }>
+              <div class="omp-picker">
+                <label for="new-omp-model">Model</label>
+                <input type="hidden" name="model" value={modelName()} />
+                <Dropdown id="new-omp-model" search="Search models" title={modelName()} label={<span>{modelName()}</span>}
+                  items={modelItems("omp", modelOptions(), modelName())} onPick={setModelName} />
+              </div>
+            </Show>
           </div>
           <div class="row2">
-            <label>
+            <label hidden={google()}>
               Effort{" "}
               <span class="select">
-                <select name="effort">
+                <select name="effort" disabled={google()}>
                   <option value="low">low</option>
                   <option value="medium">medium</option>
                   <option value="high">high</option>
@@ -525,13 +563,14 @@ export function Dialogs() {
             <button type="button" class="btn" data-close onClick={close}>
               Cancel
             </button>
-            <button type="submit" class="btn primary">
+            <button type="submit" class="btn primary" disabled={stale() || !eng()?.available}>
               Start
             </button>
           </div>
         </form>
       </dialog>
 
+      <UpgradeDialog />
       <dialog id="dlg-settings" class="settings" ref={dlgSettings} onClose={() => setSettingsOpen(false)}>
         <form method="dialog" id="form-settings">
           <nav class="set-nav" aria-label="Settings sections">
@@ -563,6 +602,7 @@ export function Dialogs() {
             <div class="set-body">
               <section class="set-sec" id="set-general">
                 <h3>General</h3>
+                <Show when={settingsOpen()}><ProjectsFolder /></Show>
                 <label class="set-row">
                   <span class="set-text">
                     <span class="set-label">Your name</span>
@@ -660,24 +700,31 @@ export function Dialogs() {
                           <Show when={!engines().some((e) => e.name === theme().default_engine)}>
                             <option value={theme().default_engine} selected>{theme().default_engine} (disabled)</option>
                           </Show>
-                          <For each={engines()}>{(e) => <option value={e.name} selected={e.name === theme().default_engine}>{e.label}{e.available ? "" : " (not found)"}</option>}</For>
+                          <For each={engines()}>{(e) => <option value={e.name} disabled={e.name === "antigravity" && !e.available} selected={e.name === theme().default_engine}>{e.label}{e.available ? "" : " (unavailable)"}</option>}</For>
                         </select>
                       </span>
                     </label>
-                    <label class="set-row">
-                      <span class="set-text">
-                        <span class="set-label">Model</span>
-                      </span>
-                      <span class="select">
-                        <select id="set-default-model" onChange={(e) => setTheme({ default_model: e.currentTarget.value })}>
-                          <For each={defaultModels()}>{(m) => <option value={m} selected={m === theme().default_model}>{m}</option>}</For>
-                        </select>
-                      </span>
-                    </label>
+                    <div class="set-row">
+                      <label class="set-text" for="set-default-model"><span class="set-label">Model</span></label>
+                      <Show when={theme().default_engine === "omp"} fallback={
+                        <span class="select">
+                          <select id="set-default-model" onChange={(e) => setTheme({ default_model: e.currentTarget.value })}>
+                            <For each={defaultModels()}>{(m) => {
+                              const missing = () => theme().default_engine === "antigravity" && !engines().some((e) => e.name === "antigravity" && e.available && e.models.includes(m));
+                              return <option value={m} disabled={missing()} selected={m === theme().default_model}>{m}{missing() ? " (unavailable)" : ""}</option>;
+                            }}</For>
+                          </select>
+                        </span>
+                      }>
+                        <Dropdown id="set-default-model" search="Search models" label={<span>{theme().default_model}</span>}
+                          items={modelItems("omp", defaultModels(), theme().default_model ?? "")} onPick={(v) => setTheme({ default_model: v })} />
+                      </Show>
+                    </div>
                   </Show>
                   <label class="set-row">
                     <span class="set-text">
                       <span class="set-label">Effort</span>
+                      <Show when={engines().some((e) => e.name === "antigravity")}><span class="set-desc">Antigravity uses the effort in its model ID instead.</span></Show>
                     </span>
                     <span class="select">
                       <select id="set-default-effort" onChange={(e) => setTheme({ default_effort: e.currentTarget.value })}>
@@ -731,7 +778,7 @@ export function Dialogs() {
               </section>
               <section class="set-sec" id="set-updates">
                 <h3>Updates</h3>
-                <UpdatesSection />
+                <button type="button" class="btn" onClick={openUpgrade}><Icon name="restart" /> Check for updates and restart</button>
               </section>
             </div>
           </div>

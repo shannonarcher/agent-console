@@ -1,9 +1,54 @@
 # Changelog
 
-All notable changes to Agent Console. Nightly builds are tagged `nightly-v<version>`
-on the `nightly` branch.
+The rolling nightly prerelease uses the `nightly` tag on the `nightly` branch.
 
 ## [Unreleased]
+
+## [0.1.20] - 2026-12-21 (nightly)
+
+### Added
+- Choose **Send next** to send one queued message after the current turn,
+  or **Send this now** to interrupt and send it immediately. Other messages
+  keep their order and attachments.
+- Change the shared projects folder in Settings or through MCP. New projects
+  use the new location immediately. Existing folders stay in place.
+- Enable Google Antigravity with the native agy CLI. Choose a model for
+  each child and mix engines within a project.
+- Check remaining Codex and Antigravity quota in the title bar. Open a ring
+  for details about individual limits and reset times.
+- Preview registered Markdown and JSON documents from chat.
+- Upgrade the web server and engine host from the sidebar. Compare versions,
+  wait for idle or upgrade now, and reconnect to chats after a state backup
+  and restart. Interrupted turns continue before their queued messages.
+- Switch between Development and Life Admin with separate agents, projects,
+  Main chats and task lists. Phones default to Life Admin and desktops to
+  Development. Star a workspace to change the default for this browser.
+- Resize the agent list, Tasks and agent details separately. Drag the inner
+  edge or focus it and use the arrow keys. Double-click or press Enter to reset.
+  Each browser remembers the widths.
+- Attach files and images with the **+** button, paste or drag and drop. Review
+  and remove individual files before sending, even without a text prompt (#18).
+- Show local PNGs from agent Markdown or the new `show_image` tool. Delegated
+  reports keep their screenshots after the original worktree is removed (#16).
+- Search Vercel AI Gateway language models in omp, including Gemini 4 Neon and
+  Amazon Ergo. Refresh the list from Settings or use the bundled catalog offline.
+
+### Changed
+- Unified sidebar sections and projects. Reorder projects, move whole agent
+  trees, or use **No project**. Existing placements migrate automatically.
+- **Merge into** combines project knowledge, libraries, pending edits and agents.
+  The Knowledge tab manages shared material for the selected agent's project.
+- Development coordinators now ask children to handle actionable feedback
+  and reuse the same child for follow-up work.
+
+### Fixed
+- After an unexpected host exit, eligible chats resume before their queue
+  runs. If recovery needs review, the queue waits for your decision.
+- Keep Settings, pinned actions and chat controls reachable on narrow screens.
+  Child progress appears below each title and multiline queue cards keep
+  their actions together.
+- Advertise available engines in the MCP launch tools. Explain how to enable a
+  missing omp engine and accept the native `vercel-ai-gateway/` prefix (#15).
 
 ## [0.1.19] - 2026-12-18 (nightly)
 

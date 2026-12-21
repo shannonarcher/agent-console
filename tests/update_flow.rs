@@ -72,6 +72,8 @@ fn copy_bins(to: &Path) -> (PathBuf, PathBuf) {
 
 async fn update_to(ui: &mut Browser, commit: &str) {
     ui.send(json!({"op": "update_check"})).await;
+    // Active-count broadcasts can still carry the previous check's result.
+    ui.wait("new check", |m| m["type"] == "update_status" && m["status"] == "checking").await;
     let st = ui.wait("available", |m| m["type"] == "update_status" && matches!(m["status"].as_str(), Some("available" | "error" | "up_to_date"))).await;
     assert_eq!(st["status"], "available", "{st}");
     assert_eq!(st["available"]["build"]["commit"], commit);
@@ -119,6 +121,7 @@ async fn updates_keep_state_and_roll_back_a_broken_build() {
     let (server, _) = copy_bins(&install);
     std::fs::create_dir_all(t.path().join("projects")).unwrap();
     let port = free_port();
+    assert_ne!(port, 4833);
     let base = format!("http://127.0.0.1:{port}");
     let _stop = StopOnDrop(port);
     let mut child = Command::new(&server)
@@ -129,7 +132,7 @@ async fn updates_keep_state_and_roll_back_a_broken_build() {
         .env("AGENT_CWD", t.path().join("projects"))
         .env("HOST_IDLE_EXIT_SECS", "30")
         .env("ENGINES", "mock")
-        .env("MOCK_STEP_MS", "1")
+        .env("MOCK_STEP_MS", "12")
         .env("IDLE_MINUTES", "0")
         .env("STATIC_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/static"))
         .env("UPDATE_BASE_URL", &rel)
@@ -168,14 +171,36 @@ async fn updates_keep_state_and_roll_back_a_broken_build() {
     // an older nightly than this build: up to date
     let pkg = t.path().join("pkg");
     copy_bins(&pkg);
-    release(&rel, &pkg, "0ld0000", 1_000, &["old"]);
+    // A source archive without git metadata has a build date of zero.
+    release(&rel, &pkg, "0ld0000", 0, &["old"]);
     ui.send(json!({"op": "update_check"})).await;
     ui.wait("up to date", |m| m["type"] == "update_status" && m["status"] == "up_to_date").await;
 
     // ---- a newer nightly: installed, restarted, everything still there ----
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     release(&rel, &pkg, "feed123", now + 3600, &["Skills library", "Draft PRs", "Update channels"]);
-    update_to(&mut ui, "feed123").await;
+    // Two independent active turns. Keep queued work behind its own turn.
+    ui.send(json!({"op":"spawn","engine":"mock","title":"Second"})).await;
+    let tr = ui.wait("second", |m| node_titled(m,"Second").is_some()).await;
+    let second = node_titled(&tr,"Second").unwrap()["id"].as_str().unwrap().to_string();
+    for id in [&mid, &second] {
+        ui.send(json!({"op":"send","node":id,"text":"slow long unfinished request"})).await;
+        ui.wait("active", |m| ev(m,id,"user")).await;
+        for text in ["fast queued alpha", "fast queued beta"] {
+            ui.send(json!({"op":"send","node":id,"text":text})).await;
+        }
+    }
+    ui.send(json!({"op":"update_check"})).await;
+    let found = ui.wait("available", |m| m["type"]=="update_status" && m["status"]=="available").await;
+    assert_eq!(found["active"],2);
+    ui.send(json!({"op":"update_install"})).await;
+    ui.wait("waiting", |m| m["type"]=="update_status" && m["status"]=="waiting").await;
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert_eq!(health(&base).await.unwrap()["version"],first["version"]);
+    ui.send(json!({"op":"update_cancel"})).await;
+    ui.wait("cancelled", |m| m["type"]=="update_status" && m["status"]=="available").await;
+    ui.send(json!({"op":"update_install","now":true})).await;
+    ui.wait("applying", |m| m["type"]=="update_status" && m["status"]=="applying").await;
     drop(ui);
     let h = wait_for_commit(&base, "feed123", 90).await;
     assert_eq!(h["version"]["channel"], "nightly");
@@ -186,6 +211,30 @@ async fn updates_keep_state_and_roll_back_a_broken_build() {
     assert!(hello["routines"].as_array().unwrap().iter().any(|r| r["id"] == rid.as_str()), "the routine survived");
     assert!(hello["skills"].as_array().unwrap().iter().any(|k| k["slug"] == "door-check"), "the skill survived");
     let (ev, card) = card_in(&base, &mid, "updated").await;
+    let saved: Value = serde_json::from_slice(&std::fs::read(state.join("updates/state-backup/tree.json")).unwrap()).unwrap();
+    assert_eq!(saved["upgrade"]["active"].as_object().unwrap().len(),2);
+    assert!(state.join("updates/state-backup").join(format!("{mid}.jsonl")).exists());
+    assert!(!state.join("updates/state-backup/updates").exists());
+    for id in [&mid, &second] {
+        let n = saved["nodes"].as_array().unwrap().iter().find(|n| n["id"]==*id).unwrap();
+        assert_eq!(n["queue"],json!(["fast queued alpha","fast queued beta"]));
+        let start = Instant::now();
+        loop {
+            let rows = history(&base,id).await;
+            let resumed = rows.iter().position(|e| e["text"]=="Resumed after console upgrade").unwrap();
+            if rows[resumed..].iter().filter(|e| e["kind"]=="stop").count() == 2 {
+                let users: Vec<_> = rows.iter().filter(|e| e["kind"]=="user").map(|e| e["text"].as_str().unwrap()).collect();
+                assert_eq!(users.iter().filter(|s|s.contains("unfinished request")).count(),1);
+                assert_eq!(users.last().unwrap(),&"fast queued alpha\n\nfast queued beta");
+                assert_eq!(users.iter().filter(|s|s.contains("queued alpha")).count(),1);
+                assert_eq!(rows[resumed..].iter().filter(|e| e["kind"]=="text").count(),2);
+                assert!(!rows.iter().any(|e|e["kind"]=="restarted"));
+                break;
+            }
+            assert!(start.elapsed()<Duration::from_secs(20),"resume stalled");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
     assert!(ev.iter().any(|e| e["kind"] == "user" && e["text"].as_str().unwrap_or("").contains("blue door")), "the chat survived");
     assert_eq!(card["count"].as_u64(), Some(3));
     assert!(card["to"].as_str().unwrap().contains("feed123"), "{card}");
@@ -210,6 +259,8 @@ async fn updates_keep_state_and_roll_back_a_broken_build() {
     let (ev, card) = card_in(&base, &mid, "rolled_back").await;
     let last: Value = serde_json::from_str(&std::fs::read_to_string(state.join("updates/last.json")).unwrap()).unwrap();
     assert_eq!(last["state"], "rolled_back", "{last}");
+    assert_eq!(ev.iter().filter(|e| e["text"] == "Resumed after console upgrade").count(), 1, "old checkpoint replayed");
+    assert_eq!(ev.iter().filter(|e| e["kind"] == "user" && e["text"].as_str().unwrap().contains("queued beta")).count(), 1);
     assert!(card["message"].as_str().unwrap().contains("health check"), "{card}");
     assert!(ev.iter().any(|e| e["kind"] == "user" && e["text"].as_str().unwrap_or("").contains("blue door")));
 

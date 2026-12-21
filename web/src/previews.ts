@@ -1,13 +1,21 @@
+import "./documents";
+
 // Markdown can be replaced on each stream frame or history remount. The custom
 // element follows the lifetime of that HTML, including in table cells.
 class ChatPreview extends HTMLElement {
   async connectedCallback() {
-    const { url, alt } = this.dataset;
-    if (!url || !alt || !crypto.subtle || this.querySelector("button, video")) return;
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(url));
-    if (!this.isConnected) return;
-    const id = Array.from(new Uint8Array(digest), (v) => v.toString(16).padStart(2, "0")).join("");
-    if (/\.mp4$/i.test(url)) {
+    const { url, alt, id: shot } = this.dataset;
+    if (!alt || this.querySelector("button, video")) return;
+    let id: string;
+    if (shot && /^[a-f0-9]{64}$/.test(shot)) {
+      id = "png-" + shot;
+    } else {
+      if (!url || !crypto.subtle) return;
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(url));
+      if (!this.isConnected) return;
+      id = Array.from(new Uint8Array(digest), (v) => v.toString(16).padStart(2, "0")).join("");
+    }
+    if (url && /\.mp4$/i.test(url)) {
       const video = document.createElement("video");
       video.setAttribute("aria-label", alt);
       video.playsInline = true;

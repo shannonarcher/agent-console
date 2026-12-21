@@ -151,7 +151,11 @@ pub fn start(override_bin: Option<&str>, em: Emitter, opts: StartOpts) -> Handle
             let mut req = 0u64;
             while let Some(cmd) = rx.recv().await {
                 let line = match cmd {
-                    Cmd::Send(text) => json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}).to_string(),
+                    Cmd::Send(text, images) => {
+                        let mut content = vec![json!({"type":"text","text":text})];
+                        content.extend(images.iter().filter_map(|i| i.block("claude")));
+                        json!({"type":"user","message":{"role":"user","content":content}}).to_string()
+                    }
                     Cmd::Interrupt => {
                         req += 1;
                         json!({"type": "control_request", "request_id": format!("int-{req}"), "request": {"subtype": "interrupt"}}).to_string()

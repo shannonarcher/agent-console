@@ -137,7 +137,8 @@ struct Driver {
     raw_tx: mpsc::UnboundedSender<String>,
     model: String,
     ready: bool,
-    queued: Vec<String>,
+    vision: bool,
+    queued: Vec<(String, Vec<crate::server::uploads::Image>)>,
     in_run: bool,
     run_started: Option<Instant>,
     session_id: Option<String>,
@@ -176,9 +177,9 @@ impl Driver {
         }
     }
 
-    fn prompt(&mut self, text: String) {
+    fn prompt(&mut self, text: String, images: Vec<crate::server::uploads::Image>) {
         if !self.ready {
-            self.queued.push(text);
+            self.queued.push((text, images));
             return;
         }
         if self.run_started.is_none() {
@@ -189,6 +190,10 @@ impl Driver {
         if self.in_run {
             p["streamingBehavior"] = json!("steer");
         }
+        if self.vision {
+            let blocks: Vec<_> = images.iter().filter_map(|i| i.block("omp")).collect();
+            if !blocks.is_empty() { p["images"] = Value::Array(blocks); }
+        }
         self.req("prompt", p);
     }
 
@@ -197,8 +202,8 @@ impl Driver {
         // small frames: deltas only, never the whole partial message each time
         self.req("filter", json!({"type": "set_event_filter", "events": null, "messageUpdates": "delta"}));
         self.req("state", json!({"type": "get_state"}));
-        for t in std::mem::take(&mut self.queued) {
-            self.prompt(t);
+        for (t, images) in std::mem::take(&mut self.queued) {
+            self.prompt(t, images);
         }
     }
 
@@ -495,6 +500,7 @@ pub struct Launch {
     pub agent_dir: PathBuf,
     pub policy: PathBuf,
     pub omp_model: String,
+    vision: bool,
     /// (env var, value) for the provider key.
     pub key: Option<(String, String)>,
     pub system_file: Option<PathBuf>,
@@ -541,7 +547,9 @@ pub fn prepare(state_dir: &Path, node: &str, cfg: &OmpConfig, opts: &StartOpts, 
         }
         None => None,
     };
-    Ok(Launch { agent_dir, policy: base.join("policy.yml"), omp_model: r.omp_model, key, system_file })
+    let vision = r.provider.as_ref().and_then(|p| p.models.iter().find(|m| m.id == r.model_id))
+        .and_then(|m| m.vision).unwrap_or(false);
+    Ok(Launch { agent_dir, vision, policy: base.join("policy.yml"), omp_model: r.omp_model, key, system_file })
 }
 
 /// The command line (after the binary) for an agent.
@@ -632,6 +640,7 @@ pub fn start(override_bin: Option<&str>, state_dir: &Path, em: Emitter, opts: St
             em,
             raw_tx: raw_tx.clone(),
             model,
+            vision: launch.vision,
             ready: false,
             queued: vec![],
             in_run: false,
@@ -654,7 +663,7 @@ pub fn start(override_bin: Option<&str>, state_dir: &Path, em: Emitter, opts: St
                     None => break,
                 },
                 cmd = rx.recv() => match cmd {
-                    Some(Cmd::Send(text)) => d.prompt(text),
+                    Some(Cmd::Send(text, images)) => d.prompt(text, images),
                     Some(Cmd::Interrupt) => d.interrupt(),
                     Some(Cmd::Permission { id, allow, message, always }) => d.answer_permission(&id, allow, message, always),
                     Some(Cmd::Answer { .. }) => {}
@@ -679,6 +688,7 @@ mod tests {
             em: Emitter { node: "a1".into(), generation: 1, sink },
             raw_tx,
             model: "vercel/anthropic/claude-sonnet-5.5".into(),
+            vision: true,
             ready: false,
             queued: vec![],
             in_run: false,
@@ -708,7 +718,7 @@ mod tests {
     fn a_turn_with_an_approval() {
         let (mut d, mut evs, mut raw) = driver();
         // a prompt before `ready` waits for it
-        d.prompt("hello".into());
+        d.prompt("hello".into(), vec![]);
         assert!(drain(&mut raw).is_empty());
         d.on_line(r#"{"type":"ready","protocolVersion":1}"#);
         let sent: Vec<Value> = drain(&mut raw).iter().map(|l| serde_json::from_str(l).unwrap()).collect();

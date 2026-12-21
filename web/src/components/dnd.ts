@@ -4,10 +4,10 @@
 // click still opens the agent. Escape cancels. One op is sent on drop; the sidebar
 // re-renders from the `layout` frame that comes back.
 import { createSignal } from "solid-js";
-import { layout, send, tree } from "../store";
+import { layout, send } from "../store";
 import { dropAgent, dropSection, moveChanges } from "../sections";
 
-export interface DragState { kind: "agent" | "section" | "project"; id: string }
+export interface DragState { kind: "agent" | "section"; id: string }
 export interface Line { top: number; left: number; width: number }
 
 const [dragging, setDragging] = createSignal<DragState | null>(null);
@@ -16,12 +16,9 @@ const [line, setLine] = createSignal<Line | null>(null);
 const [hoverSection, setHoverSection] = createSignal<string | null>(null);
 export { dragging, line, hoverSection };
 
-const folderOf = (id: string) => tree.nodes[id]?.project || tree.nodes[id]?.cwd || "";
-
 type Drop =
   | { kind: "agent"; section: string | null; target?: string; where?: "before" | "after" }
-  | { kind: "section"; target: string; where: "before" | "after" }
-  | { kind: "project"; target: string; where: "before" | "after" };
+  | { kind: "section"; target: string; where: "before" | "after" };
 
 let pending: { kind: DragState["kind"]; id: string; x: number; y: number; pointer: number } | null = null;
 let drop: Drop | null = null;
@@ -56,17 +53,6 @@ function locate(x: number, y: number) {
   setHoverSection(null);
   if (!treeEl || !el || !treeEl.contains(el)) return spring(null);
   const tr = treeEl.getBoundingClientRect();
-  if (d.kind === "project") {
-    spring(null);
-    const proj = el.closest<HTMLElement>(".project[data-project]");
-    if (!proj || proj.dataset.project === d.id) return;
-    const r = proj.getBoundingClientRect();
-    const h = proj.querySelector<HTMLElement>(":scope > .folder-row")!.getBoundingClientRect();
-    const where = y < r.top + r.height / 2 ? "before" : "after";
-    drop = { kind: "project", target: proj.dataset.project!, where };
-    setLine(lineAt(r, where === "before" ? h.top - 3 : r.bottom + 2, tr));
-    return;
-  }
   if (d.kind === "section") {
     spring(null);
     const sec = el.closest<HTMLElement>(".section[data-sec]");
@@ -80,7 +66,7 @@ function locate(x: number, y: number) {
     return;
   }
   // an agent: onto a header or an empty section (its end), next to an agent, or anywhere
-  // in Projects (no section)
+  // in No project
   const head = el.closest<HTMLElement>(".sec-head, .sec-empty");
   const secEl = el.closest<HTMLElement>(".section[data-sec]");
   if (head && secEl) {
@@ -88,7 +74,7 @@ function locate(x: number, y: number) {
     spring(sid);
     drop = { kind: "agent", section: sid };
     setHoverSection(sid);
-    const last = [...secEl.querySelectorAll<HTMLElement>(":scope > .sec-body > .tl")].pop();
+    const last = secEl.querySelector<HTMLElement>(":scope > .sec-body > .tl:last-child");
     const r = (last ?? head).getBoundingClientRect();
     setLine(lineAt(r, r.bottom, tr));
     return;
@@ -99,17 +85,13 @@ function locate(x: number, y: number) {
     const zone = tl.dataset.zone!;
     const section = zone === "none" ? null : zone;
     const target = tl.dataset.tl!;
-    // outside sections the agents are grouped by folder: a drop in another folder's group
-    // just takes the agent out of its section
-    if (section !== null || folderOf(target) === folderOf(d.id)) {
-      const r = tl.getBoundingClientRect();
-      const row = tl.querySelector<HTMLElement>(".node")!.getBoundingClientRect();
-      const where = y < row.top + row.height / 2 ? "before" : "after";
-      drop = { kind: "agent", section, target, where };
-      setLine(lineAt(r, where === "before" ? r.top : r.bottom, tr));
-      if (section) setHoverSection(section);
-      return;
-    }
+    const r = tl.getBoundingClientRect();
+    const row = tl.querySelector<HTMLElement>(".node")!.getBoundingClientRect();
+    const where = y < row.top + row.height / 2 ? "before" : "after";
+    drop = { kind: "agent", section, target, where };
+    setLine(lineAt(r, where === "before" ? r.top : r.bottom, tr));
+    if (section) setHoverSection(section);
+    return;
   }
   if (secEl) {
     const sid = secEl.dataset.sec!;
@@ -119,7 +101,7 @@ function locate(x: number, y: number) {
     setLine(lineAt(r, r.bottom, tr));
     return;
   }
-  const area = el.closest<HTMLElement>("#tree-projects, #tree-threads");
+  const area = el.closest<HTMLElement>("#tree-threads");
   if (area) {
     drop = { kind: "agent", section: null };
     const r = area.querySelector<HTMLElement>(".group-label")!.getBoundingClientRect();
@@ -174,14 +156,7 @@ function finish(commit: boolean) {
   window.addEventListener("click", swallow, { capture: true, once: true });
   setTimeout(() => window.removeEventListener("click", swallow, true), 0);
   if (!commit || !target) return;
-  if (target.kind === "project" && d.kind === "project") {
-    const paths = [...document.querySelectorAll<HTMLElement>("#tree-projects .project[data-project]")].map((e) => e.dataset.project!).filter((p) => p !== d.id);
-    const i = paths.indexOf(target.target);
-    if (i >= 0) {
-      const before = target.where === "before" ? target.target : paths[i + 1];
-      send({ op: "project_move", path: d.id, ...(before ? { before } : {}) });
-    }
-  } else if (target.kind === "section" && d.kind === "section") {
+  if (target.kind === "section" && d.kind === "section") {
     const index = dropSection(layout, d.id, target.target, target.where);
     const now = layout.sections.findIndex((s) => s.id === d.id);
     if (index !== null && index !== now) send({ op: "section_move", id: d.id, index });

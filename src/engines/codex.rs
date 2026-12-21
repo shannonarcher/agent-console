@@ -182,7 +182,7 @@ struct Driver {
     model: String,
     effort: Option<&'static str>,
     instructions: Option<String>,
-    queued: Vec<String>,
+    queued: Vec<(String, Vec<crate::server::uploads::Image>)>,
     in_turn: bool,
     started: Option<Instant>,
     /// Streamed text of the agent message / reasoning item in progress.
@@ -249,14 +249,14 @@ impl Driver {
         let model = result.get("model").and_then(Value::as_str).map(String::from).unwrap_or_else(|| self.model.clone());
         self.thread_id = Some(tid.clone());
         self.em.emit(EngineEvent::Init { session_id: tid, model: Some(model) });
-        for text in std::mem::take(&mut self.queued) {
-            self.prompt(text);
+        for (text, images) in std::mem::take(&mut self.queued) {
+            self.prompt(text, images);
         }
     }
 
-    fn prompt(&mut self, text: String) {
+    fn prompt(&mut self, text: String, images: Vec<crate::server::uploads::Image>) {
         let Some(tid) = self.thread_id.clone() else {
-            self.queued.push(text);
+            self.queued.push((text, images));
             return;
         };
         if !self.in_turn {
@@ -268,6 +268,7 @@ impl Driver {
         if let Some(e) = self.effort {
             p["effort"] = json!(e);
         }
+        p["input"].as_array_mut().unwrap().extend(images.iter().filter_map(|i| i.block("codex")));
         self.request("turn/start", p, Pending::Turn);
     }
 
@@ -760,7 +761,7 @@ pub fn start(override_bin: Option<&str>, em: Emitter, opts: StartOpts) -> Handle
                     None => break,
                 },
                 cmd = rx.recv() => match cmd {
-                    Some(Cmd::Send(text)) => d.prompt(text),
+                    Some(Cmd::Send(text, images)) => d.prompt(text, images),
                     Some(Cmd::Interrupt) => d.interrupt(),
                     Some(Cmd::Permission { id, .. }) if id.starts_with("ask-") => d.answer_question(&id, None),
                     Some(Cmd::Permission { id, allow, always, .. }) => d.answer_permission(&id, allow, always, false),
@@ -819,7 +820,7 @@ mod tests {
     fn serialized_turn(text: String) -> String {
         let (mut d, _evs, mut raw) = driver();
         d.thread_id = Some("00000000-0000-0000-0000-000000000001".into());
-        d.prompt(text);
+        d.prompt(text, vec![]);
         let line = raw.try_recv().unwrap();
         assert!(line.len() < 1_048_576, "serialized request: {} bytes", line.len());
         let rpc: Value = serde_json::from_str(&line).unwrap();
@@ -861,10 +862,27 @@ mod tests {
     }
 
     #[test]
+    fn resume_and_fallback_send_current_developer_instructions() {
+        let (mut d, _evs, mut raw) = driver();
+        d.resume_id = Some("old".into());
+        d.instructions = crate::agents::session_prompts("codex", Some("Console tools".into()), "Current role".into()).0;
+        d.handshake();
+        d.on_line(r#"{"id":1,"result":{"userAgent":"x"}}"#);
+        let resume: Value = serde_json::from_str(&drain(&mut raw).pop().unwrap()).unwrap();
+        assert_eq!(resume["method"], "thread/resume");
+        assert_eq!(resume["params"]["threadId"], "old");
+        assert_eq!(resume["params"]["developerInstructions"], "Console tools\n\nCurrent role");
+        d.on_line(r#"{"id":2,"error":{"message":"unknown thread"}}"#);
+        let fresh: Value = serde_json::from_str(&drain(&mut raw).pop().unwrap()).unwrap();
+        assert_eq!(fresh["method"], "thread/start");
+        assert_eq!(fresh["params"]["developerInstructions"], resume["params"]["developerInstructions"]);
+    }
+
+    #[test]
     fn handshake_thread_and_turn() {
         let (mut d, mut evs, mut raw) = driver();
         d.handshake();
-        d.prompt("hi".into()); // queued until the thread exists
+        d.prompt("hi".into(), vec![]); // queued until the thread exists
         d.on_line(r#"{"id":1,"result":{"userAgent":"x"}}"#);
         let out: Vec<Value> = drain(&mut raw).iter().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(out[0]["method"], "initialize");
@@ -918,14 +936,14 @@ mod tests {
         let policy = Arc::new(CodexPolicy::default());
         d.policy = Some((policy.clone(), vec!["a2".into(), "a1".into()]));
         d.thread_id = Some("th1".into());
-        d.prompt("one".into());
+        d.prompt("one".into(), vec![]);
         policy.set_default(false);
-        d.prompt("two".into());
+        d.prompt("two".into(), vec![]);
         policy.set_overrides(HashMap::from([("a1".to_string(), "bypass".to_string())]));
-        d.prompt("three".into());
+        d.prompt("three".into(), vec![]);
         policy.set_overrides(HashMap::from([("a1".to_string(), "bypass".to_string()), ("a2".to_string(), "console".to_string())]));
         assert_eq!(d.thread_params()["approvalPolicy"], "untrusted", "the chat's own choice beats its parent's");
-        d.prompt("four".into());
+        d.prompt("four".into(), vec![]);
         let out: Vec<Value> = drain(&mut raw).iter().map(|l| serde_json::from_str(l).unwrap()).collect();
         let pol: Vec<&str> = out.iter().map(|m| m["params"]["approvalPolicy"].as_str().unwrap()).collect();
         assert_eq!(pol, vec!["never", "untrusted", "never", "untrusted"]);

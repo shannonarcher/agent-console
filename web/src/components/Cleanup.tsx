@@ -2,7 +2,7 @@
 // delivered, or draft PR pushed) with what happens to each worktree, the ones that stay and
 // why, then Archive. Also the "Done, archive" button on report and PR cards.
 import { createSignal, For, Show } from "solid-js";
-import { cleanupPreview, openNode, send, setCleanupPreview, tree } from "../store";
+import { inWorkspace, cleanupPreview, openNode, send, setCleanupPreview, tree } from "../store";
 import { Icon } from "./icons";
 
 let dlg!: HTMLDialogElement;
@@ -15,7 +15,7 @@ export function openCleanup() {
 
 export function CleanupDialog() {
   const [skip, setSkip] = createSignal<Record<string, boolean>>({});
-  const items = () => cleanupPreview() ?? [];
+  const items = () => (cleanupPreview() ?? []).filter(i => inWorkspace(i.id));
   const ok = () => items().filter((i) => i.ok);
   const kept = () => items().filter((i) => !i.ok);
   const picked = () => ok().filter((i) => !skip()[i.id]);

@@ -18,7 +18,7 @@ pub(crate) enum SpawnReply {
     /// The browser: a toast, then the first prompt. `main`: it becomes the main bot.
     /// `request_id`: a script's tag, echoed in the `created` (or `error`) reply.
     /// `section`: the sidebar section a new top-level agent goes into.
-    Ui { client: Client, prompt: Option<String>, main: bool, request_id: Option<Value>, section: Option<String> },
+    Ui { workspace: crate::protocol::Workspace, client: Client, prompt: Option<String>, main: bool, request_id: Option<Value>, section: Option<String> },
     /// An MCP `spawn_agent` call: the first prompt, then the node as the tool result.
     Mcp { prompt: Option<String>, reply: oneshot::Sender<Result<Value, String>> },
     /// An MCP `delegate` call: a reporting child gets the brief; the parent's chat gets a
@@ -44,6 +44,7 @@ pub(crate) struct SpawnReq {
     pub reserved: Option<String>,
     /// A plain folder outside git: the agent works in it directly (B31).
     pub plain: bool,
+    explicit: bool,
 }
 
 pub(crate) struct SpawnDone {
@@ -56,7 +57,7 @@ enum Plan {
     Fresh { projects_dir: std::path::PathBuf, title: String, id: String },
     /// `init`: `git init` the folder if it is new or empty.
     Direct { path: String, init: bool },
-    Worktree { source: String, id: String, title: String },
+    Worktree { projects_dir: std::path::PathBuf, source: String, id: String, title: String },
 }
 
 impl Plan {
@@ -64,9 +65,22 @@ impl Plan {
         match self {
             Plan::Fresh { projects_dir, title, id } => workdir::fresh_project(&projects_dir, &title, &id),
             Plan::Direct { path, init } => workdir::direct(&path, init),
-            Plan::Worktree { source, id, title } => workdir::worktree(&source, &id, &title),
+            Plan::Worktree { projects_dir, source, id, title } => workdir::worktree(&projects_dir, &source, &id, &title),
         }
     }
+}
+
+// None defers to the theme when the folder is ready. Antigravity instead
+// requires an empty stored value because the exact model ID includes effort.
+fn spawn_effort(engine: &str, requested: Option<String>) -> Result<Option<String>, String> {
+    let effort = requested.filter(|e| !e.trim().is_empty());
+    if engine != "antigravity" {
+        return Ok(effort);
+    }
+    if effort.is_some() {
+        return Err("Antigravity effort is part of the model ID. Omit effort.".into());
+    }
+    Ok(Some(String::new()))
 }
 
 impl Manager {
@@ -119,7 +133,7 @@ impl Manager {
         reply: SpawnReply,
     ) -> Result<(), (String, SpawnReply)> {
         let parent = parent.and_then(|p| self.store.get(&p).cloned());
-        let (engine, model) = if matches!(reply, SpawnReply::Routine { .. }) {
+        let (engine, model) = if matches!(reply, SpawnReply::Routine { .. }) && engine != "antigravity" {
             // Routine runs already supply the owner's engine and the routine's model.
             if !self.registry.has(engine) {
                 return Err((format!("unknown engine {engine}"), reply));
@@ -132,6 +146,10 @@ impl Manager {
                 Ok(pair) => (pair.engine, pair.model),
                 Err(e) => return Err((e, reply)),
             }
+        };
+        let effort = match spawn_effort(&engine, effort) {
+            Ok(effort) => effort,
+            Err(e) => return Err((e, reply)),
         };
         let id = self.store.new_id(false);
         let t = title.clone().unwrap_or_default();
@@ -154,9 +172,9 @@ impl Manager {
                 Plan::Direct { path: home.to_string_lossy().to_string(), init: true }
             }
             // no project and no parent: a brand-new project folder
-            None => Plan::Fresh { projects_dir: self.projects_dir.clone(), title: t, id: id.clone() },
+            None => Plan::Fresh { projects_dir: self.projects.path().to_owned(), title: t, id: id.clone() },
             Some(source) => {
-                let path = std::path::Path::new(&self.default_cwd).join(&source).to_string_lossy().to_string();
+                let path = self.projects.path().join(&source).to_string_lossy().to_string();
                 let p = std::path::Path::new(&path);
                 // A worktree of a git project. A folder named explicitly that is empty is used
                 // directly and becomes this agent's new project; a missing one is an error; a
@@ -186,7 +204,7 @@ impl Manager {
                     // git-initialised unless the caller asked for a plain folder
                     Plan::Direct { path, init: git_init }
                 } else {
-                    Plan::Worktree { source: path, id: id.clone(), title: t }
+                    Plan::Worktree { projects_dir: self.projects.path().to_owned(), source: path, id: id.clone(), title: t }
                 }
             }
         };
@@ -203,7 +221,9 @@ impl Manager {
             reply,
             reserved,
             plain,
+            explicit,
         };
+        self.spawning += 1;
         let tx = self.spawn_tx.clone();
         tokio::task::spawn_blocking(move || {
             let wd = plan.run();
@@ -214,6 +234,7 @@ impl Manager {
 
     /// The folder is ready (or failed): create the node, start it, answer the requester.
     pub(crate) fn finish_spawn(&mut self, done: SpawnDone) {
+        self.spawning -= 1;
         let SpawnDone { req, wd } = done;
         if let Some(k) = &req.reserved {
             self.reserved.remove(k);
@@ -225,13 +246,22 @@ impl Manager {
         let engine = req.engine.as_str();
         let parent = req.parent.as_ref();
         let t = now_ms();
+        // Folder preparation runs off the actor. A parent may have moved meanwhile.
+        let workspace = if let Some(parent) = parent {
+            self.store.get(&parent.id).unwrap_or(parent).workspace
+        } else if let SpawnReply::Ui { workspace, .. } = &req.reply {
+            *workspace
+        } else {
+            Default::default()
+        };
         let n = TreeNode {
+            workspace,
             id: req.id.clone(),
             parent: parent.map(|p| p.id.clone()),
             title: req.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| format!("{} agent", Registry::label(engine))),
             engine: engine.into(),
             model: req.model,
-            effort: req.effort.filter(|e| !e.trim().is_empty()).unwrap_or_else(|| self.theme.default_effort.clone()),
+            effort: req.effort.unwrap_or_else(|| self.theme.default_effort.clone()),
             perm_mode: req.mode.or_else(|| parent.map(|p| p.perm_mode.clone())).unwrap_or_else(|| "auto".into()),
             allow_always: parent.map(|p| p.allow_always.clone()).unwrap_or_default(),
             ask_rules: vec![],
@@ -244,6 +274,9 @@ impl Manager {
             updated: t,
             usage: Usage::default(),
             queue: vec![],
+            queue_revision: crate::automation::random_hex(12),
+            queue_solo: 0,
+            queued_images: vec![],
             origin: req.origin,
             project: wd.project,
             branch: wd.branch,
@@ -262,10 +295,7 @@ impl Manager {
         };
         let id = n.id.clone();
         if n.main {
-            // at most one main bot
-            for m in self.store.tree.nodes.iter_mut() {
-                m.main = false;
-            }
+            self.assign_main(workspace, Some(&id));
         }
         self.store.add(n.clone());
         // Only successful user creations teach automatic mode. Keep the fixed pair
@@ -281,11 +311,17 @@ impl Manager {
                 // Reveal a successful + creation, even from a folded header. If the
                 // section disappeared while starting, fall back to normal placement.
                 let layout = &mut self.store.tree.layout;
-                placed = layout.place(&id, Some(s), crate::sections::Pos::End).is_ok();
+                placed = layout.section(s).is_some_and(|p| p.workspace == workspace)
+                    && layout.place(&id, Some(s), crate::sections::Pos::End).is_ok();
                 if placed {
                     let _ = layout.set_collapsed(s, false);
                 }
             }
+        }
+        if !placed && req.explicit && crate::sections::placeable(&n) && n.routine.is_none() {
+            let path = n.project.as_deref().unwrap_or(&n.cwd);
+            self.store.tree.layout.place_folder(path, &id, workspace);
+            placed = true;
         }
         self.emit_tree();
         if placed {
@@ -334,5 +370,21 @@ fn answer_err(reply: SpawnReply, e: String) {
             let _ = reply.send(Err(e));
         }
         SpawnReply::Routine { .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spawn_effort;
+
+    #[test]
+    fn antigravity_children_and_routines_never_inherit_default_effort() {
+        let stored = |engine, request| spawn_effort(engine, request).unwrap().unwrap_or_else(|| "high".into());
+        assert_eq!(stored("antigravity", None), "");
+        assert_eq!(stored("antigravity", Some(String::new())), "");
+        assert!(spawn_effort("antigravity", Some("medium".into())).is_err());
+        assert_eq!(stored("codex", None), "high");
+        assert_eq!(stored("codex", Some(String::new())), "high");
+        assert_eq!(stored("codex", Some("low".into())), "low");
     }
 }

@@ -1,6 +1,8 @@
 //! Engine backends. Each engine runs as tokio tasks and reports back through an
 //! unbounded channel of `Envelope`s into the agent manager; commands go the other
 //! way through a `Handle`.
+mod acp;
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod grok;
@@ -184,7 +186,7 @@ pub struct StartOpts {
 #[derive(Debug)]
 #[allow(dead_code)]
 pub enum Cmd {
-    Send(String),
+    Send(String, Vec<crate::server::uploads::Image>),
     Interrupt,
     Permission { id: String, allow: bool, message: Option<String>, always: bool },
     /// Answers to a Question: question text -> chosen label(s) or free text.
@@ -210,10 +212,16 @@ impl Handle {
         self.alive.load(Ordering::SeqCst)
     }
     pub fn send(&self, text: String) {
-        let _ = self.tx.send(Cmd::Send(text));
+        self.send_with_images(text, Vec::new());
+    }
+    pub fn send_with_images(&self, text: String, images: Vec<crate::server::uploads::Image>) -> bool {
+        self.is_alive() && self.tx.send(Cmd::Send(text, images)).is_ok()
     }
     pub fn interrupt(&self) {
-        let _ = self.tx.send(Cmd::Interrupt);
+        let _ = self.try_interrupt();
+    }
+    pub fn try_interrupt(&self) -> bool {
+        self.is_alive() && self.tx.send(Cmd::Interrupt).is_ok()
     }
     pub fn permission(&self, id: &str, allow: bool, message: Option<String>, always: bool) {
         let _ = self.tx.send(Cmd::Permission { id: id.to_string(), allow, message, always });
@@ -239,6 +247,10 @@ pub fn default_env_unset(engine: &str) -> &'static [&'static str] {
             "ANTHROPIC_VERTEX_BASE_URL",
             "CLAUDE_CODE_USE_BEDROCK",
             "CLAUDE_CODE_USE_VERTEX",
+        ],
+        "antigravity" => &[
+            "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL",
         ],
         "grok" => &["XAI_API_KEY", "XAI_BASE_URL", "GROK_API_KEY", "GROK_BASE_URL"],
         // Codex signs in with ChatGPT; an OpenAI key would bill an API account instead.
@@ -346,6 +358,7 @@ pub fn env_warning(engine: &str, setting: Option<&str>, present: impl Fn(&str) -
 pub struct Registry {
     pub enabled: Vec<String>,
     pub claude_bin: Option<String>,
+    pub agy: antigravity::Catalog,
     pub grok_bin: Option<String>,
     pub omp_bin: Option<String>,
     pub codex_bin: Option<String>,
@@ -364,6 +377,7 @@ impl Registry {
     pub fn label(name: &str) -> &'static str {
         match name {
             "claude" => "Claude Code",
+            "antigravity" => "Google Antigravity",
             "grok" => "Grok",
             "omp" => "omp (Oh My Pi)",
             "codex" => "Codex (OpenAI)",
@@ -374,6 +388,7 @@ impl Registry {
     pub fn default_model(name: &str) -> &'static str {
         match name {
             "claude" => "sonnet",
+            "antigravity" => "", // dynamic, see infos()
             "grok" => "grok-4.7",
             "omp" => omp_config::DEFAULT_MODEL,
             "codex" => codex::DEFAULT_MODEL,
@@ -394,8 +409,12 @@ impl Registry {
 
     pub fn infos(&self) -> Vec<EngineInfo> {
         let mut out = vec![];
-        for name in ["claude", "codex", "grok", "omp", "mock"] {
+        for name in ["claude", "codex", "grok", "omp", "antigravity", "mock"] {
             if !self.has(name) {
+                continue;
+            }
+            if name == "antigravity" {
+                out.push(self.agy.info());
                 continue;
             }
             if name == "omp" {
@@ -438,6 +457,7 @@ impl Registry {
     pub fn start(&self, engine: &str, emitter: Emitter, opts: StartOpts) -> Handle {
         match engine {
             "claude" => claude::start(self.claude_bin.as_deref(), emitter, opts),
+            "antigravity" => antigravity::start(self, emitter, opts),
             "grok" => grok::start(self.grok_bin.as_deref(), emitter, opts),
             "codex" => codex::start(self.codex_bin.as_deref(), emitter, opts),
             "omp" => omp::start(self.omp_bin.as_deref(), &self.state_dir, emitter, opts),

@@ -2,9 +2,10 @@
 // one-line update (needs-you first, highlighted), click to open the agent doing it;
 // recently closed ones collapse below. The status line in the chat head toggles it.
 import { createSignal, For, Show } from "solid-js";
-import { current, node, openNode, send, tasks, tree } from "../store";
+import { workspace, current, node, openNode, send, tasks, tree } from "../store";
 import { dueLabel, rootOf, since, STATUS_LABEL, statusLine, tasksOf, userTasks } from "../tasks";
 import type { Task } from "../types";
+import { ResizablePane } from "./ResizablePane";
 import { Icon, type IconName } from "./icons";
 import { railOpen, setRailOpen } from "./Profile";
 
@@ -82,6 +83,7 @@ export function TaskStatus() {
       <button
         type="button"
         id="task-status"
+        aria-label={"Tasks: " + text()}
         class={"chip-btn task-status" + (needs() ? " needs" : "") + (shown() ? " on" : "")}
         title="Tasks of this tree: show or hide the task panel"
         aria-pressed={shown()}
@@ -96,7 +98,7 @@ export function TaskStatus() {
         <span class={"tico " + ico()}>
           <Icon name={mine().open.length ? (`st-${ico()}` as IconName) : "checklist"} />
         </span>
-        {text()}
+        <span class="task-summary">{text()}</span>
       </button>
     </Show>
   );
@@ -185,7 +187,7 @@ export function TaskPanel() {
   useClock();
   const m = mine;
   return (
-    <aside id="tasks" hidden={!shown()} aria-label="Tasks">
+    <ResizablePane id="tasks" label="Tasks" hidden={!shown()}>
       <div class="tasks-head">
         <span class="tasks-title">Tasks</span>
         <span class="tasks-view" role="tablist" aria-label="Which tasks">
@@ -204,7 +206,7 @@ export function TaskPanel() {
       </div>
       <div class="tasks-body">
         <Show when={view() === "mine"}>
-          <AddUserTask />
+          <Show when={workspace()} keyed>{(_workspace) => <AddUserTask />}</Show>
         </Show>
         <ul class="task-list" id="tasks-open">
           <For each={m().open} fallback={<li class="none">{view() === "mine" ? "Nothing on your list. Add a to-do above, or ask any agent to." : "No open tasks. Work the main bot delegates shows up here."}</li>}>
@@ -220,6 +222,6 @@ export function TaskPanel() {
           </details>
         </Show>
       </div>
-    </aside>
+    </ResizablePane>
   );
 }

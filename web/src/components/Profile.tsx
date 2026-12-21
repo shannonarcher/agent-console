@@ -2,8 +2,10 @@
 // notes file (memory). The rail also has the agent's routines and the shared skills
 // library. All of it is edited in the right rail; the New dialog can set the profile at spawn.
 import { createEffect, createSignal, For, on, Show } from "solid-js";
-import { current, facts, factsVersion, memory, node, send, tree, userName } from "../store";
+import { KnowledgeTab } from "./Knowledge";
+import { current, facts, factsVersion, knowledgePending, memory, node, send, tree, userName } from "../store";
 import type { Avatar, Profile, TreeNode } from "../types";
+import { ResizablePane } from "./ResizablePane";
 import { Icon, stripeColor } from "./icons";
 import { RoutinesTab } from "./Routines";
 import { setOpenSkill, SkillsTab } from "./Skills";
@@ -90,7 +92,7 @@ export function setRailOpen(v: boolean) {
     localStorage.setItem(RAIL_KEY, v ? "1" : "0");
   } catch {}
 }
-type Tab = "profile" | "memory" | "routines" | "skills";
+type Tab = "profile" | "memory" | "routines" | "skills" | "knowledge";
 const [tab, setTab] = createSignal<Tab>("profile");
 /** Opens the rail on the Skills tab with one skill open (a skill card's Open). */
 export function showSkill(slug: string) {
@@ -317,10 +319,11 @@ export function Rail() {
     ["memory", "Memory"],
     ["routines", "Routines"],
     ["skills", "Skills"],
+    ["knowledge", knowledgePending() ? `Knowledge (${knowledgePending()})` : "Knowledge"],
   ];
   const shown = () => (tabs().some(([id]) => id === tab()) ? tab() : "profile");
   return (
-    <aside id="rail" hidden={!railOpen() || !n() || !!n()?.readonly} aria-label="Agent details">
+    <ResizablePane id="rail" label="Agent details" hidden={!railOpen() || !n() || !!n()?.readonly}>
       <Show when={n()}>
         <div class="rail-bar">
           <div class="rail-tabs" role="tablist">
@@ -350,8 +353,11 @@ export function Rail() {
           <Show when={shown() === "skills"}>
             <SkillsTab />
           </Show>
+          <Show when={shown() === "knowledge"}>
+            <KnowledgeTab n={n()!} />
+          </Show>
         </div>
       </Show>
-    </aside>
+    </ResizablePane>
   );
 }

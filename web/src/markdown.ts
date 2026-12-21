@@ -1,3 +1,5 @@
+import type { Screenshot } from "./types";
+
 // Small, safe markdown subset. Pure functions: string in, HTML string out.
 
 export const esc = (s: unknown): string =>
@@ -9,7 +11,7 @@ function snapshotUrl(raw: string): string | undefined {
   raw = raw.replaceAll("\\", "/");
   if (/^[a-z]:\//i.test(raw)) raw = "file:///" + raw;
   raw = raw.replace(/^file:\/\/\/([a-z]):\//i, (_, drive) => `file:///${drive.toUpperCase()}:/`).replaceAll(" ", "%20");
-  if (!/^file:\/\/\/[^/].*\.(?:png|mp4)$/i.test(raw) || /[?#]|%(?:2f|5c|25)/i.test(raw)) return;
+  if (!/^file:\/\/\/[^/].*\.(?:png|mp4|md|markdown|json)$/i.test(raw) || /[?#]|%(?:2f|5c|25)/i.test(raw)) return;
   try {
     const url = new URL(raw);
     if (url.host || url.href !== raw || /\p{Cc}/u.test(decodeURIComponent(raw))) return;
@@ -21,11 +23,11 @@ function snapshotUrl(raw: string): string | undefined {
 
 // Recognize links before formatting text so labels and destinations cannot inject
 // markup. Preserve literal code spans and ordinary user text.
-function links(s: string, literal: boolean): string {
+function links(s: string, literal: boolean, inert = false): string {
   const plain = (v: string) => literal ? esc(v) : emphasis(esc(v));
   let html = "";
   let start = 0;
-  for (const m of s.matchAll(/`[^`]+`|(!?)\[([^[\]\n]*)\]\(((?:file:\/\/\/|[a-z]:[\\/])[^()\n]*?\.(?:png|mp4)|[^()\s]+)(?:\s+"[^"\n]*")?\)/gi)) {
+  for (const m of s.matchAll(/`[^`]+`|(!?)\[([^[\]\n]*)\]\(((?:file:\/\/\/|[a-z]:[\\/])[^()\n]*?\.(?:png|mp4|md|markdown|json)|[^()\s]+)(?:\s+"[^"\n]*")?\)/gi)) {
     const [token, image, label, href] = m;
     html += plain(s.slice(start, m.index));
     start = m.index + token.length;
@@ -33,15 +35,28 @@ function links(s: string, literal: boolean): string {
       html += literal ? esc(token) : `<code>${esc(token.slice(1, -1))}</code>`;
       continue;
     }
+    if (inert) {
+      html += esc(token);
+      continue;
+    }
     const url = snapshotUrl(href);
     const alt = esc(label.trim() || "Image");
-    if (url) {
+    if (image && /^attachment:[a-f0-9]{64}$/.test(href)) {
+      html += '<chat-preview data-id="' + href.slice(11) + '" data-alt="' + alt + '">' + alt + ' (preview unavailable)</chat-preview>';
+    } else if (url && /\.(?:md|markdown|json)$/i.test(url)) {
+      const title = esc(label.trim() || decodeURIComponent(url.split("/").at(-1)!));
+      html += `<chat-document data-url="${esc(url)}" data-title="${title}">${title} (preview unavailable)</chat-document>`;
+    } else if (url) {
       html += `<chat-preview data-url="${esc(url)}" data-alt="${alt}">${alt} (preview unavailable)</chat-preview>`;
     } else if ((!literal || image) && /^https?:\/\//i.test(href)) {
       html += `<a href="${esc(href)}" target="_blank" rel="noopener${image ? " noreferrer" : ""}">${image ? alt : emphasis(esc(label))}</a>`;
     } else {
       html += image ? `${alt} (preview unavailable)` : esc(token);
     }
+  }
+  // Stacked cards need no separator line between them.
+  if (html.includes("</chat-document>")) {
+    html = html.replace(/<\/chat-document>\s*·\s*(?=<chat-document )/g, "</chat-document>");
   }
   return html + plain(s.slice(start));
 }
@@ -72,7 +87,7 @@ function cells(line: string): string[] {
   return parts.map((s) => s.replace(/\\\|/g, "|"));
 }
 
-function tableAt(lines: string[], i: number) {
+function tableAt(lines: string[], i: number, format: typeof inline) {
   const divider = lines[i + 1];
   if (!divider?.includes("|") || !lines[i].includes("|") || !/^[\s|:-]+$/.test(divider)) return;
   const markers = cells(divider);
@@ -82,7 +97,7 @@ function tableAt(lines: string[], i: number) {
   const alignment = markers.map((s) => s.endsWith(":") ? (s.startsWith(":") ? "center" : "right") : "left");
   const row = (values: string[], tag: "th" | "td") => {
     const scope = tag === "th" ? ' scope="col"' : "";
-    return "<tr>" + values.map((v, j) => `<${tag}${scope} class="${alignment[j]}">${inline(v)}</${tag}>`).join("") + "</tr>";
+    return "<tr>" + values.map((v, j) => `<${tag}${scope} class="${alignment[j]}">${format(v)}</${tag}>`).join("") + "</tr>";
   };
   const body: string[] = [];
   let end = i + 2;
@@ -102,16 +117,55 @@ export function userHtml(text: string): string {
   return render(text, true);
 }
 
+// Resolve a captured image in place. A separate tool attachment or one from
+// earlier in a child's turn follows the text, even when the report was clipped.
+export function withScreenshots(text: string, shots?: Screenshot[]): string {
+  const shown = new Set<string>();
+  for (const { id, alt, token } of shots ?? []) {
+    if (!/^[a-f0-9]{64}$/.test(id)) continue;
+    const label = alt.replace(/[\[\]\r\n|\x60]/g, " ").trim() || "Screenshot";
+    const image = "![" + label + "](attachment:" + id + ")";
+    if (token && text.includes(token)) text = text.replaceAll(token, () => image);
+    else if (!shown.has(id)) text += "\n\n" + image;
+    shown.add(id);
+  }
+  return text;
+}
+
 export function md(text: string): string {
   return render(text, false);
 }
 
-function render(text: string, literal: boolean): string {
+// Validate first, then indent the original tokens so even large IDs, duplicate
+// keys and exponential notation survive. Bound indentation on deep inputs.
+export function prettyJson(source: string): string {
+  JSON.parse(source);
+  let text = "";
+  let depth = 0;
+  let prev = "";
+  const newline = () => "\n" + "  ".repeat(Math.min(depth, 16));
+  for (const [token] of source.matchAll(/"(?:\\.|[^"\\])*"|[^\s{}[\],:"]+|\S/g)) {
+    const close = token === "}" || token === "]";
+    if (close) depth--;
+    if (prev === "," || (prev === "{" || prev === "[") !== close) text += newline();
+    text += token === ":" ? ": " : token;
+    if (token === "{" || token === "[") depth++;
+    prev = token;
+  }
+  return text;
+}
+
+// No navigable links, image requests or recursive previews inside documents.
+export function documentHtml(text: string): string {
+  return render(text, false, (s) => links(s, false, true));
+}
+
+function render(text: string, literal: boolean, format = inline): string {
   const out: string[] = [];
   const lines = String(text).split("\n");
   let para: string[] = [];
   const flush = () => {
-    if (para.length) out.push(literal ? para.join("\n") : `<p>${para.map(inline).join("<br>")}</p>`);
+    if (para.length) out.push(literal ? para.join("\n") : `<p>${para.map(format).join("<br>")}</p>`);
     para = [];
   };
   let i = 0;
@@ -130,7 +184,7 @@ function render(text: string, literal: boolean): string {
       }
       continue;
     }
-    const table = tableAt(lines, i);
+    const table = tableAt(lines, i, format);
     if (table) {
       flush();
       out.push(table.html);
@@ -144,7 +198,7 @@ function render(text: string, literal: boolean): string {
     const h = l.match(/^(#{1,3})\s+(.*)/);
     if (h) {
       flush();
-      out.push(`<h${h[1].length}>${inline(h[2])}</h${h[1].length}>`);
+      out.push(`<h${h[1].length}>${format(h[2])}</h${h[1].length}>`);
       i++;
       continue;
     }
@@ -153,7 +207,7 @@ function render(text: string, literal: boolean): string {
       const ordered = /^\s*\d+\./.test(l);
       const items: string[] = [];
       while (i < lines.length && /^\s*([-*]|\d+\.)\s+/.test(lines[i])) items.push(lines[i++].replace(/^\s*([-*]|\d+\.)\s+/, ""));
-      out.push(`<${ordered ? "ol" : "ul"}>${items.map((x) => `<li>${inline(x)}</li>`).join("")}</${ordered ? "ol" : "ul"}>`);
+      out.push(`<${ordered ? "ol" : "ul"}>${items.map((x) => `<li>${format(x)}</li>`).join("")}</${ordered ? "ol" : "ul"}>`);
       continue;
     }
     if (!l.trim()) {

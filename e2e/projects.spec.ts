@@ -27,10 +27,10 @@ async function mcp(tool: string, args: Record<string, unknown>) {
 
 const ids: Record<string, string> = {};
 const folders = { alpha: "/tmp/proj-alpha", beta: "/tmp/proj-beta", gamma: "/tmp/proj-gamma" };
-const grp = (page: Page, path: string) => page.locator("#tree-projects .project[data-project=" + JSON.stringify(path) + "]");
-const frow = (page: Page, path: string) => grp(page, path).locator("> .folder-row");
+const grp = (page: Page, path: string) => page.locator("#tree-sections .section[data-project=" + JSON.stringify(path) + "]");
+const frow = (page: Page, path: string) => grp(page, path).locator("> .sec-head");
 const order = (page: Page) =>
-  page.locator("#tree-projects .project[data-project]").evaluateAll((els) =>
+  page.locator("#tree-sections .section[data-project]").evaluateAll((els) =>
     els.map((e) => (e as HTMLElement).dataset.project!).filter((p) => p.startsWith("/tmp/proj-")),
   );
 
@@ -57,8 +57,13 @@ test("projects: drag, menu, keyboard, and the order survives reload and restart"
   }
   ids.beta2 = (await mcp("spawn_agent", { title: "Project beta two", engine: "mock", cwd: folders.beta })).id;
   for (const p of Object.values(folders)) await expect(grp(page, p)).toBeVisible();
+  // The project-specific launcher suggests its own checkout.
+  await frow(page, folders.alpha).hover();
+  await frow(page, folders.alpha).locator('[data-act="new"]').click();
+  await expect(page.locator('#dlg-new [name="cwd"]')).toHaveValue(folders.alpha);
+  await page.keyboard.press("Escape");
   // fold every project so all folder rows fit on screen
-  for (const f of await page.locator("#tree-projects .project > .folder-row").all()) {
+  for (const f of await page.locator("#tree-sections .section > .sec-head").all()) {
     if ((await f.getAttribute("aria-expanded")) === "true") await f.click();
   }
   const start = await order(page);
@@ -117,4 +122,35 @@ test("projects: drag, menu, keyboard, and the order survives reload and restart"
   await expect.poll(() => order(page)).toEqual([folders.gamma, folders.alpha, folders.beta, "/tmp/proj-delta"]);
 
   for (const k of Object.keys(ids)) await mcp("delete_agent", { node: ids[k] });
+  for (const group of (await mcp("list_sections", {})).sections) {
+    if (group.name.startsWith("proj-")) await mcp("section_delete", { section: group.id });
+  }
+});
+
+test("Settings shows folder errors and saves and resets without closing", async ({ page, baseURL }) => {
+  test.skip(process.env.SERVER !== "rust" || process.env.STATE_DIR !== "/tmp/state" ||
+    process.env.ENGINES !== "mock" || baseURL !== "http://127.0.0.1:4810", "isolated Rust fixture only");
+  await page.goto("/");
+  await page.locator("#btn-settings").click();
+  const row = page.locator(".projects-folder");
+  const field = row.getByLabel("Projects folder");
+  await expect(field).toHaveValue("/tmp/projects");
+  await field.fill("relative");
+  await field.press("Enter");
+  await expect(field).toHaveAttribute("aria-invalid", "true");
+  await expect(row.getByRole("alert")).toContainText("absolute");
+  await expect(row).toContainText("Current folder is /tmp/projects");
+  try {
+    await field.fill("/tmp/settings-projects");
+    await row.getByRole("button", { name: "Save" }).click();
+    await expect(row.getByRole("status")).toContainText("saved");
+    await expect(field).toHaveValue("/tmp/settings-projects");
+    await expect(row.getByRole("alert")).toBeEmpty();
+    expect((await mcp("get_projects_dir", {})).projects_dir).toBe("/tmp/settings-projects");
+    await mcp("set_projects_dir", { path: "/tmp/chat-projects" });
+    await expect(field).toHaveValue("/tmp/chat-projects");
+  } finally {
+    await row.getByRole("button", { name: "Reset" }).click();
+    await expect(field).toHaveValue("/tmp/projects");
+  }
 });

@@ -148,6 +148,7 @@ test("skills: a skill card, the Skills view, and a draft PR card", async ({ page
 test("updates: Settings > Updates shows the build, the channel and the daily update", async ({ page }) => {
   await openMain(page);
   await page.locator("#btn-settings").click();
+  await page.locator("#set-updates button").click();
   const up = page.locator("#updates");
   await expect(up).toBeVisible();
   await expect(up.locator("#up-current")).toContainText("Local build");
@@ -157,7 +158,7 @@ test("updates: Settings > Updates shows the build, the channel and the daily upd
   await up.locator("#up-channel-nightly").click();
   await expect(up.locator("#up-channel-nightly")).toHaveAttribute("aria-checked", "true");
   await up.scrollIntoViewIfNeeded();
-  await page.locator("#dlg-settings").screenshot({ path: `${SHOT}/39-settings-updates.png`, animations: "disabled" });
+  await page.locator("#dlg-upgrade").screenshot({ path: `${SHOT}/39-settings-updates.png`, animations: "disabled" });
   await up.locator("#up-channel-stable").click();
   await expect(up.locator("#up-channel-stable")).toHaveAttribute("aria-checked", "true");
 });

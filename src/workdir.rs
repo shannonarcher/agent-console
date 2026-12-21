@@ -1,7 +1,7 @@
 //! Working folders for agents: every agent gets a folder no other live agent uses.
 //!
 //! - Pointed at an existing project (or a child of another agent): a git worktree of that
-//!   project on its own branch `agent/<id>-<slug>`, in a sibling `<repo>-worktrees/` folder.
+//!   project on its own branch `agent/<id>-<slug>`, in the projects folder under a `<repo>-worktrees/` folder.
 //!   A project that is not a git repository yet is `git init`ed first.
 //! - No project (a brand-new top-level agent): a fresh folder `<projects dir>/<slug>`,
 //!   `git init`ed.
@@ -94,7 +94,9 @@ pub fn in_repo(path: &str) -> bool {
 /// (B31): a folder of the user's files is never turned into a repository.
 fn ensure_repo(dir: &Path, may_init: bool) -> Result<PathBuf, String> {
     let mut fresh = false;
-    if git(dir, &["rev-parse", "--show-toplevel"]).is_err() {
+    // An empty project needs its own repository even when the projects folder
+    // happens to be inside another checkout. Never commit to that ancestor.
+    if (may_init && is_empty_dir(dir)) || git(dir, &["rev-parse", "--show-toplevel"]).is_err() {
         if holds_repos(dir) {
             return Err(format!("{} holds git repositories; the console never turns it into one", display(dir)));
         }
@@ -247,7 +249,7 @@ pub fn fresh_project(projects_dir: &Path, title: &str, id: &str) -> Result<Workd
     let name = Some(slug(title)).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("agent-{id}"));
     std::fs::create_dir_all(projects_dir).map_err(|e| format!("cannot create {}: {e}", projects_dir.display()))?;
     let dir = unique(&projects_dir.join(name));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    std::fs::create_dir(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     ensure_repo(&dir, true)?;
     let cwd = display(&canon(&dir));
     Ok(Workdir { branch: branch_of(&cwd), cwd, project: None })
@@ -270,9 +272,9 @@ pub fn direct(path: &str, init: bool) -> Result<Workdir, String> {
 }
 
 /// A new git worktree of the project at `source` (git-initialised first if needed), on
-/// branch `agent/<id>-<slug>`, in `<repo parent>/<repo name>-worktrees/<id>-<slug>`. If
+/// branch `agent/<id>-<slug>`, in `<projects dir>/<repo name>-worktrees/<id>-<slug>`. If
 /// `source` is a subfolder of the repository, the agent works in the same subfolder.
-pub fn worktree(source: &str, id: &str, title: &str) -> Result<Workdir, String> {
+pub fn worktree(projects_dir: &Path, source: &str, id: &str, title: &str) -> Result<Workdir, String> {
     let src = PathBuf::from(source);
     if !src.is_dir() {
         return Err(format!("not a directory: {source}"));
@@ -281,7 +283,7 @@ pub fn worktree(source: &str, id: &str, title: &str) -> Result<Workdir, String> 
     let root = canon(&root);
     let src_c = canon(&src);
     let rel = src_c.strip_prefix(&root).map(Path::to_path_buf).unwrap_or_default();
-    // Worktrees of worktrees still live next to the main checkout: <main>-worktrees/.
+    // Group even nested worktrees by the name of the main checkout.
     let main = git(&root, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .ok()
         .map(PathBuf::from)
@@ -289,10 +291,9 @@ pub fn worktree(source: &str, id: &str, title: &str) -> Result<Workdir, String> 
         .and_then(|d| d.parent().map(canon))
         .unwrap_or_else(|| root.clone());
     let repo_name = main.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "project".into());
-    let parent = main.parent().map(Path::to_path_buf).unwrap_or_else(|| main.clone());
     let s = slug(title);
     let leaf = if s.is_empty() { id.to_string() } else { format!("{id}-{s}") };
-    let dir = unique(&parent.join(format!("{repo_name}-worktrees")).join(&leaf));
+    let dir = unique(&projects_dir.join(format!("{repo_name}-worktrees")).join(&leaf));
     let mut branch = format!("agent/{leaf}");
     let mut i = 2;
     while git(&root, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).is_ok() {
@@ -338,6 +339,14 @@ mod tests {
     }
 
     #[test]
+    fn projects_folder_inside_a_checkout() {
+        let t = tempfile::tempdir().unwrap();
+        let outer = fresh_project(t.path(), "outer", "a1").unwrap();
+        let inner = fresh_project(&Path::new(&outer.cwd).join("nested"), "inner", "a2").unwrap();
+        assert!(Path::new(&inner.cwd).join(".git").is_dir());
+    }
+
+    #[test]
     fn fresh_worktree_and_direct() {
         let t = tempfile::tempdir().unwrap();
         let projects = t.path().join("projects");
@@ -349,8 +358,8 @@ mod tests {
         assert_ne!(key(&a.cwd), key(&b.cwd));
 
         // two agents on the same project get two worktrees on two branches
-        let w1 = worktree(&a.cwd, "a3", "Board UI").unwrap();
-        let w2 = worktree(&a.cwd, "a4", "Board UI").unwrap();
+        let w1 = worktree(&projects, &a.cwd, "a3", "Board UI").unwrap();
+        let w2 = worktree(&projects, &a.cwd, "a4", "Board UI").unwrap();
         assert_ne!(key(&w1.cwd), key(&w2.cwd));
         assert_eq!(w1.branch.as_deref(), Some("agent/a3-board-ui"));
         assert_eq!(branch_of(&w1.cwd).as_deref(), Some("agent/a3-board-ui"));
@@ -360,7 +369,7 @@ mod tests {
         std::fs::write(Path::new(&w1.cwd).join("f.txt"), "x").unwrap();
         git(Path::new(&w1.cwd), &["add", "f.txt"]).unwrap();
         git(Path::new(&w1.cwd), &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "f"]).unwrap();
-        let c = worktree(&w1.cwd, "a5", "child").unwrap();
+        let c = worktree(&projects, &w1.cwd, "a5", "child").unwrap();
         assert!(Path::new(&c.cwd).join("f.txt").exists());
 
         // a plain folder of the user's files is never turned into a repo (B31): no worktree of
@@ -368,7 +377,7 @@ mod tests {
         let plain = t.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         std::fs::write(plain.join("readme.md"), "hi").unwrap();
-        let e = worktree(&plain.to_string_lossy(), "a6", "").unwrap_err();
+        let e = worktree(&projects, &plain.to_string_lossy(), "a6", "").unwrap_err();
         assert!(e.contains("not a git repository"), "{e}");
         let p = direct(&plain.to_string_lossy(), true).unwrap();
         assert!(p.branch.is_none() && !plain.join(".git").exists(), "{p:?}");
@@ -380,7 +389,7 @@ mod tests {
         std::fs::write(Path::new(&w1.cwd).join("web/app.ts"), "x").unwrap();
         git(Path::new(&w1.cwd), &["add", "web"]).unwrap();
         git(Path::new(&w1.cwd), &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "web"]).unwrap();
-        let s = worktree(&Path::new(&w1.cwd).join("web").to_string_lossy(), "a7", "web").unwrap();
+        let s = worktree(&projects, &Path::new(&w1.cwd).join("web").to_string_lossy(), "a7", "web").unwrap();
         assert!(s.cwd.replace('\\', "/").ends_with("tic-tac-toe-worktrees/a7-web/web"), "{}", s.cwd);
         assert!(Path::new(&s.cwd).join("app.ts").exists());
 
@@ -391,7 +400,7 @@ mod tests {
             std::fs::create_dir_all(app.join(f).parent().unwrap()).unwrap();
             std::fs::write(app.join(f), body).unwrap();
         }
-        assert!(worktree(&app.to_string_lossy(), "a8", "app").is_err());
+        assert!(worktree(&projects, &app.to_string_lossy(), "a8", "app").is_err());
         assert!(!app.join(".git").exists() && !app.join(".gitignore").exists());
         // an empty folder may become a new project, with the console's .gitignore
         let empty = t.path().join("empty");
@@ -407,7 +416,7 @@ mod tests {
         assert!(is_workspace(&ws.to_string_lossy()));
         assert!(!is_workspace(&inner.cwd), "a repository is not a workspace");
         assert!(!is_workspace(&plain.to_string_lossy()));
-        let e = worktree(&ws.to_string_lossy(), "b2", "x").unwrap_err();
+        let e = worktree(&projects, &ws.to_string_lossy(), "b2", "x").unwrap_err();
         assert!(e.contains("holds git repositories"), "{e}");
         assert!(!ws.join(".git").exists() && !ws.join(".gitignore").exists());
         let deep = t.path().join("deep");

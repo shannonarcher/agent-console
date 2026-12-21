@@ -58,6 +58,17 @@ pub(super) struct ReadyCompaction {
     by: String,
 }
 
+/// Context-only engines cache the project role with the profile. A rename or
+/// workspace move can change it without a new compaction. Engines with system
+/// instructions already refresh the profile on resume and need no history replay.
+pub(super) fn context_mark(session: &str, k: u64, engine: &str, role: Option<super::delegate::Coordinator>) -> String {
+    if !super::has_system_prompt(engine) && role == Some(super::delegate::Coordinator::Project) {
+        format!("{session}#{k}:project")
+    } else {
+        format!("{session}#{k}")
+    }
+}
+
 impl Manager {
     /// The latest compaction of an agent (read from disk once, then cached).
     pub(super) fn latest_compaction(&mut self, id: &str) -> Option<Compaction> {
@@ -176,7 +187,9 @@ impl Manager {
             Some(c) if nothing_older => c.summary.clone(),
             _ => render_summary(&state, k, up_to_seq),
         };
-        let model = if nothing_older { MECHANICAL.to_string() } else { Registry::summary_model(&n.engine, &n.model, self.compact_model.as_deref()) };
+        // ACP has no verified unsaved, tool-free summary mode.
+        let local = nothing_older || n.engine == "antigravity";
+        let model = if local { MECHANICAL.to_string() } else { Registry::summary_model(&n.engine, &n.model, self.compact_model.as_deref()) };
         self.compact_token += 1;
         let token = self.compact_token;
         let sj = SummaryJob {
@@ -187,12 +200,12 @@ impl Manager {
             prompt: context::summary_prompt(&n.title, prev.as_ref().map(|c| c.summary.as_str()), &mechanical, &turns),
         };
         let reply = json!({"compacting": true, "n": k, "up_to_seq": up_to_seq, "tail_from_seq": tail_from_seq, "turns_summarized": state.turns, "summary_model": model});
-        let doing = if nothing_older { "no earlier turns to summarize".to_string() } else { format!("{model} is writing the summary") };
+        let doing = if nothing_older { "no earlier turns to summarize".to_string() } else if local { "building a local summary".into() } else { format!("{model} is writing the summary") };
         self.record(id, json!({"kind": "status", "text": format!("compacting context ({why}); {doing}")}));
         let job = CompactJob { token, why: why.to_string(), n: k, prev_up, up_to_seq, tail_from_seq, state, mechanical, usage_before: n.usage.context, model };
         self.rt.entry(id.to_string()).or_default().compacting = Some(job);
         let (reg, tx, node, timeout) = (self.registry.clone(), self.compact_tx.clone(), id.to_string(), Duration::from_secs(self.compact_timeout_secs));
-        if nothing_older {
+        if local {
             let _ = tx.send(CompactDone { node, token, result: Err(String::new()) });
             return Ok(reply);
         }
@@ -302,7 +315,7 @@ impl Manager {
     }
 
     pub(super) fn has_console_tools(&self, engine: &str) -> bool {
-        self.mcp.is_some() && (engine == "claude" || engine == "omp" || engine == "codex" || engine == "grok")
+        self.mcp.is_some() && (engine == "claude" || super::engine_writes_console_mcp(engine))
     }
 
     /// The compaction number the working context is built from (0: none yet).
@@ -316,7 +329,7 @@ impl Manager {
         let k = self.context_n(id);
         let Some(n) = self.store.get(id) else { return false };
         match (&n.session_id, &n.context_mark) {
-            (Some(sid), Some(mark)) => *mark != format!("{sid}#{k}"),
+            (Some(sid), Some(mark)) => *mark != context_mark(sid, k, &n.engine, super::delegate::coordinator(n)),
             _ => true,
         }
     }

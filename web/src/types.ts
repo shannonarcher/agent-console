@@ -1,3 +1,4 @@
+import type { Workspace } from "./workspaces";
 // Wire types. Mirror src/protocol.rs and the messages built in src/agents.rs.
 
 export interface Usage {
@@ -9,7 +10,7 @@ export interface Usage {
   turns?: number;
 }
 
-export interface TreeNode {
+export interface TreeNode { workspace?: Workspace;
   id: string;
   parent: string | null;
   title: string;
@@ -29,6 +30,8 @@ export interface TreeNode {
   updated?: number;
   usage?: Usage;
   queue?: string[];
+  queue_revision?: string;
+  queue_solo?: number;
   origin?: string;
   /** The project folder this agent's git worktree was made from (absent: it owns its folder). */
   project?: string;
@@ -121,7 +124,7 @@ export interface Routine {
 
 /** A unit of work: every delegation is one (its status follows the child), and agents can
  * make them for their own work. Mirrors src/tasks.rs. */
-export interface Task {
+export interface Task { workspace?: Workspace;
   id: string;
   title: string;
   owner?: string | null;
@@ -201,6 +204,11 @@ export interface UpdateStatus {
   last_check: number;
   target: string;
   can_apply: boolean;
+  supports_restart?: boolean;
+  active: number;
+  held: number;
+  now: boolean;
+  recovering: boolean;
 }
 
 /** A skill in the shared library (src/skills.rs); `body` only when loaded. */
@@ -252,6 +260,7 @@ export interface OmpProvider {
 }
 
 export interface OmpSettings {
+  gateway_catalog?: boolean;
   default_model: string;
   models: string[];
   providers: OmpProvider[];
@@ -301,19 +310,19 @@ export interface NotifySettings {
   needs_you: boolean;
 }
 
-/** The Codex sign-in started from Settings > Engines (agents/codexlogin.rs). */
 export interface QuotaWindow {
   used: number;
   minutes: number | null;
   reset: number | null;
 }
 
-export interface CodexUsage {
+export interface QuotaSnapshot {
   checkedAt: number;
   allowed: boolean | null;
   pools: { label: string; primary: QuotaWindow | null; secondary: QuotaWindow | null }[];
 }
 
+/** The Codex sign-in started from Settings > Engines (agents/codexlogin.rs). */
 export interface CodexLogin {
   state: "idle" | "starting" | "waiting" | "done" | "failed" | "cancelled";
   device?: boolean;
@@ -346,7 +355,14 @@ export interface ThemeSettings {
 }
 
 /** One transcript event. `kind` selects the renderer; the other fields depend on it. */
+export interface Screenshot {
+  id: string;
+  alt: string;
+  token?: string;
+}
+
 export interface Ev {
+  screenshots?: Screenshot[];
   seq: number;
   kind: string;
   text?: string;
@@ -368,10 +384,10 @@ export interface Ev {
   [k: string]: unknown;
 }
 
-/** A sidebar section (src/sections.rs): top-level agent ids in the user's order. */
-export interface Section { id: string; name: string; collapsed: boolean; agents: string[] }
-/** Sections in order, and the order of the top-level agents in no section. */
-export interface Layout { sections: Section[]; order: string[]; next?: number; projects?: string[] }
+/** A sidebar project (src/sections.rs): top-level agent ids in the user's order. */
+export interface Section { workspace?: Workspace; id: string; key?: string; folders?: string[]; name: string; collapsed: boolean; agents: string[] }
+/** Projects in order, then the top-level agents in No project. */
+export interface Layout { sections: Section[]; order: string[]; next?: number; unified?: boolean }
 
 /** Standing doc pinned to an agent (src/standing.rs): notes, links and one-click actions. */
 export interface DocLink { id: string; label: string; url: string }
@@ -383,8 +399,11 @@ export interface DocRunState { state: "running" | "exited" | "failed" | "stopped
 export interface DocConfirm { node: string; action: string; label: string; command: string; cwd: string; by: string; reason: string | null; changed: boolean }
 
 export type ServerMsg = { s?: number } & (
-  | { type: "hello"; tree: TreeNode[]; engines: EngineInfo[]; cwd: string; theme: ThemeSettings; routines?: Routine[]; tasks?: Task[]; skills?: Skill[]; layout?: Layout; notify?: NotifySettings; health?: EngineHealth[]; codex_login?: CodexLogin; codex_usage?: CodexUsage | null; docs?: Record<string, StandingDoc>; doc_runs?: { node: string; action: string; run: DocRunState }[] }
-  | { type: "codex_usage"; usage: CodexUsage | null }
+  | { type: "ok" | "error"; request_id: string }
+  | { type: "created"; kind: string; id: string; request_id?: string }
+  | { type: "hello"; projects?: import("./projects").Projects; upgrade?: UpdateStatus; tree: TreeNode[]; engines: EngineInfo[]; cwd: string; theme: ThemeSettings; routines?: Routine[]; tasks?: Task[]; skills?: Skill[]; layout?: Layout; notify?: NotifySettings; health?: EngineHealth[]; codex_login?: CodexLogin; codex_usage?: QuotaSnapshot | null; antigravity_usage?: QuotaSnapshot | null; docs?: Record<string, StandingDoc>; doc_runs?: { node: string; action: string; run: DocRunState }[] }
+  | { type: "antigravity_usage"; usage: QuotaSnapshot | null }
+  | { type: "codex_usage"; usage: QuotaSnapshot | null }
   | { type: "codex_login"; login: CodexLogin }
   | { type: "health"; engines: EngineHealth[] }
   | { type: "layout"; layout: Layout }
@@ -402,6 +421,8 @@ export type ServerMsg = { s?: number } & (
   | { type: "memory"; node: string; text: string; path: string }
   | { type: "facts"; node: string | null; query: string; facts: Fact[]; total: number; kinds: string[] }
   | { type: "facts_changed"; version: number }
+  | ({ type: "knowledge" } & Knowledge)
+  | { type: "knowledge_changed"; version: number; pending: number }
   | { type: "history_hits"; node: string; query: string; hits: SearchHit[] }
   | { type: "routine_secret"; id: string; secret: string; url: string }
   | { type: "routine_runs"; id: string; runs: RoutineRun[] }
@@ -419,3 +440,44 @@ export type ServerMsg = { s?: number } & (
   | { type: "reload"; files?: string[] }
   | { type: "attached" }
 );
+
+/** A change somebody proposed to a project's knowledge or a library; mirrors src/knowledge.rs. */
+export interface Proposal {
+  id: string;
+  ts: number;
+  status: "pending" | "approved" | "rejected";
+  project?: string | null;
+  library?: string | null;
+  kind: "rule" | "doc";
+  action: string;
+  section: string;
+  text: string;
+  old?: string;
+  doc?: string;
+  why: string;
+  evidence: string[];
+  source: { agent: string; engine: string; via?: string };
+  decided?: number | null;
+}
+export interface LibraryDoc { library: string; name: string; title: string; summary: string; bytes: number }
+export interface Library { name: string; description: string; docs: LibraryDoc[]; attached: string[] }
+export interface KnowledgeProject { name: string; parent?: string | null; learning: boolean; libraries: string[]; dreaming: boolean; dreamed_until: number; pending: number }
+/** The Knowledge screen's data (agents/knowledgeflow.rs knowledge_json). */
+export interface Knowledge {
+  project: string | null;
+  folder?: string | null;
+  projects: KnowledgeProject[];
+  libraries: Library[];
+  pending: number;
+  proposals: Proposal[];
+  knowledge?: string | null;
+  parent?: string | null;
+  learning?: boolean;
+  writeup?: boolean;
+  attached?: string[];
+  dreaming?: boolean;
+  routine?: string | null;
+  dreamed_until?: number;
+  version: number;
+  doc?: { library: string; name: string; text: string | null };
+}

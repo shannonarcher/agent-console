@@ -22,7 +22,9 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use crate::config::Config;
 use crate::link::HostLink;
 
-mod previews;
+pub(crate) mod previews;
+mod documents;
+pub mod uploads;
 pub(crate) mod client_tokens;
 
 #[derive(Clone)]
@@ -53,13 +55,22 @@ pub async fn serve(cfg: Config, mut state: AppState) -> anyhow::Result<()> {
         .route("/admin/shutdown", post(shutdown))
         .fallback_service(ServeDir::new(&cfg.static_dir).append_index_html_on_directories(true))
         .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")))
-        .route("/chat-preview/{id}", previews::route(addr.ip().is_loopback(), addr.port())?)
+        .route("/chat-preview/{id}", previews::route(addr.ip().is_loopback(), addr.port(), cfg.state_dir.clone())?)
         .route("/mcp", post(crate::mcp::handle).get(|| async { StatusCode::METHOD_NOT_ALLOWED })
             .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))))
         .route("/admin/mcp-tokens", post(client_tokens::manage)
             .layer(axum::extract::DefaultBodyLimit::max(1024)))
         .layer(axum::Extension(client_tokens::Store::new(&cfg.state_dir, addr)))
         .with_state(state.clone());
+
+    let app = if addr.ip().is_loopback() {
+        app.route("/admin/projects-dir", get(projects_dir).post(change_projects_dir)
+            .layer::<_, std::convert::Infallible>(axum::extract::DefaultBodyLimit::max(16 * 1024))
+            .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
+            .with_state(state.clone()))
+            .route("/chat-document/{id}", documents::route(addr.port()))
+            .route("/chat-upload", post(uploads::upload).layer(axum::extract::DefaultBodyLimit::max(uploads::MAX_BODY)).with_state(state.clone()))
+    } else { app };
 
     if cfg.watch_static {
         tokio::spawn(watch_static(cfg.static_dir.clone(), state.bcast.clone()));
@@ -201,6 +212,29 @@ fn same_origin(origin: &str, host: &str, port: u16) -> bool {
     };
     let local = |h: &str| h == "127.0.0.1" || h == "localhost" || h == "[::1]" || h == host;
     local(h) && p == Some(port)
+}
+
+async fn projects_dir(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    projects_request(s, headers, None).await
+}
+
+async fn change_projects_dir(State(s): State<AppState>, headers: HeaderMap, Json(args): Json<serde_json::Value>) -> Response {
+    projects_request(s, headers, Some(args)).await
+}
+
+async fn projects_request(s: AppState, headers: HeaderMap, change: Option<serde_json::Value>) -> Response {
+    if !crate::mcp::host_ok(&headers, s.port)
+        || headers.get_all("sec-fetch-site").iter().any(|v| v != "same-origin")
+        || headers.get_all(header::ORIGIN).iter().any(|o| !o.to_str().is_ok_and(|v| same_origin(v, &s.host, s.port)))
+        || (change.is_some() && !headers.get("x-console-admin").is_some_and(|h| h == "1"))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let tool = if change.is_some() { "set_projects_dir" } else { "get_projects_dir" };
+    match s.link.mcp(None, tool, change.unwrap_or_else(|| json!({}))).await {
+        Ok(data) => Json(data).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({"error": error}))).into_response(),
+    }
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(s): State<AppState>, headers: HeaderMap) -> Response {

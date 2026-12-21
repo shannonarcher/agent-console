@@ -45,9 +45,9 @@ function commands(): Item[] {
     { key: "c:new", group: "Commands", label: "New agent", sub: "Ctrl+N", icon: "plus", run: () => openNewDialog(null) },
     { key: "c:settings", group: "Commands", label: "Settings", icon: "gear", run: openSettings },
     { key: "c:cleanup", group: "Commands", label: "Clean up finished", icon: "sweep", run: openCleanup },
-    { key: "c:idle", group: "Commands", label: "End all idle agents", icon: "broom", run: () => send({ op: "end_idle" }) },
+    { key: "c:idle", group: "Commands", label: "End idle agents in this workspace", icon: "broom", run: () => send({ op: "end_idle" }) },
     { key: "c:side", group: "Commands", label: sideOpen() ? "Hide the agent list" : "Show the agent list", icon: "sidebar", run: () => setSideOpen(!sideOpen()) },
-    { key: "c:section", group: "Commands", label: "New section", icon: "folder-plus", run: () => startNewSection() },
+    { key: "c:section", group: "Commands", label: "New project", icon: "folder-plus", run: () => startNewSection() },
   ];
 }
 
@@ -59,13 +59,13 @@ function sectionCommands(): Item[] {
     const here = view().inSection.get(n.id) ?? null;
     for (const s of layout.sections)
       if (s.id !== here)
-        out.push({ key: "m:" + s.id, group: "Commands", label: `Move to section: ${s.name}`, sub: n.title, icon: "folder", run: () => send({ op: "agent_move", node: n.id, section: s.id }) });
-    if (here) out.push({ key: "m:none", group: "Commands", label: "Move to section: No section", sub: n.title, icon: "x", run: () => send({ op: "agent_move", node: n.id, section: null }) });
-    out.push({ key: "m:new", group: "Commands", label: "Move to a new section…", sub: n.title, icon: "folder-plus", run: () => startNewSection(n.id) });
+        out.push({ key: "m:" + s.id, group: "Commands", label: `Move to project: ${s.name}`, sub: n.title, icon: "folder", run: () => send({ op: "agent_move", node: n.id, section: s.id }) });
+    if (here) out.push({ key: "m:none", group: "Commands", label: "Move to project: No project", sub: n.title, icon: "x", run: () => send({ op: "agent_move", node: n.id, section: null }) });
+    out.push({ key: "m:new", group: "Commands", label: "Move to a new project…", sub: n.title, icon: "folder-plus", run: () => startNewSection(n.id) });
   }
   for (const s of layout.sections) {
-    out.push({ key: "r:" + s.id, group: "Commands", label: `Rename section: ${s.name}`, icon: "pencil", run: () => startRenameSection(s.id) });
-    out.push({ key: "d:" + s.id, group: "Commands", label: `Delete section: ${s.name}`, icon: "trash", run: () => deleteSection(s) });
+    out.push({ key: "r:" + s.id, group: "Commands", label: `Rename project: ${s.name}`, icon: "pencil", run: () => startRenameSection(s.id) });
+    out.push({ key: "d:" + s.id, group: "Commands", label: `Delete project: ${s.name}`, icon: "trash", run: () => deleteSection(s) });
   }
   return out;
 }

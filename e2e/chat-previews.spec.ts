@@ -23,6 +23,8 @@ test("registered previews load in live and reloaded chat, with no remote images"
   await form.locator('[name="title"]').fill("Screenshot previews");
   await form.locator('[name="engine"]').selectOption("mock");
   await form.getByRole("button", { name: "Start" }).click();
+  // The previous chat can still have a usable composer while the worktree starts.
+  await expect(page.locator("#head-title")).toHaveValue("Screenshot previews");
   const input = page.locator("#input");
   await input.fill("fast ping");
   await input.press("Enter");

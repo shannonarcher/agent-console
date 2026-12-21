@@ -83,6 +83,7 @@ impl Registry {
                 }
                 (c, job.prompt)
             }
+            "antigravity" => return Err("Antigravity has no verified tool-free summary mode".into()),
             _ => return mock_summary(self.mock_step_ms, &job).await,
         };
         if job.engine != "omp" {

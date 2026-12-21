@@ -44,18 +44,15 @@ test("Delta screenshots: thread, tools, terminal, cards, composer, panes, dialog
   await page.goto("/");
   await setTheme(page, "delta-dark");
 
-  // Fewer one-agent folders: the earlier specs leave an agent per project behind. Delete the
-  // ones alone in their folder (no other spec runs after this one); folders with nesting stay.
-  await expect(page.locator("#tree-projects .project").first()).toBeVisible();
-  const lone = await page.$$eval("#tree-projects .project", (ps) =>
+  // Clear single-agent rows from this disposable screenshot fixture.
+  const lone = await page.$$eval("#tree-sections .section", (ps) =>
     ps.flatMap((p) => {
       const ids = [...p.querySelectorAll<HTMLElement>(".node[data-id]")].map((n) => n.dataset.id!);
       return ids.length === 1 ? ids : [];
     }),
   );
-  const folders = await page.locator("#tree-projects .project").count();
   for (const node of lone) server!.send(JSON.stringify({ op: "delete", node }));
-  await expect(page.locator("#tree-projects .project")).toHaveCount(folders - lone.length);
+  for (const node of lone) await expect(page.locator(".node[data-id=" + JSON.stringify(node) + "]")).toHaveCount(0);
   const WEB = "/tmp/projects/update-base-ui-version";
 
   // a thread with tool calls and an approval, in ask mode

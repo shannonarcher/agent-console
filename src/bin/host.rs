@@ -16,6 +16,11 @@ fn main() -> anyhow::Result<()> {
 async fn run() -> anyhow::Result<()> {
     agent_console::init_tracing();
     let cfg = config::Config::from_env();
+    // Two web processes can both observe a stale host.addr after a crash.
+    // Only one may read, claim and dispatch the saved turns.
+    std::fs::create_dir_all(&cfg.state_dir)?;
+    let owner = std::fs::File::create(cfg.state_dir.join("host.lock"))?;
+    owner.try_lock()?;
     let agent_count = Arc::new(AtomicUsize::new(0));
     let manager = agents::Manager::new(&cfg, agent_count);
     let (mgr_tx, mgr_rx) = mpsc::unbounded_channel();

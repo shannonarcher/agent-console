@@ -208,6 +208,9 @@ pub fn sha256_file(p: &Path) -> Result<String, String> {
 /// Downloads and unpacks this platform's archive (checksum verified). Err when the release
 /// has no archive for this platform: the caller builds from source instead.
 pub fn stage(src: &Source, m: &Manifest, updates: &Path) -> Result<PathBuf, String> {
+    if m.build.commit.is_empty() || !m.build.commit.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err("invalid release commit".into());
+    }
     let asset = m.assets.get(target()).ok_or_else(|| format!("no archive for {}", target()))?;
     if asset.name.contains(['/', '\\']) || asset.name.contains("..") {
         return Err("the manifest names an archive outside the release".into());
@@ -317,7 +320,10 @@ pub fn source_build(updates: &Path, b: &Build) -> Result<PathBuf, String> {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Plan {
     pub install_dir: PathBuf,
-    pub staged_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub host_pid: u32,
+    /// None restarts the current installation in place.
+    pub staged_dir: Option<PathBuf>,
     pub backup_dir: PathBuf,
     /// The frontend folder to replace, when it lives in the install folder.
     pub static_dir: Option<PathBuf>,
@@ -329,14 +335,14 @@ pub struct Plan {
     pub to: Build,
     pub changes: Vec<String>,
     pub health_secs: u64,
-    /// "artifact" or "source"
+    /// "artifact", "source" or "restart"
     pub how: String,
 }
 
 /// What `last.json` says after an attempt.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Outcome {
-    /// updated, rolled_back or failed (rolled back but the old build did not come up either)
+    /// updated, restarted, rolled_back or failed (rolled back but the old build did not come up either)
     pub state: String,
     pub from: Build,
     pub to: Build,
@@ -353,6 +359,7 @@ pub struct Outcome {
 pub fn start_apply(plan: &Plan, updates: &Path) -> Result<(), String> {
     std::fs::create_dir_all(updates).map_err(|e| e.to_string())?;
     let plan_path = updates.join("plan.json");
+    let _ = std::fs::remove_file(updates.join("ready.json"));
     std::fs::write(&plan_path, serde_json::to_string_pretty(plan).unwrap_or_default()).map_err(|e| e.to_string())?;
     // the applier is the running server binary (known to work), copied out of the install
     // folder so the folder can be swapped under it
@@ -394,11 +401,11 @@ pub fn apply_main(plan_path: &str) -> i32 {
             return 2;
         }
     };
-    log(&format!("updating {} -> {}", plan.from.label(), plan.to.label()));
+    log(&format!("{}: {} -> {}", plan.how, plan.from.label(), plan.to.label()));
     let o = apply(&plan);
     log(&format!("{}: {}", o.state, o.message));
     let _ = std::fs::write(&plan.result, serde_json::to_string_pretty(&o).unwrap_or_default());
-    if o.state == "updated" {
+    if matches!(o.state.as_str(), "updated" | "restarted") {
         0
     } else {
         1
@@ -411,30 +418,52 @@ fn outcome(plan: &Plan, state: &str, message: String) -> Outcome {
 
 /// The swap with its rollback.
 pub fn apply(plan: &Plan) -> Outcome {
+    // Only this host's own loopback server can be stopped for this plan.
+    let owner = std::fs::read_to_string(plan.state_dir.join("host.addr")).unwrap_or_default();
+    let addr = owner.lines().next().unwrap_or_default();
+    if owner.lines().nth(1).and_then(|v| v.parse::<u32>().ok()) != Some(plan.host_pid)
+        || !health(plan.port).is_some_and(|h| h["host"] == addr && h["host_connected"] == true) {
+        return outcome(plan, "failed", "The web server and host do not match the installation".into());
+    }
     stop_console(plan.port);
-    if let Err(e) = backup(plan) {
-        // nothing was replaced (or it was put back): start what was there
-        restore(plan);
+    if plan.state_dir.join("host.addr").exists() || health(plan.port).is_some() {
+        return outcome(plan, "failed", "Both services must stop before restarting".into());
+    }
+    let snapshot = if plan.staged_dir.is_some() { "state-backup" } else { "restart-state-backup" };
+    if let Err(e) = backup_state(&plan.state_dir, snapshot) {
         start_server(plan);
-        let up = healthy(plan.port, &plan.from.commit, plan.health_secs);
+        let up = healthy(plan, &plan.from.commit);
+        return outcome(plan, if up && plan.staged_dir.is_some() { "rolled_back" } else { "failed" }, format!("State backup failed: {e}"));
+    }
+    // An in-place restart must never move files or restore a previous upgrade.
+    let Some(staged) = &plan.staged_dir else {
+        if start_server(plan) && healthy(plan, &plan.from.commit) {
+            return outcome(plan, "restarted", format!("{} restarted", plan.from.label()));
+        }
+        return outcome(plan, "failed", "Restart health check failed. Check web.log and start the console manually if needed.".into());
+    };
+    if let Err(e) = backup(plan, staged) {
+        // backup() restores only files moved during this attempt.
+        start_server(plan);
+        let up = healthy(plan, &plan.from.commit);
         return outcome(plan, if up { "rolled_back" } else { "failed" }, format!("could not move the old files aside: {e}"));
     }
-    if let Err(e) = install(plan) {
+    if let Err(e) = install(plan, staged) {
         restore(plan);
         start_server(plan);
-        let up = healthy(plan.port, &plan.from.commit, plan.health_secs);
+        let up = healthy(plan, &plan.from.commit);
         return outcome(plan, if up { "rolled_back" } else { "failed" }, format!("could not install the new build: {e}"));
     }
     log("new build installed; starting it");
     let started = start_server(plan);
-    if started && healthy(plan.port, &plan.to.commit, plan.health_secs) {
+    if started && healthy(plan, &plan.to.commit) {
         return outcome(plan, "updated", format!("{} is running", plan.to.label()));
     }
     log("the new build did not pass its health check; rolling back");
     stop_console(plan.port);
     restore(plan);
     start_server(plan);
-    if healthy(plan.port, &plan.from.commit, plan.health_secs) {
+    if healthy(plan, &plan.from.commit) {
         outcome(plan, "rolled_back", format!("{} did not pass its health check within {}s, so {} was put back", plan.to.label(), plan.health_secs, plan.from.label()))
     } else {
         outcome(plan, "failed", format!("{} did not start, and neither did {} after the rollback; start the console by hand", plan.to.label(), plan.from.label()))
@@ -458,9 +487,20 @@ fn rename_retry(from: &Path, to: &Path) -> Result<(), String> {
     }
 }
 
-fn backup(plan: &Plan) -> Result<(), String> {
-    let _ = std::fs::remove_dir_all(&plan.backup_dir);
+fn backup(plan: &Plan, staged: &Path) -> Result<(), String> {
+    if plan.backup_dir.exists() {
+        std::fs::remove_dir_all(&plan.backup_dir).map_err(|e|e.to_string())?;
+    }
     std::fs::create_dir_all(&plan.backup_dir).map_err(|e| e.to_string())?;
+    if !plan.install_dir.join("version.json").exists() {
+        std::fs::write(plan.backup_dir.join("no-version"), "").map_err(|e| e.to_string())?;
+    }
+    let result = move_installation(plan, staged);
+    if result.is_err() { restore(plan); }
+    result
+}
+
+fn move_installation(plan: &Plan, staged: &Path) -> Result<(), String> {
     for f in files() {
         let p = plan.install_dir.join(&f);
         if p.exists() {
@@ -468,22 +508,22 @@ fn backup(plan: &Plan) -> Result<(), String> {
         }
     }
     if let Some(s) = &plan.static_dir {
-        if s.exists() && plan.staged_dir.join("static").is_dir() {
+        if s.exists() && staged.join("static").is_dir() {
             rename_retry(s, &plan.backup_dir.join("static"))?;
         }
     }
     Ok(())
 }
 
-fn install(plan: &Plan) -> Result<(), String> {
+fn install(plan: &Plan, staged: &Path) -> Result<(), String> {
     for f in files() {
-        let from = plan.staged_dir.join(&f);
+        let from = staged.join(&f);
         if from.is_file() {
             std::fs::copy(&from, plan.install_dir.join(&f)).map_err(|e| format!("{f}: {e}"))?;
         }
     }
     if let Some(s) = &plan.static_dir {
-        let from = plan.staged_dir.join("static");
+        let from = staged.join("static");
         if from.is_dir() {
             copy_dir(&from, s)?;
         }
@@ -493,6 +533,9 @@ fn install(plan: &Plan) -> Result<(), String> {
 
 /// Puts the backed-up files back (whatever was installed in their place goes).
 fn restore(plan: &Plan) {
+    if plan.backup_dir.join("no-version").exists() {
+        let _ = std::fs::remove_file(plan.install_dir.join("version.json"));
+    }
     for f in files() {
         let b = plan.backup_dir.join(&f);
         if b.exists() {
@@ -563,21 +606,57 @@ fn stop_console(port: u16) {
     std::thread::sleep(Duration::from_millis(1500));
 }
 
-/// Up, reporting `commit`, and attached to its engine host.
-fn healthy(port: u16, commit: &str, secs: u64) -> bool {
+/// Both the replacement web process and its attached host must identify the staged build.
+fn healthy(plan: &Plan, commit: &str) -> bool {
     let t = Instant::now();
-    while t.elapsed() < Duration::from_secs(secs) {
-        if let Ok((200, body)) = local_http(port, "GET", "/healthz", &[]) {
-            if let Some(b) = body.find('{').and_then(|i| serde_json::from_str::<serde_json::Value>(body[i..].trim_end_matches(|c: char| c != '}')).ok()) {
-                let c = b["version"]["commit"].as_str().unwrap_or("");
-                if b["ok"] == true && b["host_connected"] == true && (c.starts_with(commit) || commit.starts_with(c)) && !c.is_empty() {
-                    return true;
-                }
-            }
+    let ready = plan.state_dir.join("updates/ready.json");
+    while t.elapsed() < Duration::from_secs(plan.health_secs) {
+        if let Some(b) = health(plan.port)
+            && b["ok"] == true && b["host_connected"] == true && b["version"]["commit"] == commit
+            && let Ok(bytes) = std::fs::read(&ready)
+            && let Ok(host) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Ok(owner) = std::fs::read_to_string(plan.state_dir.join("host.addr"))
+            && owner.lines().next() == b["host"].as_str()
+            && owner.lines().nth(1).and_then(|s|s.parse::<u64>().ok()) == host["pid"].as_u64()
+            && host["commit"] == commit {
+            return true;
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(250));
     }
     false
+}
+
+fn health(port: u16) -> Option<serde_json::Value> {
+    let (200, body) = local_http(port, "GET", "/healthz", &[]).ok()? else { return None };
+    serde_json::from_str(&body[body.find('{')?..=body.rfind('}')?]).ok()
+}
+
+/// Cold snapshot of durable console state. Never recurse into the update
+/// directory, follow links into projects, or publish a partial backup.
+fn backup_state(state: &Path, name: &str) -> std::io::Result<()> {
+    fn snapshot(src: &Path, dst: &Path, root: bool) -> std::io::Result<()> {
+        std::fs::create_dir(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if root && matches!(name.to_str(), Some("updates" | "host.addr" | "web.log" | "host.log")) { continue; }
+            let ty = entry.file_type()?;
+            let to = dst.join(name);
+            if ty.is_dir() {
+                snapshot(&entry.path(), &to, false)?;
+            } else if ty.is_file() {
+                std::fs::copy(entry.path(), to)?;
+            }
+        }
+        Ok(())
+    }
+    let dir = state.join("updates");
+    let temp = tempfile::tempdir_in(&dir)?;
+    let staged = temp.path().join("state");
+    snapshot(state, &staged, true)?;
+    let backup = dir.join(name);
+    if backup.exists() { std::fs::rename(&backup, temp.path().join("previous"))?; }
+    std::fs::rename(staged, backup)
 }
 
 // ---------------------------------------------------------------------------------------

@@ -153,6 +153,7 @@ const PATHS = {
     </>
   ),
   message: () => <path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.4A8 8 0 1 1 21 12z" />,
+  restart: () => <path d="M3 4v6h6M3.3 10a9 9 0 1 1 1.1 7" />,
   download: () => <path d="M12 4v11M7 10l5 5 5-5M5 20h14" />,
   user: () => (
     <>

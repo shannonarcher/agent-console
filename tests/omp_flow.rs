@@ -45,7 +45,14 @@ async fn completions(Json(body): Json<Value>) -> impl IntoResponse {
     // the user's own last line triggers anything
     let line = user.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
     let quoted = user.contains("[Working context from Agent Console]");
-    let parts = if !after_tool && !quoted && user.contains("SUBRUN") {
+    // OMP can resize and transcode the uploaded PNG to WebP.
+    let has_image = last["content"].as_array().is_some_and(|parts| parts.iter().any(|part| {
+        part["type"] == "image_url" && part["image_url"]["url"].as_str()
+            .is_some_and(|url| url.starts_with("data:image/") && url.contains(";base64,"))
+    }));
+    let parts = if has_image {
+        vec![chunk(json!({"role":"assistant","content":"GOT_NATIVE_IMAGE"}),None),chunk(json!({}),Some("stop"))]
+    } else if !after_tool && !quoted && user.contains("SUBRUN") {
         let path = user.split("SUBRUN ").nth(1).and_then(|r| r.split_whitespace().next()).unwrap_or("sub.txt").trim_matches(['"', '\\']).to_string();
         tool_call("call_s", "bash", json!({"command": format!("echo from-sub > {path}")}))
     } else if !after_tool && line.contains("RUN_TASK") {
@@ -59,7 +66,7 @@ async fn completions(Json(body): Json<Value>) -> impl IntoResponse {
         // after a tool, or a background job's result (omp's task subagents), echo it
         let echo = after_tool || text_of(&last["content"]).contains("task-result");
         let t = if echo { text_of(&last["content"]).chars().take(400).collect::<String>() } else { String::new() };
-        vec![chunk(json!({"role": "assistant", "content": format!("DONE {t}")}), None), chunk(json!({}), Some("stop"))]
+        vec![chunk(json!({"role": "assistant", "content": format!("DONE {t} {}", body["model"].as_str().unwrap_or_default())}), None), chunk(json!({}), Some("stop"))]
     };
     let mut body = parts.concat();
     body.push_str("data: [DONE]\n\n");
@@ -209,4 +216,61 @@ async fn omp_without_a_key_says_how_to_add_one() {
     assert!(!h.to_string().contains("sk-test-not-real"));
     assert!(std::fs::read_to_string(dir.path().join("omp").join("keys.json")).unwrap().contains("sk-test-not-real"));
     let _ = srv;
+}
+
+#[tokio::test]
+async fn neon_through_both_mcp_launch_paths() {
+    let Some(bin) = omp_bin() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let addr = fake_model().await;
+    let project = dir.path().join("projects/demo");
+    let home = dir.path().join("home");
+    let omp = dir.path().join("omp");
+    for folder in [&project, &home, &omp] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    std::fs::write(project.join("README.md"), "demo").unwrap();
+    init_repo(&project);
+    let home = home.to_string_lossy();
+    std::fs::write(omp.join("settings.json"), json!({
+        "providers": [{"id":"vercel", "kind":"openai", "base_url":format!("http://{addr}/v1"),
+            "models":[{"id":"google/gemini-4-neon","vision":true,"context_window":1000000,"max_tokens":4096}]}]
+    }).to_string()).unwrap();
+    let srv = start_server_with(dir.path(), "1", &[("ENGINES","mock,omp"), ("OMP_BIN",&bin),
+        ("HOME",&home), ("USERPROFILE",&home), ("AI_GATEWAY_API_KEY","")]).await;
+    let mut ui = Browser::connect(&srv.base).await;
+    ui.wait("hello", |m| m["type"] == "hello").await;
+    ui.send(json!({"op":"spawn","engine":"mock","title":"Parent","main":true})).await;
+    let tree = ui.wait("parent", |m| node_titled(m,"Parent").is_some()).await;
+    let parent = node_titled(&tree,"Parent").unwrap()["id"].as_str().unwrap();
+    for (tool, prefix) in [("delegate","vercel-ai-gateway"), ("spawn_agent","vercel")] {
+        let mut args = json!({"engine":"omp","model":format!("{prefix}/google/gemini-4-neon"),"title":tool});
+        if tool == "delegate" {
+            args["project"] = json!("demo");
+            args["brief"] = json!("VERIFY_NEON");
+        } else {
+            args["cwd"] = json!(project);
+            args["prompt"] = json!("VERIFY_NEON");
+        }
+        let node = call(&srv, Some(parent), tool, args).await.unwrap();
+        assert_eq!(node["engine"], "omp");
+        let id = node["id"].as_str().unwrap();
+        ui.wait("Neon response", |m| text_has(m, id, "DONE  google/gemini-4-neon")).await;
+        if tool == "spawn_agent" {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
+            let meta = json!({"node":id,"text":"inspect","files":[{"name":"test.png","size":png.len()}]});
+            let host = srv.base.trim_start_matches("http://");
+            let mut stream = tokio::net::TcpStream::connect(host).await.unwrap();
+            let body = format!("{meta}\n");
+            let size = body.len()+png.len();
+            stream.write_all(format!("POST /chat-upload HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nSec-Fetch-Site: same-origin\r\nX-Console-Upload: 1\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{body}").as_bytes()).await.unwrap();
+            stream.write_all(&png).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 200"),"{response}");
+            ui.wait("native image",|m| text_has(m,id,"GOT_NATIVE_IMAGE")).await;
+        }
+    }
 }

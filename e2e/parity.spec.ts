@@ -122,9 +122,9 @@ test("queue: remove, edit, send now", async ({ page }) => {
   }
   await expect(page.locator("#queue .chip")).toHaveCount(3);
   await expect(page.locator("#btn-send-now")).toBeVisible();
-  await page.locator("#queue .chip", { hasText: "first queued" }).locator("b").click();
+  await page.locator("#queue .chip", { hasText: "first queued" }).getByRole("button", { name: "Remove" }).click();
   await expect(page.locator("#queue .chip")).toHaveCount(2);
-  await page.locator("#queue .chip", { hasText: "second queued" }).click();
+  await page.locator("#queue .chip", { hasText: "second queued" }).locator(".queue-edit").click();
   await expect(input).toHaveValue("second queued");
   await expect(page.locator("#queue .chip")).toHaveCount(1);
   await input.fill("");
@@ -589,11 +589,14 @@ test("ui pass: long answer, composer draft, rail, context menu, model select", a
   await row.click({ button: "right" });
   const menu = page.locator(".menu[role=menu]");
   await expect(menu).toBeVisible();
-  // a top-level agent also offers the main bot role and Move to section (alone in its
-  // folder, so no Move up / Move down)
-  await expect(menu.getByRole("menuitem")).toHaveCount(8);
+  // A new agent joins the end of its project or No project. The order actions
+  // depend on peers left by previous tests in the same console.
+  const hasPeer = await row.evaluate(el => !!el.closest(".tl")?.previousElementSibling?.matches(".tl"));
+  await expect(menu.getByRole("menuitem", { name: "Move up" })).toHaveCount(hasPeer ? 1 : 0);
+  await expect(menu.getByRole("menuitem", { name: "Move down" })).toHaveCount(0);
+  await expect(menu.getByRole("menuitem")).toHaveCount(hasPeer ? 9 : 8);
   await expect(menu.getByRole("menuitem", { name: /main bot/ })).toBeVisible();
-  await expect(menu.getByRole("menuitem", { name: "Move to section" })).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: "Move to project" })).toBeVisible();
   await page.screenshot({ path: `${SHOT}/17-context-menu.png`, animations: "disabled" });
   await page.keyboard.press("Escape");
   await expect(menu).toBeHidden();
@@ -731,7 +734,7 @@ test("settings: new agent defaults", async ({ page }) => {
     await expect(dlg.locator('[name="model"]')).toHaveValue("mock-fast");
     await page.keyboard.press("Escape");
     await page.locator(".sec-name", { hasText: "Defaults section" }).click({ button: "right" });
-    await page.getByRole("menuitem", { name: /Delete section/ }).click();
+    await page.getByRole("menuitem", { name: /Delete project/ }).click();
     await page.locator("#confirm-ok").click();
   } finally {
     await page.keyboard.press("Escape");

@@ -1,5 +1,5 @@
 //! A trusted operator publishes a bounded snapshot. Updates replace it atomically.
-//! Neither chat nor HTTP can register files. Request ids are never filesystem paths.
+//! Agent screenshots use separate content IDs. HTTP never accepts a source path.
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::io::Read;
@@ -17,7 +17,7 @@ const MAX_BUNDLE: u64 = 32 * 1024 * 1024;
 const MAX_PACK: u64 = 512 * 1024 * 1024;
 type Images = HashMap<String, Bytes>;
 
-fn png_ok(png: &[u8]) -> bool {
+pub(crate) fn png_ok(png: &[u8]) -> bool {
     if png.len() < 45
         || png.len() > 8 * 1024 * 1024
         || !png.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
@@ -115,7 +115,7 @@ fn load(path: &FsPath) -> anyhow::Result<Images> {
     }
 }
 
-pub(super) fn route(local: bool, port: u16) -> anyhow::Result<MethodRouter<super::AppState>> {
+pub(super) fn route(local: bool, port: u16, state: PathBuf) -> anyhow::Result<MethodRouter<super::AppState>> {
     let images = Arc::new(RwLock::new(Images::new()));
     if local {
         let path = std::env::var_os("CONSOLE_PREVIEW_BUNDLE")
@@ -146,8 +146,23 @@ pub(super) fn route(local: bool, port: u16) -> anyhow::Result<MethodRouter<super
         });
     }
     Ok(get(
-        move |Path(id): Path<String>, headers: HeaderMap| async move {
-            serve(&images.read(), port, &id, &headers)
+        move |Path(id): Path<String>, headers: HeaderMap| {
+            let state = state.clone();
+            let images = images.clone();
+            async move {
+                if local && let Some(hash) = id.strip_prefix("png-") {
+                    if !crate::mcp::host_ok(&headers, port)
+                        || !headers.get("sec-fetch-site").is_some_and(|v| v == "same-origin")
+                        || !headers.get("sec-fetch-dest").is_some_and(|v| v == "image") {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                    let hash = hash.to_owned();
+                    let file = tokio::task::spawn_blocking(move || crate::screenshots::read(&state, &hash)).await;
+                    let Ok(Some(bytes)) = file else { return StatusCode::NOT_FOUND.into_response() };
+                    return serve(&Images::from([(id.clone(), bytes.into())]), port, &id, &headers);
+                }
+                serve(&images.read(), port, &id, &headers)
+            }
         },
     ))
 }

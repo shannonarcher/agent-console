@@ -27,6 +27,7 @@ export function App() {
     <>
       <div id="app">
         <Sidebar />
+        <button class="sidebar-shade" aria-label="Dismiss sidebar" tabindex="-1" onClick={() => setSideOpen(false)} />
         <main id="main">
           <section id="empty" class="empty" hidden={!!current()}>
             <header class="titlebar">

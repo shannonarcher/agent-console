@@ -23,8 +23,19 @@ fn default_status() -> String {
     "ended".into()
 }
 
+/// Workspace membership persists on the host. Which one is visible is local to each tab.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Workspace {
+    #[default]
+    Development,
+    LifeAdmin,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct TreeNode {
+    #[serde(default)]
+    pub workspace: Workspace,
     pub id: String,
     pub parent: Option<String>,
     pub title: String,
@@ -56,6 +67,14 @@ pub struct TreeNode {
     pub usage: Usage,
     #[serde(default)]
     pub queue: Vec<String>,
+    /// Rotate on every mutation, even a reorder of identical strings.
+    #[serde(default = "queue_revision")]
+    pub queue_revision: String,
+    /// Leading messages to dispatch as individual turns before normal batching.
+    #[serde(default)]
+    pub queue_solo: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_images: Vec<crate::server::uploads::Image>,
     /// Who created the node when it was not the UI ("mcp"); lets the console cap and label bot-spawned agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
@@ -73,7 +92,7 @@ pub struct TreeNode {
     /// (filled with a default avatar on load and at creation); `bot` is the pre-1.0 name.
     #[serde(default, alias = "bot", skip_serializing_if = "Option::is_none")]
     pub profile: Option<Profile>,
-    /// "<session id>#<compaction n>": that engine session was given the working context
+    /// "<session id>#<compaction n>[:role]": that engine session was given the working context
     /// of that compaction, so resuming it does not inject it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_mark: Option<String>,
@@ -172,7 +191,15 @@ impl Profile {
     }
 }
 
+fn queue_revision() -> String {
+    crate::automation::random_hex(12)
+}
+
 impl TreeNode {
+    pub fn queue_changed(&mut self) {
+        self.queue_revision = queue_revision();
+    }
+
     /// Gives an agent without a profile (older state, or a new node) its default one, and
     /// a profile without an avatar the agent's default avatar.
     pub fn ensure_profile(&mut self) -> bool {
@@ -191,6 +218,11 @@ fn one() -> u64 {
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct TreeFile {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub recovery: std::collections::BTreeMap<String, Recovery>,
+    /// One atomic snapshot with queues and inboxes. Only set for a planned upgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<UpgradeCheckpoint>,
     #[serde(default)]
     pub nodes: Vec<TreeNode>,
     #[serde(rename = "nextAgent", default = "one")]
@@ -202,9 +234,39 @@ pub struct TreeFile {
     pub layout: crate::sections::Layout,
 }
 
+#[derive(Serialize, Deserialize, Debug)]
+pub struct UpgradeCheckpoint {
+    pub at: u64,
+    pub active: std::collections::BTreeMap<String, UpgradeTurn>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UpgradeTurn {
+    pub images: Vec<crate::server::uploads::Image>,
+    // A report can wake a parent without a corresponding user message in its log.
+    pub report: Option<String>,
+}
+
+/// The actor commits these transitions together with the queue and image references.
+/// Absence (including pre-recovery files) never authorizes a turn replay.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recovery {
+    Active {
+        turn: UpgradeTurn,
+        attempts: u8,
+        // Redacted transcript row, so a kill between tree replacement and
+        // jsonl append cannot lose the request or drain its queue twice.
+        user: Option<Value>,
+        blocked: bool,
+    },
+    Queued { attempts: u8 },
+    Held,
+}
+
 impl Default for TreeFile {
     fn default() -> Self {
-        TreeFile { nodes: vec![], next_agent: 1, next_sub: 1, layout: Default::default() }
+        TreeFile { recovery: Default::default(), upgrade: None, nodes: vec![], next_agent: 1, next_sub: 1, layout: Default::default() }
     }
 }
 
@@ -304,11 +366,24 @@ pub struct EngineInfo {
     pub settings: Option<serde_json::Value>,
 }
 
+#[derive(Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueAction {
+    Next,
+    Now,
+    Up,
+    Down,
+    Remove,
+    StartQueue,
+}
+
 /// Client -> server operations.
 #[derive(Deserialize, Debug)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ClientOp {
     Spawn {
+        #[serde(default)]
+        workspace: Workspace,
         parent: Option<String>,
         #[serde(default)]
         engine: String,
@@ -338,8 +413,9 @@ pub enum ClientOp {
     /// Close an open task by hand (it becomes "stopped").
     TaskClose { id: String },
     /// A task of the user's own (scope user), from the task panel's Mine view.
-    TaskAdd { title: String, #[serde(default)] due: Option<String> },
+    TaskAdd { #[serde(default)] workspace: Workspace, title: String, #[serde(default)] due: Option<String> },
     SendNow { node: String },
+    QueueAction { node: String, revision: String, index: usize, action: QueueAction },
     Unqueue { node: String, index: usize },
     /// `from`: with `before`, load back at least to this seq (a history-search jump).
     Open { node: String, before: Option<u64>, after: Option<u64>, #[serde(default)] from: Option<u64> },
@@ -381,6 +457,7 @@ pub enum ClientOp {
     CodexLogin { device: Option<bool> },
     CodexLoginCancel,
     CodexUsageWatch,
+    AntigravityUsageWatch,
     CodexLogout,
     /// Profiles and memory (agents/profile.rs). `bot_save` / `bot` are the old names.
     #[serde(alias = "bot_save")]
@@ -392,6 +469,17 @@ pub enum ClientOp {
     /// Save a fact (no id: a new one). scope: user or agent (the node's own).
     FactSave { #[serde(default)] node: Option<String>, #[serde(default)] id: Option<String>, kind: String, scope: String, text: String },
     FactForget { #[serde(default)] node: Option<String>, id: String },
+    /// The learning system (agents/knowledgeflow.rs): a project's knowledge and its libraries,
+    /// proposals waiting for a decision, turning the system on for a project (or a new one from a
+    /// parent), libraries, dreaming.
+    KnowledgeGet { #[serde(default)] project: Option<String>, #[serde(default)] library: Option<String>, #[serde(default)] doc: Option<String>, #[serde(default)] node: Option<String> },
+    ProposalDecide { id: String, approve: bool, #[serde(default)] text: Option<String>, #[serde(default)] target: Option<String> },
+    KnowledgeSave { project: String, text: String },
+    LibraryDocSave { library: String, name: String, text: String },
+    LibraryCreate { name: String, #[serde(default)] description: Option<String> },
+    LearningSet { project: String, #[serde(default)] enabled: Option<bool>, #[serde(default)] from: Option<String>, #[serde(default)] libraries: Option<Vec<String>>, #[serde(default)] writeup: Option<bool>, #[serde(default)] dreaming: Option<bool> },
+    DreamingSet { project: String, enabled: bool },
+    DreamNow { project: String },
     /// Routines (agents/runs.rs): create (no id; `routine.owner` names the owner) or change.
     RoutineSave { id: Option<String>, routine: Value },
     RoutineToggle { id: String, enabled: bool },
@@ -410,7 +498,9 @@ pub enum ClientOp {
     UpdateGet,
     UpdateSettings { channel: Option<String>, auto: Option<bool>, time: Option<String> },
     UpdateCheck,
-    UpdateInstall,
+    UpdateInstall { #[serde(default)] now: bool },
+    UpdateRestart { #[serde(default)] now: bool },
+    UpdateCancel,
     /// Cleaning up finished children (agents/cleanup.rs): what would be archived, archive
     /// these (each checked again), archive one from its report or PR card.
     CleanupPreview,
@@ -418,12 +508,14 @@ pub enum ClientOp {
     ArchiveDone { node: String },
     /// Stop a child and give it a replacement brief (a PR card's "ask to revise").
     Redirect { node: String, brief: String },
-    EndIdle,
+    EndIdle { #[serde(default)] workspace: Workspace },
     /// Sidebar sections (sections.rs). `node`: move that agent into the new section.
-    SectionCreate { name: String, #[serde(default)] node: Option<String>, #[serde(default)] index: Option<usize> },
+    WorkspaceMove { workspace: Workspace, node: Option<String>, section: Option<String> },
+    SectionCreate { #[serde(default)] workspace: Workspace, name: String, #[serde(default)] node: Option<String>, #[serde(default)] index: Option<usize> },
     SectionRename { id: String, name: String },
     SectionCollapse { id: String, collapsed: bool },
     SectionDelete { id: String },
+    ProjectMerge { source: String, keep: String },
     SectionMove { id: String, index: usize },
     /// Move a project folder before another project folder (`before`), or to the end.
     ProjectMove { path: String, #[serde(default)] before: Option<String> },

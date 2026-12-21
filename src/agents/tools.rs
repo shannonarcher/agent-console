@@ -17,10 +17,11 @@ with scope='self', status='queued' and a short title naming the project and item
 Keep project work out of personal Mine (scope='user') and never make a parallel roadmap. A planning request alone only records the item. \
 Do not start or delegate the work until asked. \
 Each child is a real, interactive agent in the user's console tree, and the user can open it and talk to it. The \
-built-in Task/Agent subagent tool is disabled here. spawn_agent plus wait_for_agent is the blocking alternative for quick questions. To act on a timetable or on outside events, use routines (routine_create: a cron schedule, a one-off time or a webhook; each run's report lands in the owner's chat). \
+built-in Task/Agent subagent tool is disabled here. Main stays available by using `delegate` for handoffs and answering quick questions directly. \
+To act on a timetable or on outside events, use routines (routine_create: a cron schedule, a one-off time or a webhook; each run's report lands in the owner's chat). \
 The skills library (list_skills, load_skill, save_skill) holds reusable how-tos shared by every agent: load one before a task it fits, \
 and save a procedure that worked and will be needed again. A coding child in its own worktree closes out with open_draft_pr: the console runs \
-the checks, pushes its agent/* branch and opens a draft PR (agents never push themselves). archive_finished tidies up children whose job is \
+the checks, pushes its agent/* branch and opens a draft PR. archive_finished tidies up children whose job is \
 done (report delivered or draft PR pushed): it stops them and archives them, keeping branch, transcript and memory. \
 The console keeps your full history: when your context is compacted you continue from a summary plus the recent turns, and history_search (full-text) and \
 history_read (raw events by seq) find any earlier detail, also in your children's histories. Keep durable notes with memory_read / memory_write. Typed memory facts (memory_remember, memory_recall, memory_forget, memory_list) are shared by every agent and every harness: save one short fact per call when you learn something lasting about the user (type user_profile), how they want work done (behavior), a person, or a workstream; recall before asking the user something they may have told another agent. compact asks for a compaction at the end of your turn. \
@@ -87,6 +88,7 @@ impl Manager {
         json!({
             "id": n.id,
             "parent": n.parent,
+            "workspace": n.workspace,
             "title": n.title,
             "engine": n.engine,
             "model": n.model,
@@ -181,6 +183,13 @@ impl Manager {
     pub(super) fn mcp_spawn(&mut self, caller: Option<&str>, args: &Value, reply: tokio::sync::oneshot::Sender<Result<Value, String>>) {
         let s = |k: &str| args.get(k).and_then(|v| v.as_str()).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let engine = s("engine").unwrap_or_default();
+        let model = match super::choice::child_model(&engine, args) {
+            Ok(model) => model,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
         let parent = s("parent").or_else(|| caller.map(String::from));
         let mode = s("mode");
         let check = || -> Result<(), String> {
@@ -209,21 +218,58 @@ impl Manager {
         }
         let r = super::spawn::SpawnReply::Mcp { prompt: s("prompt"), reply };
         let git_init = args.get("git_init").and_then(Value::as_bool).unwrap_or(true);
-        self.begin_spawn(parent, &engine, s("model"), s("effort"), s("title"), s("cwd"), git_init, mode, Some("mcp"), None, r);
+        self.begin_spawn(parent, &engine, model, s("effort"), s("title"), s("cwd"), git_init, mode, Some("mcp"), None, r);
     }
 
     pub(super) fn mcp_call(&mut self, caller: Option<&str>, tool: &str, args: &Value) -> Result<Value, String> {
         let s = |k: &str| args.get(k).and_then(|v| v.as_str()).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let node = || s("node").ok_or_else(|| "missing required argument: node".to_string());
         match tool {
+            // Private IPC query for tools/list. Only the host knows which CLIs it can launch.
+            "_available_engines" => Ok(json!(self.registry.infos().into_iter().filter(|e| e.available).map(|e| e.name).collect::<Vec<_>>())),
+            "get_projects_dir" => Ok(self.projects.info()),
+            // Private web-to-host operations. Never exposed through MCP tools/call.
+            "_upload_target" | "_send_upload" if caller.is_none() => {
+                let id = node()?;
+                let n = self.need(&id)?;
+                if n.readonly || n.archived || !std::path::Path::new(&n.cwd).is_absolute() {
+                    return Err("Open a writable agent to send files".into());
+                }
+                if tool == "_upload_target" { return Ok(json!(n.cwd)); }
+                if args["cwd"] != n.cwd { return Err("Agent folder changed".into()); }
+                let text = s("text").ok_or("Missing attachment message")?;
+                if n.engine == "codex" && crate::context::batch_len(std::slice::from_ref(&text)) == 0 {
+                    return Err("Message too long. Shorten the text and retry.".into());
+                }
+                let images: Vec<crate::server::uploads::Image> = serde_json::from_value(args["images"].clone()).map_err(|_| "Invalid images")?;
+                let old = n.queued_images.len();
+                self.store.get_mut(&id).unwrap().queued_images.extend(images);
+                if let Err(e) = self.send(&id, text.clone()) {
+                    self.store.get_mut(&id).unwrap().queued_images.truncate(old);
+                    return Err(e);
+                }
+                self.note_step_in(&id, &format!("wrote: \"{}\"", super::excerpt(&text)));
+                Ok(json!({"sent":true}))
+            }
+            "show_image" => {
+                let id = caller.ok_or("show_image requires an agent identity")?;
+                let n = self.need(id)?;
+                let path = s("path").ok_or("missing required argument: path")?;
+                let alt = s("alt").unwrap_or_else(|| "Screenshot".into()).chars().take(160).collect::<String>();
+                let hash = crate::screenshots::capture(&self.state_dir, &n.cwd, &path).map_err(|e| e.to_string())?;
+                self.record(id, json!({"kind":"screenshot", "screenshots":[{"id":hash, "alt":alt}]}));
+                Ok(json!({"attached":true, "alt":alt}))
+            }
             "list_agents" => {
                 let all = args.get("include_archived").and_then(|v| v.as_bool()).unwrap_or(false);
                 let parent = s("parent");
+                let workspace = caller.and_then(|c| self.store.get(c)).map(|n| n.workspace);
                 let list: Vec<Value> = self
                     .store
                     .tree
                     .nodes
                     .iter()
+                    .filter(|n| workspace.is_none_or(|w| n.workspace == w))
                     .filter(|n| (all || !n.archived) && parent.as_ref().map(|p| n.parent.as_ref() == Some(p)).unwrap_or(true))
                     .map(|n| self.node_json(n))
                     .collect();
@@ -249,8 +295,9 @@ impl Manager {
             "spawn_agent" | "delegate" => Err(format!("{tool} is answered when the agent's folder is ready")),
             "message_child" | "stop_child" | "resume_child" | "list_projects" => self.child_call(caller, tool, args),
             "task_create" | "task_update" | "task_list" | "inspect_child" | "redirect_child" => self.task_call(caller, tool, args),
+            "knowledge_read" | "learn" | "learning_writeup" | "library_doc" | "library_doc_propose" | "library_create" | "learning_set" | "dream_material" | "dreaming_set" => self.knowledge_call(caller, tool, args),
             "list_skills" | "load_skill" | "save_skill" | "delete_skill" => self.skill_call(caller, tool, args),
-            "list_sections" | "section_create" | "section_rename" | "section_delete" | "move_to_section" | "reorder_sections" => self.layout_call(tool, args),
+            "list_sections" | "section_create" | "section_rename" | "section_delete" | "move_to_section" | "reorder_sections" => self.layout_call(caller, tool, args),
             "standing_doc" => self.doc_call(caller, args),
             "memory_remember" | "memory_recall" | "memory_forget" | "memory_list" => self.fact_call(caller, tool, args),
             "open_draft_pr" => Err("open_draft_pr is answered when the close-out is done".into()),
@@ -311,9 +358,7 @@ impl Manager {
             "interrupt" => {
                 let id = node()?;
                 self.need(&id)?;
-                if let Some(h) = self.rt.get(&id).and_then(|r| r.handle.as_ref()) {
-                    h.interrupt();
-                }
+                self.interrupt(&id);
                 Ok(json!({"ok": true}))
             }
             "end_agent" => {

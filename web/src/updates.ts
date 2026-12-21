@@ -8,7 +8,7 @@ export function buildLine(b: Build | undefined): string {
   if (!b) return "";
   const day = b.date ? new Date(b.date * 1000).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" }) : "";
   const ch = CHANNEL_LABEL[b.channel] ?? b.channel;
-  return [b.channel === "stable" ? `${ch} v${b.version.replace(/^v/, "")}` : ch, day, b.commit].filter(Boolean).join(" · ");
+  return [b.version ? `${ch} v${b.version.replace(/^v/, "")}` : ch, day, b.commit].filter(Boolean).join(" · ");
 }
 
 /** What the status row says. */
@@ -22,6 +22,7 @@ export function statusText(s: UpdateStatus | null): string {
 export function cardHeadline(ev: Record<string, unknown>): string {
   const to = String(ev.to ?? "").replace(/ \([0-9a-f]+\)$/, "");
   const n = Number(ev.count ?? 0);
+  if (ev.how === "restart") return ev.state === "restarted" ? `Restarted ${to}` : "Restart failed";
   switch (ev.state) {
     case "updated":
       return `Updated to ${to}${n ? `, ${n} change${n === 1 ? "" : "s"}` : ""}`;

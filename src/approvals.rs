@@ -127,7 +127,7 @@ re!(PR_MERGE, r"\bgh\s+pr\s+merge\b");
 re!(PRINTENV, r"(?i)\b(printenv|Get-ChildItem\s+env:|dir\s+env:)\b|(^|[;&|]\s*)env\s*($|[;&|])");
 // ~/.grok, ~/.claude, ~/.omp, and the console's own omp agent folders (state/omp/agents/...,
 // which hold an omp agent's approval policy)
-re!(DOT_DIRS, r#"(?i)(^|[\\/~])\.(grok|claude|omp)([\\/\s"');|&]|$)|[\\/]omp[\\/]agents([\\/]|$)"#);
+re!(DOT_DIRS, r#"(?i)(^|[\\/~])\.(grok|claude|gemini|omp)([\\/\s"');|&]|$)|[\\/]omp[\\/]agents([\\/]|$)"#);
 re!(TOOL_RESULTS, r#"(?i)(^|[\\/~])\.claude[\\/]projects[\\/][^\\/\s"']+[\\/]tool-results([\\/\s"')]|$)"#);
 re!(PARENT_DIR, r#"(^|[\\/\s"'])\.\.([\\/\s"']|$)"#);
 re!(REDIRECT, r"(?:^|[^<>&\d])\d*&?>>?\|?\s*([^\s;&|<>()]+)");
@@ -354,7 +354,7 @@ pub fn hard_deny_reason(r: &ToolRequest) -> Option<&'static str> {
         _ => false,
     };
     if dot_dir_write {
-        return Some("writes under ~/.grok, ~/.claude or ~/.omp");
+        return Some("writes under ~/.grok, ~/.claude, ~/.gemini or ~/.omp");
     }
     None
 }
@@ -470,12 +470,16 @@ fn command_writes_dot_dirs(command: &str) -> bool {
 pub const ALLOW_KINDS: [&str; 3] = ["read", "search", "think"];
 
 /// Console MCP tools that only observe; they never ask, even in ask mode.
-const CONSOLE_READ_TOOLS: [&str; 7] = ["list_agents", "get_agent", "read_transcript", "list_pending_approvals", "wait_for_agent", "memory_recall", "memory_list"];
+const CONSOLE_READ_TOOLS: [&str; 10] = ["get_projects_dir", "list_agents", "get_agent", "read_transcript", "list_pending_approvals", "wait_for_agent", "memory_recall", "memory_list", "knowledge_read", "library_doc"];
 
 /// Console MCP tools that only touch the caller's own subtree and notes: delegating and
 /// steering its own children never asks (each child asks for its own tools in ask mode).
-const CONSOLE_OWN_TOOLS: [&str; 29] = [
+const CONSOLE_OWN_TOOLS: [&str; 32] = [
     "delegate",
+    // proposals change nothing until the user approves them
+    "learn",
+    "learning_writeup",
+    "library_doc_propose",
     "message_child",
     "stop_child",
     "resume_child",
@@ -694,16 +698,18 @@ mod tests {
         let v = json!({"command": "bun run env-check"});
         assert_eq!(hard_deny_reason(&req("Bash", "execute", &v)), None);
         let w = json!({"file_path": "C:/Users/x/.claude/settings.json"});
-        assert_eq!(hard_deny_reason(&req("Write", "edit", &w)), Some("writes under ~/.grok, ~/.claude or ~/.omp"));
+        assert_eq!(hard_deny_reason(&req("Write", "edit", &w)), Some("writes under ~/.grok, ~/.claude, ~/.gemini or ~/.omp"));
         let c = json!({"command": "cat ~/.claude/settings.json"});
         assert_eq!(hard_deny_reason(&req("Bash", "execute", &c)), None);
+        let w = json!({"file_path": "C:/Users/x/.gemini/antigravity-cli/settings.json"});
+        assert!(hard_deny_reason(&req("Write", "edit", &w)).is_some());
         // omp: its home folder and the console's omp agent folders (their approval policy)
         let w = json!({"path": "C:/Users/x/.omp/agent/config.yml", "content": "x"});
-        assert_eq!(hard_deny_reason(&req("write", "edit", &w)), Some("writes under ~/.grok, ~/.claude or ~/.omp"));
+        assert_eq!(hard_deny_reason(&req("write", "edit", &w)), Some("writes under ~/.grok, ~/.claude, ~/.gemini or ~/.omp"));
         let w = json!({"path": "/srv/console/state/omp/agents/a3/policy.yml", "content": "x"});
-        assert_eq!(hard_deny_reason(&req("write", "edit", &w)), Some("writes under ~/.grok, ~/.claude or ~/.omp"));
+        assert_eq!(hard_deny_reason(&req("write", "edit", &w)), Some("writes under ~/.grok, ~/.claude, ~/.gemini or ~/.omp"));
         let c = json!({"command": "echo 'tools: {}' > ~/.omp/agent/config.yml"});
-        assert_eq!(hard_deny_reason(&req("bash", "execute", &c)), Some("writes under ~/.grok, ~/.claude or ~/.omp"));
+        assert_eq!(hard_deny_reason(&req("bash", "execute", &c)), Some("writes under ~/.grok, ~/.claude, ~/.gemini or ~/.omp"));
         let c = json!({"command": "cat ~/.omp/agent/models.yml"});
         assert_eq!(hard_deny_reason(&req("bash", "execute", &c)), None);
         let w = json!({"path": "src/omp.rs", "content": "x"});
@@ -712,7 +718,7 @@ mod tests {
 
     #[test]
     fn dot_dir_reads_and_writes() {
-        const W: Option<&str> = Some("writes under ~/.grok, ~/.claude or ~/.omp");
+        const W: Option<&str> = Some("writes under ~/.grok, ~/.claude, ~/.gemini or ~/.omp");
         let tr = "~/.claude/projects/C--Users-x-proj/tool-results/mcp-linear-1765.txt";
         // reads, including an interpreter parsing saved tool results (#14)
         for cmd in [

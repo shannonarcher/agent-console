@@ -170,9 +170,15 @@ async fn bot_drives_the_console() {
     assert_eq!(r["result"]["serverInfo"]["name"], "agent-console");
     let r = rpc(&srv, None, "tools/list", json!({})).await;
     let names: Vec<&str> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for tool in ["spawn_agent", "delegate"] {
+        let schema = r["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == tool).unwrap();
+        assert_eq!(schema["inputSchema"]["properties"]["engine"]["enum"], json!(["mock"]));
+    }
     for want in ["spawn_agent", "send_message", "wait_for_agent", "get_agent", "approve", "list_agents"] {
         assert!(names.contains(&want), "missing tool {want}");
     }
+    let unavailable = call(&srv, None, "spawn_agent", json!({"engine":"omp", "model":"vercel/google/gemini-4-neon"})).await.unwrap_err();
+    assert!(unavailable.contains("ENGINES"), "{unavailable}");
     assert!(rpc(&srv, None, "nope", json!({})).await["error"]["code"] == -32601);
 
     // ---- a browser is connected; an agent started in the UI ----

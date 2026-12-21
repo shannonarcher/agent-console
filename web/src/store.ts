@@ -9,32 +9,67 @@
 //   in place by its seq. The transcript is never rebuilt per token or per event.
 // - Each agent's log DOM is built once and cached (see components/Log.tsx); a tab switch
 //   only moves the cached element into #log and asks the server for newer events.
-import { batch, createSignal, type Accessor, type Setter } from "solid-js";
+import { batch, createMemo, createRoot, createSignal, type Accessor, type Setter } from "solid-js";
 import { createStore, reconcile, type SetStoreFunction } from "solid-js/store";
 import { appendTail } from "./standing";
-import type { CleanupItem, CodexLogin, CodexUsage, Fact, EngineHealth, EngineInfo, Ev, Layout, NotifySettings, Routine, RoutineRun, SearchHit, ServerMsg, Skill, Task, ThemeSettings, TreeNode, UpdateStatus, DocConfirm, DocRunState, StandingDoc } from "./types";
+import type { CleanupItem, CodexLogin, QuotaSnapshot, Fact, EngineHealth, EngineInfo, Ev, Layout, NotifySettings, Routine, RoutineRun, SearchHit, ServerMsg, Skill, Task, ThemeSettings, TreeNode, UpdateStatus, DocConfirm, DocRunState, StandingDoc, Knowledge } from "./types";
 import { contrast, luminance, parseColor, themeId } from "./themes";
 
+import { deviceWorkspace, isWorkspace, workspaceOf, type Workspace } from "./workspaces";
+
+// Defaults belong to this browser. A temporary selection belongs only to this tab.
+const DEFAULT_KEY = "ac.workspace.default";
+function deviceDefault(): Workspace {
+  try {
+    const saved = localStorage.getItem(DEFAULT_KEY);
+    if (isWorkspace(saved)) return saved;
+  } catch {}
+  const nav = navigator as Navigator & { userAgentData?: { mobile?: boolean } };
+  return deviceWorkspace(nav.userAgent, nav.userAgentData?.mobile);
+}
+export const [defaultWorkspace, setDefaultWorkspace] = createSignal(deviceDefault());
+const initial = new URLSearchParams(location.search).get("workspace");
+export const [workspace, setWorkspace] = createSignal<Workspace>(isWorkspace(initial) ? initial : defaultWorkspace());
+export function rememberWorkspace() {
+  try {
+    localStorage.setItem(DEFAULT_KEY, workspace());
+    setDefaultWorkspace(workspace());
+  } catch { toast("This browser could not save the default workspace", "error"); }
+}
+window.addEventListener("storage", e => {
+  if (e.key === DEFAULT_KEY || e.key === null) setDefaultWorkspace(deviceDefault());
+});
+
 // ---------- tree, engines, settings ----------
-export const [tree, setTree] = createStore<{ nodes: Record<string, TreeNode>; order: string[] }>({ nodes: {}, order: [] });
+const [allTree, setTree] = createStore<{ nodes: Record<string, TreeNode>; order: string[] }>({ nodes: {}, order: [] });
 /** Sidebar sections and the manual agent order (host state; `layout` frames keep every tab in step). */
-export const [layout, setLayoutStore] = createStore<Layout>({ sections: [], order: [] });
+const [allLayout, setLayoutStore] = createStore<Layout>({ sections: [], order: [] });
+// Keep the shared node cache for incoming events and deep links. Index only
+// membership fields here so status and streaming changes leave these lists alone.
+export const inWorkspace = (id: string) => !!allTree.nodes[id] && workspaceOf(allTree.nodes[id]) === workspace();
+const order = createRoot(() => createMemo(() => allTree.order.filter(inWorkspace)));
+const sections = createRoot(() => createMemo(() => allLayout.sections.filter(s => workspaceOf(s) === workspace())));
+const loose = createRoot(() => createMemo(() => allLayout.order.filter(inWorkspace)));
+export const tree = { get nodes() { return allTree.nodes; }, get order() { return order(); } };
+export const layout: Layout = { get sections() { return sections(); }, get order() { return loose(); } };
 const setLayout = (l: Layout | undefined) => {
   if (!l) return;
   batch(() => {
+    setLayoutStore("unified", !!l.unified);
     setLayoutStore("sections", reconcile(l.sections, { key: "id" }));
     setLayoutStore("order", reconcile(l.order));
-    setLayoutStore("projects", reconcile(l.projects ?? []));
   });
 };
 export const [engines, setEngines] = createSignal<EngineInfo[]>([]);
+export const [projects, setProjects] = createSignal<import("./projects").Projects>();
 export const [cwd, setCwd] = createSignal("");
 export const [theme, setThemeState] = createSignal<ThemeSettings>({ theme: "system", accent: null, stripe: false });
 export const [accentWarn, setAccentWarn] = createSignal({ text: "", warn: false });
 /** Each engine CLI's login and connectors (health.rs), checked on start and hourly. */
 export const [health, setHealth] = createSignal<EngineHealth[]>([]);
-/** Host-wide usage for the current Codex login, separate from every chat's context. */
-export const [codexUsage, setCodexUsage] = createSignal<CodexUsage | null>(null);
+/** Host-wide usage for each provider login, separate from every chat's context. */
+export const [codexUsage, setCodexUsage] = createSignal<QuotaSnapshot | null>(null);
+export const [antigravityUsage, setAntigravityUsage] = createSignal<QuotaSnapshot | null>(null);
 export const [quotaOnline, setQuotaOnline] = createSignal(false);
 /** The Codex sign-in under way (Settings > Engines > Codex). */
 export const [codexLogin, setCodexLogin] = createSignal<CodexLogin>({ state: "idle" });
@@ -82,6 +117,10 @@ export const [memory, setMemory] = createStore<Record<string, { text: string; pa
 /** The Memory tab's facts (the last list asked for) and a counter that moves on every change. */
 export const [facts, setFacts] = createSignal<{ node: string | null; query: string; list: Fact[]; total: number } | null>(null);
 export const [factsVersion, setFactsVersion] = createSignal(0);
+/** The learning system (the Knowledge tab): the last answer, how many proposals wait for the user, and a counter that says "fetch again". */
+export const [knowledge, setKnowledge] = createSignal<Knowledge | null>(null);
+export const [knowledgePending, setKnowledgePending] = createSignal(0);
+export const [knowledgeVersion, setKnowledgeVersion] = createSignal(0);
 export const [routineSecret, setRoutineSecret] = createSignal<{ id: string; secret: string; url: string } | null>(null);
 /** A routine's whole run history, asked for when its History opens (routines carry only their last few runs). */
 export const [routineRuns, setRoutineRuns] = createStore<Record<string, RoutineRun[]>>({});
@@ -97,7 +136,11 @@ export function openOrFetch(id: string) {
 /** Every task (delegations and agents' own work), for the task panel. Reconciled by id, so
  * a broadcast only touches the rows whose task changed. */
 const [taskStore, setTaskStore] = createStore<{ list: Task[] }>({ list: [] });
-export const tasks = () => taskStore.list;
+export const tasks = createRoot(() => createMemo(() => taskStore.list.filter(t => {
+  if (t.scope === "user") return workspaceOf(t) === workspace();
+  const agent = (t.owner && allTree.nodes[t.owner]) || (t.creator && allTree.nodes[t.creator]);
+  return agent ? workspaceOf(agent) === workspace() : workspaceOf(t) === workspace();
+})));
 const setTasks = (list: Task[]) => setTaskStore("list", reconcile(list, { key: "id" }));
 /** Standing docs by agent id, the latest run of each action ("node/action"), and the action
  * waiting for the user's confirmation. Pushed by the server; nothing here polls. */
@@ -142,7 +185,6 @@ export const mainBot = () => tree.order.find((id) => tree.nodes[id]?.main && !tr
 export function createMainBot() {
   // The server resolves the current defaults, just like an untouched New dialog.
   send({ op: "spawn", title: "Main", main: true });
-  expectNewAgent();
 }
 /** In a turn: working, or waiting on the user mid-turn. */
 export const inTurnOf = (x: TreeNode | undefined) => !!x && (!!turn[x.id] || x.status === "working" || x.status === "waiting");
@@ -150,6 +192,7 @@ export const inTurnOf = (x: TreeNode | undefined) => !!x && (!!turn[x.id] || x.s
 export const modelsOf = (x: TreeNode | undefined) => {
   if (!x) return [];
   const eng = engines().find((e) => e.name === x.engine);
+  if (x.engine === "antigravity") return eng?.models ?? [];
   return [...new Set([...(eng?.models ?? []), x.model])];
 };
 export const engineLabel = (name: string) => engines().find((e) => e.name === name)?.label ?? name;
@@ -311,6 +354,8 @@ export const [logsGen, setLogsGen] = createSignal(0);
 // middle of a stream loses nothing.
 let ws: WebSocket | null = null;
 let retry = 100;
+export const upgrading = () => updateStatus()?.status === "applying" || !!updateStatus()?.recovering;
+let reloadAfterUpgrade = false;
 let seq = 0; // last host broadcast sequence seen (replayed on reconnect)
 export function connect() {
   const sock = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
@@ -318,6 +363,10 @@ export function connect() {
   sock.onopen = () => {
     setConnected(true);
     retry = 100;
+    if (upgrading()) {
+      reloadAfterUpgrade = true;
+      seq = 0;
+    }
     sock.send(JSON.stringify({ op: "attach", since: seq }));
   };
   sock.onclose = () => {
@@ -337,7 +386,30 @@ export function connect() {
   };
 }
 
+// An edit pulls text back into a draft only after this tab wins the removal.
+let editSeq = 0;
+const edits = new Map<string, (ok: boolean) => void>();
+export function removeForEdit(op: Record<string, unknown>, done: (ok: boolean) => void) {
+  const tag = "edit-" + ++editSeq;
+  const timeout = setTimeout(() => {
+    toast("Could not confirm the edit. Check the queue and history.", "error");
+    edits.get(tag)?.(false);
+  }, 15000);
+  edits.set(tag, ok => {
+    clearTimeout(timeout);
+    edits.delete(tag);
+    done(ok);
+  });
+  send({ ...op, request_id: tag });
+}
+
 export function send(op: Record<string, unknown>) {
+  if (op.op === "spawn") {
+    pendingOpen = { workspace: workspace(), tag: "spawn-" + ++spawnSeq };
+    op = { ...op, workspace: workspace(), request_id: pendingOpen.tag };
+  } else if (op.op === "task_add" || op.op === "section_create" || op.op === "end_idle") {
+    op = { ...op, workspace: workspace() };
+  }
   if (ws && ws.readyState === 1) ws.send(JSON.stringify(op));
   else toast("not connected", "error");
 }
@@ -404,6 +476,16 @@ function applyStream(msg: ServerMsg) {
 
 function applyNow(msg: ServerMsg) {
   switch (msg.type) {
+    case "ok":
+    case "error":
+      edits.get(msg.request_id)?.(msg.type === "ok");
+      break;
+    case "created":
+      if (msg.kind === "agent" && pendingOpen && pendingOpen.tag === msg.request_id) {
+        pendingOpen.id = msg.id;
+        openNewestIfPending();
+      }
+      break;
     case "resync":
       // The engine host restarted or the replay gap was too large: rebuild from scratch.
       batch(() => {
@@ -414,6 +496,10 @@ function applyNow(msg: ServerMsg) {
       });
       seq = 0;
       if (current()) openNode(current()!, true);
+      break;
+    case "antigravity_usage":
+      setAntigravityUsage(msg.usage);
+      setQuotaOnline(true);
       break;
     case "codex_usage":
       setCodexUsage(msg.usage);
@@ -437,6 +523,7 @@ function applyNow(msg: ServerMsg) {
       break;
     case "layout":
       setLayout(msg.layout);
+      setKnowledgeVersion(v => v + 1);
       break;
     case "doc":
       setDocs(msg.node, reconcile(msg.doc));
@@ -459,6 +546,10 @@ function applyNow(msg: ServerMsg) {
     case "update_status": {
       const { type: _t, s: _s, ...st } = msg;
       setUpdateStatus(st as UpdateStatus);
+      if (reloadAfterUpgrade && !upgrading()) {
+        reloadAfterUpgrade = false;
+        void hotReload(["app.js"]);
+      }
       break;
     }
     case "skill":
@@ -476,6 +567,14 @@ function applyNow(msg: ServerMsg) {
     case "facts_changed":
       setFactsVersion(msg.version);
       break;
+    case "knowledge":
+      setKnowledge(msg);
+      setKnowledgePending(msg.pending);
+      break;
+    case "knowledge_changed":
+      setKnowledgePending(msg.pending);
+      setKnowledgeVersion(v => v + 1);
+      break;
     case "routine_runs":
       setRoutineRuns(msg.id, reconcile(msg.runs));
       break;
@@ -486,6 +585,14 @@ function applyNow(msg: ServerMsg) {
       setSearchHits({ node: msg.node, query: msg.query, hits: msg.hits });
       break;
     case "hello":
+      if (msg.upgrade) {
+        if (updateStatus()?.current.commit && updateStatus()?.current.commit !== msg.upgrade.current.commit) reloadAfterUpgrade = true;
+        setUpdateStatus(msg.upgrade);
+        if (reloadAfterUpgrade && !upgrading()) {
+          reloadAfterUpgrade = false;
+          void hotReload(["app.js"]);
+        }
+      }
       batch(() => {
         setRoutines(msg.routines ?? []);
         setTasks(msg.tasks ?? []);
@@ -496,28 +603,26 @@ function applyNow(msg: ServerMsg) {
         setLayout(msg.layout);
         setEngines(msg.engines);
         setCwd(msg.cwd);
+        setProjects(msg.projects);
         if (msg.notify) setNotifySettings(msg.notify);
         setHealth(msg.health ?? []);
         setCodexUsage(msg.codex_usage ?? null);
+        setAntigravityUsage(msg.antigravity_usage ?? null);
         setQuotaOnline(true);
         setCodexLogin(msg.codex_login ?? { state: "idle" });
       });
       applyTheme(msg.theme);
       if (!current()) {
-        // the chat in the URL, else the main bot, else the first agent
         const want = new URLSearchParams(location.search).get("chat");
-        const main = tree.order.map((id) => tree.nodes[id]).find((n) => n.main && !n.archived)?.id;
-        const first = want && tree.nodes[want] ? want : main ?? tree.order.map((id) => tree.nodes[id]).find((n) => !n.archived)?.id;
-        if (first) openNode(first);
-        else showEmpty();
-      } else {
-        openNode(current()!, true);
-      }
+        if (want && tree.nodes[want]) openNode(want);
+        else openWorkspaceChat();
+      } else if (inWorkspace(current()!)) openNode(current()!, true);
+      else openWorkspaceChat();
       break;
     case "tree":
       if (msg.last_agent) setThemeState((t) => ({ ...t, last_agent: msg.last_agent }));
       setTreeFrom(msg.tree);
-      if (current() && !tree.nodes[current()!]) showEmpty();
+      if (current() && !inWorkspace(current()!)) openWorkspaceChat();
       openNewestIfPending();
       break;
     case "node": {
@@ -525,7 +630,7 @@ function applyNow(msg: ServerMsg) {
       batch(() => {
         if (!tree.nodes[n.id]) {
           setTree("nodes", n.id, n);
-          setTree("order", tree.order.length, n.id);
+          setTree("order", allTree.order.length, n.id);
         } else setTree("nodes", n.id, reconcile(n));
       });
       if (openWhenFetched === n.id) {
@@ -606,7 +711,7 @@ function setTreeFrom(list: TreeNode[]) {
   const nodes: Record<string, TreeNode> = {};
   // ended routine runs are left out of the tree the server sends (fetched one by one with
   // node_get): keep those this tab fetched; a deleted one comes as "removed"
-  const kept = tree.order.map((id) => tree.nodes[id]).filter((n) => n && n.routine && n.archived && !list.some((x) => x.id === n.id));
+  const kept = allTree.order.map((id) => tree.nodes[id]).filter((n) => n && n.routine && n.archived && !list.some((x) => x.id === n.id));
   list = [...list, ...kept];
   for (const n of list) nodes[n.id] = n;
   batch(() => {
@@ -661,9 +766,28 @@ export function restoreAfterReload() {
   restoreScroll = saved;
 }
 
+const lastChat = new Map<Workspace, string>();
+function openWorkspaceChat() {
+  const last = lastChat.get(workspace());
+  const id = last && inWorkspace(last) && !tree.nodes[last]?.archived ? last
+    : mainBot() ?? tree.order.find(id => !tree.nodes[id]?.archived && !tree.nodes[id]?.parent);
+  if (id) openNode(id, true);
+  else showEmpty();
+}
+export function switchWorkspace(next: Workspace) {
+  if (!isWorkspace(next) || next === workspace()) return;
+  pendingOpen = null;
+  openWhenFetched = null;
+  batch(() => {
+    setWorkspace(next);
+    setArchivedOpen(false);
+    openWorkspaceChat();
+  });
+}
+
 export function showEmpty() {
   setCurrent(null);
-  history.replaceState(null, "", location.pathname);
+  history.replaceState(null, "", location.pathname + "?workspace=" + workspace());
 }
 
 // Tab switch timing: from the click to the frame after the log is rendered.
@@ -677,9 +801,13 @@ function notePerf(id: string, name: string) {
 
 export function openNode(id: string, keep?: boolean) {
   if (!tree.nodes[id]) return showEmpty();
+  const target = workspaceOf(tree.nodes[id]);
+  if (target !== workspace()) setWorkspace(target);
+  lastChat.set(target, id);
   if (unread[id]) setUnread(id, false);
   const t0 = performance.now();
   const url = new URL(location.href);
+  url.searchParams.delete("workspace");
   url.searchParams.set("chat", id);
   history.replaceState(null, "", url);
   const log = logFor(id);
@@ -699,19 +827,19 @@ export function openNode(id: string, keep?: boolean) {
   if (!keep) setTimeout(() => view.focusInput(), 0);
 }
 
-let pendingOpen = false;
-export function expectNewAgent() {
-  pendingOpen = true;
-}
+let spawnSeq = 0;
+let pendingOpen: { workspace: Workspace; tag: string; id?: string } | null = null;
 function openNewestIfPending() {
-  if (!pendingOpen) return;
-  const newest = Object.values(tree.nodes)
-    .filter((n) => !n.readonly)
-    .sort((a, b) => b.created - a.created)[0];
-  if (newest && newest.created > Date.now() - 5000) {
-    pendingOpen = false;
-    openNode(newest.id);
+  if (!pendingOpen || pendingOpen.workspace !== workspace()) return;
+  // The Rust host acknowledges only the requesting tab. Legacy hosts have no acknowledgement.
+  let id = pendingOpen.id;
+  if (!id && !allLayout.unified) {
+    id = tree.order.filter(k => !tree.nodes[k]?.readonly && tree.nodes[k]!.created > Date.now() - 5000)
+      .sort((a,b) => tree.nodes[b]!.created - tree.nodes[a]!.created)[0];
   }
+  if (!id || !inWorkspace(id)) return;
+  pendingOpen = null;
+  openNode(id);
 }
 
 // ---------- theme ----------

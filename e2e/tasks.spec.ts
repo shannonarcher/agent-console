@@ -30,17 +30,17 @@ async function mcp(caller: string, tool: string, args: Record<string, unknown>) 
   return JSON.parse(text);
 }
 
-/** The main bot's chat: the one a fresh page opens (made here if no earlier spec made one). */
+// Give this test a fresh Main. Earlier specs may leave long, virtualized
+// transcripts that push the child card out of the DOM during a redirect.
 async function openMain(page: Page): Promise<string> {
   await page.goto("/");
-  if (!(await page.locator(".main-chip").isVisible().catch(() => false))) {
-    await page.locator("#btn-new").click();
-    const dlg = page.locator("#dlg-new");
-    await dlg.locator('[name="title"]').fill("Main bot");
-    await dlg.locator('[name="engine"]').selectOption("mock");
-    await dlg.locator("#new-main").check();
-    await dlg.getByRole("button", { name: "Start" }).click();
-  }
+  await page.locator("#btn-new").click();
+  const dlg = page.locator("#dlg-new");
+  await dlg.locator('[name="title"]').fill("Task panel Main");
+  await dlg.locator('[name="engine"]').selectOption("mock");
+  await dlg.locator("#new-main").check();
+  await dlg.getByRole("button", { name: "Start" }).click();
+  await expect(page.locator("#head-title")).toHaveValue("Task panel Main");
   await expect(page.locator(".main-chip")).toBeVisible();
   await page.evaluate(() => document.documentElement.setAttribute("data-theme", "delta-dark"));
   return new URL(page.url()).searchParams.get("chat")!;

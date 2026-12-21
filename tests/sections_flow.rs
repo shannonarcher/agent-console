@@ -54,7 +54,7 @@ async fn sections_are_shared_persisted_and_bot_editable() {
     let c = spawn(&mut ui, "Gamma", json!({})).await;
     let kid = spawn(&mut ui, "Alpha child", json!({"parent": a})).await;
     let l = ui.seen(|m| layout(m).is_some()).pop().unwrap();
-    assert_eq!(order(&l["layout"]), vec![a.clone(), b.clone(), c.clone()], "new agents go unsectioned, in order; no main bot, no child");
+    assert_eq!(order(&l["layout"]), vec![main.clone(), a.clone(), b.clone(), c.clone()], "all unassigned roots, no child");
 
     // ---- browser ops; the second tab sees each one ----
     ui.send(json!({"op": "section_create", "name": "  Research  ", "node": b})).await;
@@ -161,10 +161,148 @@ async fn section_survives_main_spawn_and_promotion() {
     assert_eq!(members[1]["id"], next);
     assert_eq!(listed["unsectioned"], json!([]));
 
-    // Removing Main from the section restores Pinned, outside the project order.
+    // Removing Main places it under No project.
     call(&srv, Some(&next), "move_to_section", json!({"node": next, "section": "none"})).await.unwrap();
     let listed = call(&srv, Some(&next), "list_sections", json!({})).await.unwrap();
     assert_eq!(listed["sections"][0]["agents"].as_array().unwrap().len(), 1);
     assert_eq!(listed["sections"][0]["agents"][0]["id"], first);
-    assert_eq!(listed["unsectioned"], json!([]));
+    assert_eq!(listed["unsectioned"][0]["id"],next);
+}
+
+#[tokio::test]
+async fn workspace_membership_and_tasks_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut srv = start_server(dir.path(), "1").await;
+    let mut ui = Browser::connect(&srv.base).await;
+    ui.wait("hello", |m| m["type"] == "hello").await;
+    let dev = spawn(&mut ui, "Developer", json!({"main":true})).await;
+    let life = spawn(
+        &mut ui,
+        "Home",
+        json!({"main":true,"workspace":"life_admin"}),
+    )
+    .await;
+    ui.send(json!({"op":"end_idle","workspace":"development"}))
+        .await;
+    ui.wait("first sweep", |m| {
+        m["type"] == "toast" && m["text"] == "ended 1 idle agent"
+    })
+    .await;
+    ui.send(json!({"op":"end_idle","workspace":"life_admin"}))
+        .await;
+    ui.wait("second sweep", |m| {
+        m["type"] == "toast" && m["text"] == "ended 1 idle agent"
+    })
+    .await;
+    let root = spawn(&mut ui, "Calendar", json!({"workspace":"life_admin"})).await;
+    let kid = spawn(
+        &mut ui,
+        "Reminders",
+        json!({"parent":root,"workspace":"development"}),
+    )
+    .await;
+    for (agent, target) in [(&dev, "Build"), (&life, "Appointment")] {
+        call(
+            &srv,
+            Some(agent),
+            "task_create",
+            json!({"title":target,"scope":"user"}),
+        )
+        .await
+        .unwrap();
+    }
+    let project = |agent: &str| json!({"name":"Planning","agents":[agent]});
+    let a = call(&srv, Some(&dev), "section_create", project(&dev))
+        .await
+        .unwrap();
+    let b = call(&srv, Some(&life), "section_create", project(&root))
+        .await
+        .unwrap();
+    assert_ne!(a["section"], b["section"]);
+    let tasks = call(&srv, Some(&kid), "task_list", json!({"scope":"user"}))
+        .await
+        .unwrap();
+    assert_eq!(tasks["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(tasks["tasks"][0]["title"], "Appointment");
+    assert!(
+        call(
+            &srv,
+            Some(&dev),
+            "task_update",
+            json!({"task":tasks["tasks"][0]["id"],"status":"done"})
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        call(
+            &srv,
+            Some(&dev),
+            "move_to_section",
+            json!({"node":root,"section":a["section"]})
+        )
+        .await
+        .is_err()
+    );
+    for (rid, op) in [
+        (
+            "kid",
+            json!({"op":"workspace_move","node":kid,"workspace":"development"}),
+        ),
+        (
+            "conflict",
+            json!({"op":"workspace_move","node":life,"workspace":"development"}),
+        ),
+        (
+            "merge",
+            json!({"op":"project_merge","source":a["section"],"keep":b["section"]}),
+        ),
+        (
+            "cross",
+            json!({"op":"agent_move","node":dev,"section":b["section"]}),
+        ),
+    ] {
+        let mut op = op;
+        op["request_id"] = json!(rid);
+        ui.send(op).await;
+        ui.wait("invalid move refused", |m| {
+            m["type"] == "error" && m["request_id"] == rid
+        })
+        .await;
+    }
+    ui.send(json!({"op":"workspace_move","section":b["section"],"workspace":"development","request_id":"moved"})).await;
+    ui.wait("moved", |m| m["type"] == "ok" && m["request_id"] == "moved")
+        .await;
+    let moved = call(&srv, Some(&kid), "task_list", json!({"scope":"user"}))
+        .await
+        .unwrap();
+    assert_eq!(moved["tasks"][0]["title"], "Build");
+    drop(ui);
+    shutdown(&srv.base).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), srv._child.as_mut().unwrap().wait()).await;
+    let srv = start_server(dir.path(), "1").await;
+    let mut ui = Browser::connect(&srv.base).await;
+    let hello = ui.wait("reconnected", |m| m["type"] == "hello").await;
+    let saved = |title: &str| {
+        hello["tree"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["title"] == title)
+    };
+    assert_eq!(saved("Developer").unwrap()["main"], true);
+    assert_eq!(saved("Home").unwrap()["main"], true);
+    assert_eq!(saved("Home").unwrap()["workspace"], "life_admin");
+    assert_eq!(saved("Reminders").unwrap()["workspace"], "development");
+    assert_eq!(saved("Reminders").unwrap()["parent"], root);
+    let list = call(&srv, Some(&life), "task_list", json!({"scope":"user"}))
+        .await
+        .unwrap();
+    assert_eq!(list["tasks"][0]["title"], "Appointment");
+    assert_eq!(
+        call(&srv, Some(&life), "list_sections", json!({}))
+            .await
+            .unwrap()["sections"],
+        json!([])
+    );
 }

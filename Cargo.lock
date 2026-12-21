@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agent-console"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "anyhow",
  "axum",
@@ -16,8 +16,10 @@ dependencies = [
  "getrandom 0.2.17",
  "hmac",
  "parking_lot 0.13.0",
+ "percent-encoding",
  "regex",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -28,6 +30,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "windows-sys",
 ]
 
 [[package]]

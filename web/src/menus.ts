@@ -10,7 +10,7 @@ export const effortItems = (cur: string): DropItem[] =>
     ["high", "Deeper reasoning"],
   ].map(([id, desc]) => ({ id, label: cap(id), desc, current: id === cur }));
 
-const ENGINE_DESC: Record<string, string> = { claude: "Anthropic", codex: "OpenAI, ChatGPT plan", grok: "xAI", omp: "Any provider", mock: "Scripted, no cost" };
+const ENGINE_DESC: Record<string, string> = { claude: "Anthropic", antigravity: "Google, native agy CLI", codex: "OpenAI, ChatGPT plan", grok: "xAI", omp: "Any provider", mock: "Scripted, no cost" };
 
 export const engineItems = (list: EngineInfo[], cur: string): DropItem[] =>
   list
@@ -37,6 +37,16 @@ const cmpV = (a: number[], b: number[]) => {
 export function modelItems(engine: string, models: string[], cur: string): DropItem[] {
   const all = [...new Set([...models, cur].filter(Boolean))];
   const row = (m: string, group?: string, desc?: string): DropItem => ({ id: m, label: m, desc, group, current: m === cur });
+  if (engine === "antigravity") {
+    const hints: Record<string, string> = {
+      "gemini-helium-high": "Architecture, diagnosis and review",
+      "gemini-4-neon-high": "Scoped features and visual iteration",
+      "gemini-4-carbon-medium": "Bounded regressions, logs and evidence",
+    };
+    return all.map((m) => models.includes(m)
+      ? row(m, undefined, hints[m])
+      : { ...row(m, undefined, "Unavailable in agy models"), disabled: true });
+  }
   if (engine === "codex") {
     const best = new Map<string, string>();
     for (const m of all) {

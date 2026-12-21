@@ -363,6 +363,12 @@ impl Manager {
             self.emit_routines();
             return run.ok_or_else(|| "no such routine".into());
         };
+        // dreaming runs only when the project's sessions have new user messages
+        if let Some(why) = self.dream_skip_reason(&r.name, how) {
+            let run = self.routines.begin_run(rid, how, "skipped", &why).unwrap();
+            self.emit_routines();
+            return Ok(run);
+        }
         if let Some(prev) = r.running() {
             // say why, so a stuck routine is never skipped silently (B22)
             let why = match self.run_waiting(prev) {
@@ -406,7 +412,7 @@ impl Manager {
             Some(owner.id.clone()),
             &owner.engine.clone(),
             Some(model),
-            Some(owner.effort.clone()),
+            (owner.engine != "antigravity").then(|| owner.effort.clone()),
             Some(r.name.clone()),
             Some(cwd),
             false,
@@ -469,7 +475,7 @@ memory is below.",
             where_ = if r.project.is_some() { format!("a worktree of the routine's project, {}", n.cwd) } else { format!("its folder {}", n.cwd) },
             notes = self.routine_folder(&r.id),
             shared = self.shared_dir(&r.owner).display(),
-            projects = self.projects_dir.display(),
+            projects = self.projects.path().display(),
         );
         s.push_str(" To resume where this run stops (for example after the last message you handled in a channel, or the newest item you saw), end your final message with a line `[cursor] <value>`; the next run is given it and the line is left out of the report.");
         match &r.cursor {

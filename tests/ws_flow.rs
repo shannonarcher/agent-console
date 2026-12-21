@@ -460,10 +460,10 @@ async fn agents_from_before_worktrees_keep_working() {
         c2.wait("hello 2", |m| is(m, "hello")).await
     };
     let a2 = hello2["tree"].as_array().unwrap().iter().find(|n| n["id"] == "a2").unwrap().clone();
-    assert!(same_path(&a2["cwd"], &dir.path().join("shared-worktrees/a2-legacy-two")), "{}", a2["cwd"]);
+    assert!(same_path(&a2["cwd"], &dir.path().join("projects/shared-worktrees/a2-legacy-two")), "{}", a2["cwd"]);
     assert_eq!(a2["branch"], "agent/a2-legacy-two");
     assert_eq!(a2["own_folder"], true);
-    assert!(dir.path().join("shared-worktrees/a2-legacy-two/notes.md").exists(), "the worktree has the project's files");
+    assert!(dir.path().join("projects/shared-worktrees/a2-legacy-two/notes.md").exists(), "the worktree has the project's files");
     let a1 = hello2["tree"].as_array().unwrap().iter().find(|n| n["id"] == "a1").unwrap().clone();
     assert!(same_path(&a1["cwd"], &shared));
 

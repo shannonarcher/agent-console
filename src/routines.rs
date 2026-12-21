@@ -582,6 +582,10 @@ impl Routines {
     /// Loads `routines.json`, migrating `automation.json` the first time. A run that was in
     /// flight when the console stopped is marked failed.
     pub fn open(state_dir: &Path) -> Routines {
+        Self::open_for_start(state_dir, false)
+    }
+
+    pub(crate) fn open_for_start(state_dir: &Path, upgrading: bool) -> Routines {
         let path = state_dir.join("routines.json");
         let secrets = state_dir.join("webhook-secrets");
         let existing = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str::<File>(&s).ok());
@@ -658,7 +662,7 @@ impl Routines {
         }
         let now = now_ms();
         for rt in &mut r.list {
-            for run in rt.runs.iter_mut().filter(|x| x.outcome == "running") {
+            for run in rt.runs.iter_mut().filter(|x| !upgrading && x.outcome == "running") {
                 run.outcome = "failed".into();
                 run.summary = "the console stopped during this run".into();
                 run.ended = Some(now);

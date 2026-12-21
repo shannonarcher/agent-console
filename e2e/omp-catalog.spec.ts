@@ -1,0 +1,44 @@
+import { test, expect } from "@playwright/test";
+
+// Isolated state, ENGINES=mock,omp and an OMP_BIN. No prompt or API key needed.
+test("search and switch Gateway models without sending a turn", async ({ page }) => {
+  test.skip(!process.env.OMP_CATALOG, "requires omp in the engine list");
+  await page.goto("/");
+  await page.locator("#btn-new").click();
+  const dlg = page.locator("#dlg-new");
+  await dlg.locator('[name="title"]').fill("Catalog test");
+  await dlg.locator('[name="engine"]').selectOption("omp");
+  const search = page.getByRole("combobox", { name: "Search models" });
+  await page.locator("#new-omp-model").click();
+  await expect(search).toBeFocused();
+  await search.fill("missing-xyz-model");
+  await expect(page.getByText("No matching models")).toBeVisible();
+  await search.fill("Google Neon");
+  await expect(page.getByRole("option", { name: "vercel/google/gemini-4-neon-fast" })).toBeVisible();
+  await search.press("Enter");
+  await expect(dlg.locator('[name="model"]')).toHaveValue("vercel/google/gemini-4-neon");
+  await dlg.getByRole("button", { name: "Start" }).click();
+  const model = page.locator("#sb-model");
+  await expect(model).toContainText("vercel/google/gemini-4-neon");
+  await model.click();
+  await search.fill("ergo");
+  await page.getByRole("option", { name: "vercel/amazon/ergo-1.0" }).click();
+  await expect(model).toContainText("vercel/amazon/ergo-1.0");
+  await page.locator("#btn-agent-menu").click();
+  await page.locator("#head-model").click();
+  await search.fill("neon fast");
+  await search.press("Enter");
+  await expect(model).toContainText("vercel/google/gemini-4-neon-fast");
+  await page.keyboard.press("Escape");
+  await page.locator("#btn-settings").click();
+  await page.locator('[data-sec="set-engines"]').click();
+  await expect(page.getByRole("button", { name: "Refresh models" })).toBeVisible();
+  await page.locator('[data-sec="set-agents"]').click();
+  await page.locator("#set-default-mode").selectOption("fixed");
+  await page.locator("#set-default-engine").selectOption("omp");
+  const fixed = page.locator("#set-default-model");
+  await fixed.click();
+  await search.fill("Ergo");
+  await search.press("Enter");
+  await expect(fixed).toContainText("vercel/amazon/ergo-1.0");
+});

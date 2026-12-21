@@ -313,50 +313,52 @@ function Head() {
   return (
     <header id="chat-head">
       <div class="titlebar head-row">
-        <Show when={!sideOpen()}>
-          <button id="btn-side-open" class="icon-btn" title="Show the agent list" aria-label="Show the agent list" onClick={() => setSideOpen(true)}>
-            <Icon name="sidebar" />
-          </button>
-        </Show>
-        <input
-          id="head-title"
-          ref={title}
-          class="title-input"
-          aria-label="Agent title"
-          spellcheck={false}
-          onInput={fit}
-          onChange={() => n() && send({ op: "rename", node: n()!.id, title: title.value })}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              title.blur();
-            }
-          }}
-        />
-        <Show when={n()?.main}>
-          <span class="main-chip" title="The main bot: the chat that opens first. It delegates work to children.">
-            Main
-          </span>
-        </Show>
-        <Show when={n()?.parent && tree.nodes[n()!.parent!]}>
-          <a
-            id="head-parent"
-            href={"?chat=" + n()!.parent}
-            title={n()!.delegated ? "Delegated by this agent: each finished turn is reported to it" : "Parent agent"}
-            onClick={(e) => {
-              e.preventDefault();
-              openNode(n()!.parent!);
+        <div class="head-summary">
+          <Show when={!sideOpen()}>
+            <button id="btn-side-open" class="icon-btn" title="Show the agent list" aria-label="Show the agent list" onClick={() => setSideOpen(true)}>
+              <Icon name="sidebar" />
+            </button>
+          </Show>
+          <input
+            id="head-title"
+            ref={title}
+            class="title-input"
+            aria-label="Agent title"
+            spellcheck={false}
+            onInput={fit}
+            onChange={() => n() && send({ op: "rename", node: n()!.id, title: title.value })}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                title.blur();
+              }
             }}
-          >
-            {(n()!.delegated ? "reports to " : "child of ") + tree.nodes[n()!.parent!].title}
-          </a>
-        </Show>
-        <Show when={n()?.engine === "codex"}>
-          <CodexPermsChip id={n()!.id} />
-        </Show>
-        <span id="head-status" class={"status-text " + (n()?.status ?? "")}>
-          {status()}
-        </span>
+          />
+          <Show when={n()?.main}>
+            <span class="main-chip" title="The main bot: the chat that opens first. It delegates work to children.">
+              Main
+            </span>
+          </Show>
+          <Show when={n()?.parent && tree.nodes[n()!.parent!]}>
+            <a
+              id="head-parent"
+              href={"?chat=" + n()!.parent}
+              title={n()!.delegated ? "Delegated by this agent: each finished turn is reported to it" : "Parent agent"}
+              onClick={(e) => {
+                e.preventDefault();
+                openNode(n()!.parent!);
+              }}
+            >
+              {(n()!.delegated ? "reports to " : "child of ") + tree.nodes[n()!.parent!].title}
+            </a>
+          </Show>
+          <Show when={n()?.engine === "codex"}>
+            <CodexPermsChip id={n()!.id} />
+          </Show>
+          <span id="head-status" title={status()} class={"status-text " + (n()?.status ?? "")}>
+            {status()}
+          </span>
+        </div>
         <span class="grow" />
         <Show when={!!current()}><AccountUsage /></Show>
         <button id="btn-interrupt" class="ghost-btn danger" hidden={!inTurn()} title="Stop the current turn" onClick={() => send({ op: "interrupt", node: current() })}>
@@ -405,6 +407,7 @@ function Head() {
               <span>Model</span>
               <Dropdown
                 id="head-model"
+                search={n()?.engine === "omp" || n()?.engine === "antigravity" ? "Search models" : undefined}
                 title="Model"
                 disabled={ro()}
                 items={models()}
@@ -412,17 +415,19 @@ function Head() {
                 label={<span>{n()?.model}</span>}
               />
             </div>
-            <div class="pop-field">
-              <span>Effort</span>
-              <Dropdown
-                id="head-effort"
-                title="Effort"
-                disabled={ro()}
-                items={effortItems(n()?.effort ?? "")}
-                onPick={(v) => send({ op: "model", node: current(), effort: v })}
-                label={<span>{cap(n()?.effort ?? "")}</span>}
-              />
-            </div>
+            <Show when={n()?.engine !== "antigravity"}>
+              <div class="pop-field">
+                <span>Effort</span>
+                <Dropdown
+                  id="head-effort"
+                  title="Effort"
+                  disabled={ro()}
+                  items={effortItems(n()?.effort ?? "")}
+                  onPick={(v) => send({ op: "model", node: current(), effort: v })}
+                  label={<span>{cap(n()?.effort ?? "")}</span>}
+                />
+              </div>
+            </Show>
             <div class="pop-field">
               <span>Approvals</span>
               <button

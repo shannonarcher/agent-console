@@ -76,9 +76,8 @@ impl Store {
             }),
             None => TreeFile::default(),
         };
-        // Nothing is spawned on startup: every agent resumes on the next message. One that was
-        // idle stays idle (B28: a restart is not an end; the manager re-arms its idle timer),
-        // everything else comes back ended.
+        // Runtime status is not proof of an interrupted turn. Only an explicit
+        // checkpoint can authorize recovery once the web endpoint is available.
         // Agents from before profiles get their default avatar, and the old `bot` key is
         // written back as `profile` (both on the first flush).
         let mut dirty = raw.is_some_and(|s| s.contains("\"bot\":"));
@@ -157,6 +156,7 @@ impl Store {
             }
             self.gone.insert(id.to_string(), n.parent.clone());
         }
+        self.tree.recovery.remove(id);
         self.tree.nodes.retain(|n| n.id != id);
         self.transcripts.remove(id);
         for name in [format!("{id}.jsonl"), format!("{id}.compactions.jsonl")] {
@@ -237,22 +237,38 @@ impl Store {
         out
     }
 
+    /// A project merge must see write errors before retiring the source project.
+    pub fn save_layout(&mut self, layout: crate::sections::Layout) -> Result<(),String> {
+        let previous = std::mem::replace(&mut self.tree.layout, layout);
+        let result = self.write_tree();
+        if result.is_err() { self.tree.layout = previous; }
+        result
+    }
+
     /// Atomic write: tmp file then rename.
     pub fn flush_tree(&mut self) {
         if !self.dirty {
             return;
         }
-        self.dirty = false;
-        let p = self.dir.join("tree.json");
+        if let Err(e) = self.write_tree() { tracing::error!("could not save tree.json: {e}"); }
+    }
+
+    pub(crate) fn write_tree(&mut self) -> Result<(),String> {
         let tmp = self.dir.join("tree.json.tmp");
-        match serde_json::to_string_pretty(&self.tree) {
-            Ok(s) => {
-                if let Err(e) = fs::write(&tmp, s).and_then(|_| fs::rename(&tmp, &p)) {
-                    tracing::error!("could not save tree.json: {e}");
-                }
-            }
-            Err(e) => tracing::error!("could not serialize tree: {e}"),
-        }
+        let bytes = serde_json::to_vec_pretty(&self.tree).map_err(|e|e.to_string())?;
+        let replace = || -> std::io::Result<()> {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, self.dir.join("tree.json"))?;
+            #[cfg(unix)]
+            fs::File::open(&self.dir)?.sync_all()?;
+            Ok(())
+        };
+        replace().map_err(|e| e.to_string())?;
+        self.dirty = false;
+        Ok(())
     }
 
     // ---- transcripts ----
@@ -324,7 +340,7 @@ impl Store {
             changes.insert("reason".into(), json!("interrupted by a console restart"));
             self.patch(id, *seq, changes);
         }
-        if (open_turn || !stale.is_empty()) && !restarted {
+        if (open_turn || !stale.is_empty()) && !restarted && !self.tree.recovery.contains_key(id) && !self.tree.upgrade.as_ref().is_some_and(|u| u.active.contains_key(id)) {
             let ev = self.append_prepare(id, json!({"kind": "restarted", "text": "The console restarted during this turn"}));
             self.append_commit(id, &ev);
         }
@@ -361,6 +377,13 @@ impl Store {
         }
         t.events.push(ev.clone());
         ev
+    }
+
+    /// Undo a prepared row before it has been emitted or appended to disk.
+    pub(crate) fn discard_prepared(&mut self, id: &str) {
+        let t = self.load(id);
+        t.events.pop();
+        t.next_seq -= 1;
     }
 
     pub fn append_commit(&self, id: &str, ev: &Value) {
