@@ -1,23 +1,110 @@
-/* Theme presets. Each sets the same variable set; style.css only uses variables.
-   --fg-muted ("tool ink") must still pass 4.5:1 on --bg: muting is by color, never opacity. */
+/* Theme presets. Delta Dark / Delta Light are the default ("System" follows the OS between
+   them); their colours are modelled on Delta's look. Every other preset only sets the small base
+   palette (--bg, --bg-side, --bg-elev, --bg-hover, --fg, --fg-muted, --border, --accent,
+   --green, --amber, --red, --blue, --purple, --user-bg, --code-bg); the Delta surface and
+   text tokens that style.css uses are derived from it in :root below, so the Delta layout and
+   type apply to every preset. --fg-muted must still pass 4.5:1 on --bg. */
 
-/* Console Dark / Light: the default ("System" follows the OS between them). Refined
-   neutrals, one restrained accent; status colours are calm and only used for status. */
-:root, html[data-theme="system"], html[data-theme="console-dark"], html[data-theme="dark"] {
+:root {
+  /* base palette fallback (Delta Dark) */
+  --bg: #141519; --bg-side: #1b1c20; --bg-elev: #1a1d20; --bg-hover: #22272a;
+  --fg: #cfd1d3; --fg-muted: #a2a6a9; --border: #26272b;
+  --accent: #f5725b; --green: #7bd979; --amber: #dfbc64; --red: #ffa491; --blue: #70a1ea; --purple: #9d6878;
+  --user-bg: #1b1c20; --code-bg: #121317; color-scheme: dark;
+  /* derived Delta tokens, for presets that only set the base palette */
+  --bg-panel: var(--bg-side);
+  --bg-titlebar: color-mix(in srgb, var(--bg) 50%, var(--bg-side));
+  --bg-statusbar: var(--bg);
+  --bg-block: var(--code-bg);
+  --bg-elevated: var(--bg-elev);
+  --bg-active: color-mix(in srgb, var(--fg) 13%, var(--bg-side));
+  --bg-selected: color-mix(in srgb, var(--fg) 9%, var(--bg-side));
+  --line: color-mix(in srgb, var(--border) 36%, var(--bg));
+  --line-variant: color-mix(in srgb, var(--border) 24%, var(--bg));
+  --caret: var(--blue);
+  --text: var(--fg);
+  --text-muted: var(--fg-muted);
+  --text-placeholder: color-mix(in srgb, var(--fg-muted) 78%, var(--bg));
+  --icon: var(--fg);
+  --icon-muted: var(--fg-muted);
+  --link: var(--blue);
+  --success: var(--green);
+  --warning: var(--amber);
+  --error: var(--red);
+  --created: var(--green);
+  --created-bg: color-mix(in srgb, var(--green) 12%, transparent);
+  --deleted: var(--red);
+  --deleted-bg: color-mix(in srgb, var(--red) 12%, transparent);
+  --modified: var(--amber);
+  --success-bg: color-mix(in srgb, var(--green) 10%, transparent);
+  --warning-bg: color-mix(in srgb, var(--amber) 10%, transparent);
+  --error-bg: color-mix(in srgb, var(--red) 11%, transparent);
+  --success-border: color-mix(in srgb, var(--green) 32%, var(--bg));
+  --warning-border: color-mix(in srgb, var(--amber) 32%, var(--bg));
+  --error-border: color-mix(in srgb, var(--red) 36%, var(--bg));
+  --comment-bar: var(--purple);
+  --scroll-thumb: color-mix(in srgb, var(--fg) 26%, transparent);
+  --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.35);
+}
+
+/* Delta Dark: the default, and what "System" shows on a dark OS */
+html[data-theme="system"], html[data-theme="delta-dark"], html[data-theme="dark"] {
+  --bg: #141519; --bg-side: #1b1c20; --bg-elev: #1a1d20; --bg-hover: #22272a;
+  --fg: #cfd1d3; --fg-muted: #a2a6a9; --border: #26272b;
+  --accent: #f5725b; --green: #7bd979; --amber: #dfbc64; --red: #ffa491; --blue: #70a1ea; --purple: #9d6878;
+  --user-bg: #1b1c20; --code-bg: #121317;
+  --bg-panel: #1b1c20; --bg-titlebar: #17181c; --bg-statusbar: #141519; --bg-block: #121317; --bg-elevated: #1a1d20;
+  --bg-active: #212427; --bg-selected: #252c34; --line: #26272b; --line-variant: #202325; --caret: #70a1ea;
+  --text: #cfd1d3; --text-muted: #a2a6a9; --text-placeholder: #808486; --icon: #d8dbdd; --icon-muted: #808486; --link: #70a1ea;
+  --success: #7bd979; --warning: #dfbc64; --error: #ffa491;
+  --created: #a1c181; --created-bg: #a1c1811a; --deleted: #d07277; --deleted-bg: #d072771a; --modified: #dec184;
+  --success-bg: #74e0721a; --warning-bg: #dfbc641a; --error-bg: #ffa4911f;
+  --success-border: #2f482f; --warning-border: #54451d; --error-border: #62291f;
+  --comment-bar: #9d6878; --scroll-thumb: #cfd1d34d;
+  color-scheme: dark;
+}
+/* Delta Light ("System" on a light OS) */
+html[data-theme="delta-light"], html[data-theme="light"] {
+  --bg: #f7f7f5; --bg-side: #ececea; --bg-elev: #fafcfd; --bg-hover: #dfe2e4;
+  --fg: #212427; --fg-muted: #585b5e; --border: #e0e0dd;
+  --accent: #ba3822; --green: #168c28; --amber: #ad8500; --red: #d5442c; --blue: #5171d7; --purple: #bb8487;
+  --user-bg: #ececea; --code-bg: #f2f2f0;
+  --bg-panel: #ececea; --bg-titlebar: #f1f1ef; --bg-statusbar: #f7f7f5; --bg-block: #f2f2f0; --bg-elevated: #fafcfd;
+  --bg-active: #d3d7d9; --bg-selected: #dddfda; --line: #e0e0dd; --line-variant: #d8dbdd; --caret: #5171d7;
+  --text: #212427; --text-muted: #585b5e; --text-placeholder: #808486; --icon: #212427; --icon-muted: #585b5e; --link: #5171d7;
+  --success: #168c28; --warning: #ad8500; --error: #d5442c;
+  --created: #669f59; --created-bg: #dfeadb; --deleted: #d36151; --deleted-bg: #fbdfd9; --modified: #a48819;
+  --success-bg: #dfeadb; --warning-bg: #fbf5e7; --error-bg: #ffe2db;
+  --success-border: #c8dcc1; --warning-border: #f6e9c8; --error-border: #ffc9bd;
+  --comment-bar: #bb8487; --scroll-thumb: #5f62664c;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: light) {
+  html[data-theme="system"] {
+    --bg: #f7f7f5; --bg-side: #ececea; --bg-elev: #fafcfd; --bg-hover: #dfe2e4;
+    --fg: #212427; --fg-muted: #585b5e; --border: #e0e0dd;
+    --accent: #ba3822; --green: #168c28; --amber: #ad8500; --red: #d5442c; --blue: #5171d7; --purple: #bb8487;
+    --user-bg: #ececea; --code-bg: #f2f2f0;
+    --bg-panel: #ececea; --bg-titlebar: #f1f1ef; --bg-statusbar: #f7f7f5; --bg-block: #f2f2f0; --bg-elevated: #fafcfd;
+    --bg-active: #d3d7d9; --bg-selected: #dddfda; --line: #e0e0dd; --line-variant: #d8dbdd; --caret: #5171d7;
+    --text: #212427; --text-muted: #585b5e; --text-placeholder: #808486; --icon: #212427; --icon-muted: #585b5e; --link: #5171d7;
+    --success: #168c28; --warning: #ad8500; --error: #d5442c;
+    --created: #669f59; --created-bg: #dfeadb; --deleted: #d36151; --deleted-bg: #fbdfd9; --modified: #a48819;
+    --success-bg: #dfeadb; --warning-bg: #fbf5e7; --error-bg: #ffe2db;
+    --success-border: #c8dcc1; --warning-border: #f6e9c8; --error-border: #ffc9bd;
+    --comment-bar: #bb8487; --scroll-thumb: #5f62664c;
+    color-scheme: light;
+  }
+}
+
+/* Console Dark / Light: the previous defaults */
+html[data-theme="console-dark"] {
   --bg: #0f0f11; --bg-side: #0b0b0d; --bg-elev: #17171a; --bg-hover: #1f1f23;
   --fg: #ededf0; --fg-muted: #9d9da7; --border: #6c6c78;
   --accent: #9095ff; --green: #4fc48c; --amber: #e6aa55; --red: #ff7a7a; --blue: #7fb0ff; --purple: #b9a2ff;
   --user-bg: #1d1d22; --code-bg: #131316; color-scheme: dark;
 }
-@media (prefers-color-scheme: light) {
-  html[data-theme="system"] {
-    --bg: #ffffff; --bg-side: #f7f7f8; --bg-elev: #f6f6f8; --bg-hover: #ececef;
-    --fg: #18181b; --fg-muted: #61616c; --border: #8a8a95;
-    --accent: #5257d6; --green: #1d8048; --amber: #9a5b00; --red: #cc3535; --blue: #2c63d0; --purple: #7446d6;
-    --user-bg: #f1f1f4; --code-bg: #f6f6f8; color-scheme: light;
-  }
-}
-html[data-theme="console-light"], html[data-theme="light"] {
+html[data-theme="console-light"] {
   --bg: #ffffff; --bg-side: #f7f7f8; --bg-elev: #f6f6f8; --bg-hover: #ececef;
   --fg: #18181b; --fg-muted: #61616c; --border: #8a8a95;
   --accent: #5257d6; --green: #1d8048; --amber: #9a5b00; --red: #cc3535; --blue: #2c63d0; --purple: #7446d6;
@@ -125,3 +212,9 @@ html[data-theme="hc-light"] {
   --accent: #0000d6; --green: #006400; --amber: #744700; --red: #a7001e; --blue: #0000d6; --purple: #5a00a0;
   --user-bg: #e8e8ff; --code-bg: #f2f2f2; color-scheme: light;
 }
+html[data-theme="hc-dark"], html[data-theme="hc-light"] { --line: var(--border); --line-variant: var(--border); }
+
+/* light presets: lighter popover shadows */
+html[data-theme="delta-light"], html[data-theme="light"], html[data-theme="console-light"], html[data-theme="github-light"], html[data-theme="chrome"],
+html[data-theme="catppuccin-latte"], html[data-theme="solarized-light"], html[data-theme="hc-light"] { --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.12); }
+@media (prefers-color-scheme: light) { html[data-theme="system"] { --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.12); } }

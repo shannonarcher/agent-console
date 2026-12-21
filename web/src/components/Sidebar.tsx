@@ -1,9 +1,17 @@
-import { createEffect, createMemo, createRoot, createSelector, createSignal, For, onCleanup, Show } from "solid-js";
-import { archivedOpen, connected, current, engineLabel, openNode, send, setArchivedOpen, tree, turn } from "../store";
-import type { TreeNode } from "../types";
+import { openUpgrade } from "./Updates";
+import { workspaceNames, type Workspace } from "../workspaces";
+import { createEffect, createMemo, createRoot, createSelector, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
+import { workspace, defaultWorkspace, rememberWorkspace, switchWorkspace, archivedOpen, connected, current, engineLabel, layout, openNode, routines, send, setArchivedOpen, tree, turn, unread, userName } from "../store";
+import { orderBy, stepAgent } from "../sections";
+import type { Section, TreeNode } from "../types";
 import { confirmDialog, openNewDialog, openSettings } from "./Dialogs";
+import { CleanupDialog, openCleanup } from "./Cleanup";
+import { beginDrag, dragging, hoverSection, line } from "./dnd";
+import { ResizablePane } from "./ResizablePane";
 import { Icon, stripeColor, type IconName } from "./icons";
-import { AgentAvatar, avatarOf } from "./Profile";
+import { AgentAvatar, avatarOf, UserAvatar } from "./Profile";
+import { openPalette } from "./Palette";
+import { nextLine } from "../routines";
 
 // parent id -> child ids, in server order. Recomputed only when the tree's shape changes,
 // not when a node's status or title changes.
@@ -20,6 +28,56 @@ const byParent = createRoot(() => createMemo(() => {
   return m;
 }));
 const isActive = createRoot(() => createSelector(current));
+
+// Two repositories may have the same basename. Identify the destination before a move or merge.
+const duplicateNames = createRoot(() => createMemo(() => {
+  const names = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const s of layout.sections) {
+    const name = s.name.toLowerCase();
+    if (names.has(name)) duplicates.add(name);
+    names.add(name);
+  }
+  return duplicates;
+}));
+const projectLabel = (s: Section) => duplicateNames().has(s.name.toLowerCase()) ? s.name + " (" + (s.key ?? s.id) + ")" : s.name;
+
+// Placement depends on tree structure and project membership, never on turn updates.
+export const view = createRoot(() =>
+  createMemo(() => {
+    const roots = (byParent().get(null) || []).filter((id) => !tree.nodes[id]?.archived);
+    const remaining = new Set(roots);
+    const inSection = new Map<string, string>();
+    const sections = new Map<string, string[]>();
+    for (const s of layout.sections) {
+      const ids = s.agents.filter((id) => remaining.delete(id));
+      for (const id of ids) inSection.set(id, s.id);
+      sections.set(s.id, ids);
+    }
+    return { sections, inSection, loose: orderBy([...remaining], layout.order) };
+  }),
+);
+
+/** The section a shown agent is in (null: none), and the agents shown next to it. */
+function placeOf(id: string): { section: string | null; peers: string[] } {
+  const v = view();
+  const section = v.inSection.get(id) ?? null;
+  if (section) return { section, peers: v.sections.get(section) ?? [] };
+  return { section: null, peers: v.loose };
+}
+/** A top-level agent that can go in a section: live and writable. */
+export const placeable = (n: TreeNode) => !n.parent && !n.readonly && !n.archived;
+
+/** A row or header moved from the keyboard keeps its focus once the new layout is drawn
+ * (a selector, applied after the next redraw). */
+let refocus: string | null = null;
+function stepRow(id: string, dir: -1 | 1) {
+  const { section, peers } = placeOf(id);
+  const op = stepAgent(layout, id, section, peers, dir);
+  if (!op) return;
+  refocus = `#tree .tl[data-tl="${id}"] > .node`;
+  send({ ...op });
+}
 
 // The agent list can be collapsed away (remembered per browser); the chat head shows a
 // button to bring it back.
@@ -42,16 +100,102 @@ export function setSideOpen(v: boolean) {
 }
 const GHOST = { id: "", title: "", status: "", engine: "", model: "", effort: "", perm_mode: "", cwd: "", created: 0, parent: null } as TreeNode;
 
-// ---------- context menu (right-click, Shift+F10 or the Menu key on a row) ----------
-interface MenuState { id: string; x: number; y: number; anchor: HTMLElement }
-const [menu, setMenu] = createSignal<MenuState | null>(null);
-function openMenu(id: string, x: number, y: number, anchor: HTMLElement) {
-  setMenu({ id, x, y, anchor });
+// ---------- creating and renaming sections (inline, in the list) ----------
+/** A new-section name field after the last section; `node`: move that agent in once made. */
+const [creating, setCreating] = createSignal<{ node?: string } | null>(null);
+const [renaming, setRenaming] = createSignal<string | null>(null);
+export function startNewSection(node?: string) {
+  if (!sideOpen()) setSideOpen(true);
+  setRenaming(null);
+  setCreating({ node });
 }
-function closeMenu(refocus = true) {
+export function startRenameSection(id: string) {
+  if (!sideOpen()) setSideOpen(true);
+  setCreating(null);
+  setRenaming(id);
+}
+export function deleteSection(s: Section) {
+  const shown = (view().sections.get(s.id) ?? []).length;
+  const hidden = s.agents.length - shown;
+  const go = () => send({ op: "section_delete", id: s.id });
+  if (!s.agents.length) return go();
+  const destination = "to No project";
+  const what = s.agents.length === 1 ? "its agent moves" : `its ${s.agents.length} agents move`;
+  confirmDialog("Delete project?", `"${s.name}" goes away and ${what} ${destination}${hidden ? ` (${hidden} archived)` : ""}. No agent is archived or deleted.`, go);
+}
+const focusSection = (id: string) => setTimeout(() => document.querySelector<HTMLElement>(`.section[data-sec="${id}"] > .sec-head`)?.focus(), 0);
+// Keep projects with only archived agents out of the way until Archived opens.
+const visibleProjects = createRoot(() => createMemo(() => layout.sections.filter(s =>
+  archivedOpen() || !s.agents.length || !!view().sections.get(s.id)?.length
+)));
+function moveSection(id: string, dir: -1 | 1) {
+  const shown = visibleProjects();
+  const neighbor = shown[shown.findIndex(s => s.id === id) + dir];
+  if (!neighbor) return;
+  const index = layout.sections.findIndex(s => s.id === neighbor.id);
+  refocus = `#tree .section[data-sec="${id}"] > .sec-head`;
+  send({ op: "section_move", id, index });
+}
+/** The fold state last asked for, per section: two quick clicks (a double-click on the
+ * name) cancel out instead of both reading the state from before the host answered. */
+const asked = new Map<string, { collapsed: boolean; at: number }>();
+function toggleSection(s: Section) {
+  const a = asked.get(s.id);
+  const now = a && performance.now() - a.at < 1000 ? a.collapsed : s.collapsed;
+  asked.set(s.id, { collapsed: !now, at: performance.now() });
+  send({ op: "section_collapse", id: s.id, collapsed: !now });
+}
+export function newAgentIn(s: Section) {
+  openNewDialog(null, s);
+}
+
+/** The name field that creates or renames a section. Enter or leaving the field saves,
+ * Escape cancels; a blank name is never sent. */
+function NameField(p: { value: string; label: string; done: (name: string | null) => void }) {
+  let input!: HTMLInputElement;
+  let closed = false;
+  const close = (name: string | null) => {
+    if (closed) return;
+    closed = true;
+    p.done(name === null ? null : name.trim() || null);
+  };
+  onMount(() => {
+    input.focus();
+    input.select();
+  });
+  return (
+    <input
+      ref={input}
+      class="sec-input"
+      value={p.value}
+      placeholder="Project name"
+      aria-label={p.label}
+      maxlength={120}
+      spellcheck={false}
+      onPointerDown={(e) => e.stopPropagation()}
+      onClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") close(input.value);
+        else if (e.key === "Escape") close(null);
+        else return;
+        e.preventDefault();
+      }}
+      onBlur={() => close(input.value)}
+    />
+  );
+}
+
+// ---------- context menus (right-click, Shift+F10 or the Menu key; ⋯ on hover) ----------
+interface MenuState { kind: "agent" | "section"; id: string; x: number; y: number; anchor: HTMLElement }
+const [menu, setMenu] = createSignal<MenuState | null>(null);
+function openMenu(id: string, x: number, y: number, anchor: HTMLElement, kind: MenuState["kind"] = "agent") {
+  setMenu({ kind, id, x, y, anchor });
+}
+function closeMenu(refocusAnchor = true) {
   const m = menu();
   setMenu(null);
-  if (m && refocus) m.anchor.focus();
+  if (m && refocusAnchor && m.anchor.isConnected) m.anchor.focus();
 }
 
 /** Open the agent and put the cursor in its title (the header title is the rename field). */
@@ -72,17 +216,59 @@ function deleteNode(n: TreeNode) {
   );
 }
 
-interface Item { label: string; icon: IconName; run: () => void; danger?: boolean }
+interface Item { label: string; icon: IconName; run?: () => void; danger?: boolean; sub?: () => Entry[]; current?: boolean; keep?: boolean }
 const SEP = "sep" as const;
-function itemsFor(n: TreeNode): (Item | typeof SEP)[] {
+type Entry = Item | typeof SEP;
+
+/** "Move to project ▸": every section, then No project and New project…. */
+function otherWorkspace(): Workspace {
+  return workspace() === "development" ? "life_admin" : "development";
+}
+
+function moveWorkspaceItem(name: string, target: { node: string } | { section: string }): Entry {
+  const next = otherWorkspace();
+  const label = workspaceNames[next];
+  const detail = "section" in target
+    ? "All agents and children, project knowledge and library links will move with the project."
+    : "This agent and its children will move to No project. Knowledge stays with the original project.";
+  return {
+    label: "Move to " + label, icon: "folder",
+    run: () => confirmDialog('Move "' + name + '" to ' + label + '?',
+      detail + " Working folders stay in place.", () => send({ op: "workspace_move", workspace: next, ...target })),
+  };
+}
+
+function sectionChoices(n: TreeNode): Entry[] {
+  const here = view().inSection.get(n.id) ?? null;
+  const out: Entry[] = layout.sections.map((s) => ({
+    label: projectLabel(s),
+    icon: (s.id === here ? "check" : "folder") as IconName,
+    current: s.id === here,
+    run: () => s.id !== here && send({ op: "agent_move", node: n.id, section: s.id }),
+  }));
+  if (out.length) out.push(SEP);
+  if (here) out.push({ label: "No project", icon: "x", run: () => send({ op: "agent_move", node: n.id, section: null }) });
+  out.push({ label: "New project…", icon: "folder-plus", keep: true, run: () => startNewSection(n.id) });
+  out.push(SEP, moveWorkspaceItem(n.title, { node: n.id }));
+  return out;
+}
+
+function itemsFor(n: TreeNode): Entry[] {
   const inTurn = !!turn[n.id] || n.status === "working" || n.status === "waiting";
-  const out: (Item | typeof SEP)[] = [{ label: "Rename", icon: "pencil", run: () => rename(n.id) }];
+  const out: Entry[] = [{ label: "Rename", icon: "pencil", run: () => rename(n.id) }];
   if (!n.parent && !n.readonly)
     out.push(
       n.main
         ? { label: "Unset main bot", icon: "star", run: () => send({ op: "set_main", node: n.id, main: false }) }
         : { label: "Make main bot", icon: "star", run: () => send({ op: "set_main", node: n.id, main: true }) },
     );
+  if (placeable(n)) {
+    out.push({ label: "Move to project", icon: "folder", sub: () => sectionChoices(n) });
+    const { peers } = placeOf(n.id);
+    const i = peers.indexOf(n.id);
+    if (i > 0) out.push({ label: "Move up", icon: "up", run: () => stepRow(n.id, -1) });
+    if (i >= 0 && i < peers.length - 1) out.push({ label: "Move down", icon: "down", run: () => stepRow(n.id, 1) });
+  }
   if (!n.readonly) {
     out.push({ label: "New child", icon: "plus", run: () => openNewDialog(n.id) });
     out.push(SEP);
@@ -101,13 +287,103 @@ function itemsFor(n: TreeNode): (Item | typeof SEP)[] {
   return out;
 }
 
+function sectionItems(s: Section): Entry[] {
+  const i = visibleProjects().findIndex((x) => x.id === s.id);
+  const out: Entry[] = [
+    { label: "Rename", icon: "pencil", keep: true, run: () => startRenameSection(s.id) },
+    { label: "New agent here", icon: "plus", run: () => newAgentIn(s) },
+  ];
+  if (i > 0) out.push({ label: "Move up", icon: "up", run: () => moveSection(s.id, -1) });
+  if (i < visibleProjects().length - 1) out.push({ label: "Move down", icon: "down", run: () => moveSection(s.id, 1) });
+  if (layout.sections.length > 1) {
+    out.push({
+      label: "Merge into", icon: "folder",
+      sub: () => layout.sections.filter(other => other.id !== s.id).map(other => ({
+        label: projectLabel(other), icon: "folder" as const,
+        run: () => {
+          const source = s.id, keep = other.id;
+          confirmDialog(`Merge "${projectLabel(s)}" into "${projectLabel(other)}"?`,
+            `Keep "${other.name}" and move all agents, including children and archived agents, into it. Combine project knowledge and attached libraries. Working folders stay in place. This removes "${s.name}" from the sidebar.`,
+            () => send({ op: "project_merge", source, keep }));
+        },
+      })),
+    });
+  }
+  out.push(moveWorkspaceItem(s.name, { section: s.id }));
+  out.push(SEP, { label: "Delete project…", icon: "trash", run: () => deleteSection(s), danger: true });
+  return out;
+}
+
+/** One menu's buttons. An item with `sub` opens a flyout (hover, click, → or Enter). */
+function MenuItems(p: { items: Entry[]; onRun: (it: Item) => void; onHover: (it: Item, btn: HTMLElement) => void; subOpen?: string }) {
+  return (
+    <For each={p.items}>
+      {(it) =>
+        it === SEP ? (
+          <div class="sep" role="separator" />
+        ) : (
+          <button
+            type="button"
+            class={"item" + (it.danger ? " danger" : "") + (it.current ? " current" : "") + (it.sub ? " has-sub" : "")}
+            role={it.current ? "menuitemradio" : "menuitem"}
+            aria-checked={it.current ? true : undefined}
+            aria-haspopup={it.sub ? "menu" : undefined}
+            aria-expanded={it.sub ? p.subOpen === it.label : undefined}
+            data-label={it.label}
+            onPointerEnter={(e) => p.onHover(it, e.currentTarget)}
+            onClick={(e) => (it.sub ? p.onHover(it, e.currentTarget) : p.onRun(it))}
+          >
+            <Icon name={it.icon} />
+            <span class="label">{it.label}</span>
+            <Show when={it.sub}>
+              <span class="sub-chev">
+                <Icon name="chevron" />
+              </span>
+            </Show>
+          </button>
+        )
+      }
+    </For>
+  );
+}
+
 function ContextMenu() {
   let el!: HTMLDivElement;
-  const node = () => (menu() ? tree.nodes[menu()!.id] : undefined);
+  let subEl: HTMLDivElement | undefined;
+  const node = () => (menu()?.kind === "agent" ? tree.nodes[menu()!.id] : undefined);
+  const section = () => (menu()?.kind === "section" ? layout.sections.find((s) => s.id === menu()!.id) : undefined);
+  const entries = (): Entry[] => (node() ? itemsFor(node()!) : section() ? sectionItems(section()!) : []);
+  const [sub, setSub] = createSignal<{ label: string; items: Entry[]; top: number; focus: boolean } | null>(null);
+  const hover = (it: Item, btn: HTMLElement, focus = false) => {
+    if (!it.sub) {
+      // another item of the main menu closes the flyout
+      if (sub() && !subEl?.contains(btn)) setSub(null);
+      return;
+    }
+    if (sub()?.label === it.label && !focus) return;
+    setSub({ label: it.label, items: it.sub(), top: btn.offsetTop - 5, focus });
+  };
+  createEffect(on(menu, () => setSub(null)));
+  // the flyout opens to the right, or to the left when there is no room
+  createEffect(() => {
+    const s = sub();
+    if (!s || !subEl) return;
+    const r = el.getBoundingClientRect();
+    subEl.classList.toggle("left", r.right + subEl.offsetWidth > window.innerWidth - 8);
+    // and stays above the bottom of the window
+    const over = r.top + s.top + subEl.offsetHeight - (window.innerHeight - 8);
+    if (over > 0) subEl.style.top = Math.max(-r.top + 8, s.top - over) + "px";
+    if (s.focus) subEl.querySelector<HTMLElement>(".item")?.focus();
+  });
+  const run = (it: Item) => {
+    // items that open a field or a dialog leave the focus to it
+    closeMenu(!it.danger && !it.keep);
+    it.run?.();
+  };
   // Keep the menu inside the viewport and focus its first item once it is laid out.
   createEffect(() => {
     const m = menu();
-    if (!m) return;
+    if (!m || !entries().length) return;
     const r = el.getBoundingClientRect();
     el.style.left = Math.max(8, Math.min(m.x, window.innerWidth - r.width - 8)) + "px";
     el.style.top = Math.max(8, Math.min(m.y, window.innerHeight - r.height - 8)) + "px";
@@ -126,49 +402,76 @@ function ContextMenu() {
     });
   });
   const onKey = (e: KeyboardEvent) => {
-    const items = [...el.querySelectorAll<HTMLElement>(".item")];
-    const i = items.indexOf(document.activeElement as HTMLElement);
+    const inSub = !!subEl && subEl.contains(document.activeElement);
+    const box = inSub ? subEl! : el;
+    const items = [...box.querySelectorAll<HTMLElement>(":scope > .item")];
+    const cur = document.activeElement as HTMLElement;
+    const i = items.indexOf(cur);
     const go = (j: number) => items[(j + items.length) % items.length]?.focus();
     if (e.key === "ArrowDown") go(i + 1);
     else if (e.key === "ArrowUp") go(i - 1);
     else if (e.key === "Home") go(0);
     else if (e.key === "End") go(items.length - 1);
-    else if (e.key === "Escape" || e.key === "Tab") closeMenu();
+    else if (!inSub && (e.key === "ArrowRight" || e.key === "Enter" || e.key === " ") && cur?.classList.contains("has-sub")) {
+      const it = entries().find((x) => x !== SEP && x.label === cur.dataset.label) as Item | undefined;
+      if (it) hover(it, cur, true);
+    } else if (inSub && (e.key === "ArrowLeft" || e.key === "Escape")) {
+      setSub(null);
+      el.querySelector<HTMLElement>(":scope > .item.has-sub")?.focus();
+    } else if (e.key === "Escape" || e.key === "Tab") closeMenu();
     else return;
     e.preventDefault();
   };
+  const title = () => node()?.title ?? section()?.name ?? "";
   return (
-    <Show when={node()}>
-      {(n) => (
-        <div class="menu" role="menu" aria-label={`Actions for ${n().title}`} ref={el} onKeyDown={onKey} onContextMenu={(e) => e.preventDefault()}>
-          <For each={itemsFor(n())}>
-            {(it) =>
-              it === SEP ? (
-                <div class="sep" role="separator" />
-              ) : (
-                <button
-                  type="button"
-                  class={"item" + (it.danger ? " danger" : "")}
-                  role="menuitem"
-                  onClick={() => {
-                    closeMenu(!it.danger);
-                    it.run();
-                  }}
-                >
-                  <Icon name={it.icon} />
-                  {it.label}
-                </button>
-              )
-            }
-          </For>
-        </div>
-      )}
+    <Show when={entries().length}>
+      <div class="menu" role="menu" aria-label={`Actions for ${title()}`} ref={el} onKeyDown={onKey} onContextMenu={(e) => e.preventDefault()}>
+        <MenuItems items={entries()} onRun={run} onHover={(it, b) => hover(it, b)} subOpen={sub()?.label} />
+        <Show when={sub()}>
+          {(s) => (
+            <div class="menu submenu" role="menu" aria-label={s().label} ref={subEl} style={{ top: s().top + "px" }}>
+              <MenuItems items={s().items} onRun={run} onHover={() => {}} />
+            </div>
+          )}
+        </Show>
+      </div>
     </Show>
   );
 }
 
-function NodeRow(p: { id: string }) {
+// Folded rows (agents whose children are hidden, project folders), per browser.
+const FOLD_KEY = "ac.folds";
+const [folds, setFolds] = createSignal<Record<string, boolean>>(
+  (() => {
+    try {
+      return JSON.parse(localStorage.getItem(FOLD_KEY) || "{}") as Record<string, boolean>;
+    } catch {
+      return {};
+    }
+  })(),
+);
+function toggleFold(key: string) {
+  const next = { ...folds(), [key]: !folds()[key] };
+  if (!next[key]) delete next[key];
+  setFolds(next);
+  try {
+    localStorage.setItem(FOLD_KEY, JSON.stringify(next));
+  } catch {}
+}
+
+/** A row's status on the right: a spinner while working, amber while it waits on the user,
+ * blue when a turn finished while another chat was open, nothing when idle. */
+function dotClass(n: TreeNode) {
+  if (n.status === "waiting") return "waiting";
+  if (turn[n.id] || n.status === "working") return "working";
+  if (unread[n.id]) return "unread";
+  return n.status;
+}
+
+function NodeRow(p: { id: string; depth: number }) {
   const n = () => tree.nodes[p.id] ?? GHOST;
+  const ownRoutines = () => routines().filter((r) => r.owner === p.id && r.enabled);
+  const hasKids = () => !!byParent().get(p.id)?.length;
   let row!: HTMLDivElement;
   const menuHere = () => {
     const r = row.getBoundingClientRect();
@@ -177,25 +480,29 @@ function NodeRow(p: { id: string }) {
   return (
     <div
       ref={row}
-      class={"node " + n().status + (isActive(p.id) ? " active" : "") + (n().readonly ? " readonly" : "") + (n().perm_mode === "ask" ? " ask" : "") + (n().routine ? " routine" : "")}
+      class={
+        "node " + n().status + (isActive(p.id) ? " active" : "") + (n().readonly ? " readonly" : "") + (n().perm_mode === "ask" ? " ask" : "") +
+        (n().routine ? " routine-run" : "") + (n().archived ? " archived" : "") + (unread[p.id] ? " unread" : "")
+      }
       data-id={p.id}
+      onPointerDown={(e) => placeable(n()) && beginDrag(e, "agent", p.id)}
       tabindex={0}
-      style={{ "--stripe": stripeColor(p.id) }}
-      title={`${p.id} · ${engineLabel(n().engine)} ${n().model}@${n().effort}\n${n().cwd}${n().branch ? ` (${n().branch})` : ""}`}
+      style={{ "--stripe": stripeColor(p.id), "--depth": p.depth }}
+      title={`${n().title}\n${engineLabel(n().engine)} ${n().model}@${n().effort}${n().readonly ? " · subagent" : ""}\n${n().cwd}${n().branch ? ` (${n().branch})` : ""}`}
       onClick={(e) => {
-        const act = (e.target as HTMLElement).closest<HTMLElement>("[data-act]")?.dataset.act;
+        const btn = (e.target as HTMLElement).closest<HTMLElement>("[data-act]");
+        const act = btn?.dataset.act;
+        if (act) e.stopPropagation();
+        if (act === "fold") return toggleFold(p.id);
         if (act === "menu") {
-          e.stopPropagation();
-          const b = (e.target as HTMLElement).closest<HTMLElement>("[data-act]")!.getBoundingClientRect();
+          const b = btn!.getBoundingClientRect();
           openMenu(p.id, b.left, b.bottom + 4, row);
           return;
         }
-        if (act === "child") {
-          e.stopPropagation();
-          openNewDialog(p.id);
-          return;
-        }
+        if (act === "restore") return send({ op: "restore", node: p.id });
+        if (act === "child") return openNewDialog(p.id);
         openNode(p.id);
+        if (window.matchMedia("(max-width: 600px)").matches) setSideOpen(false);
       }}
       onContextMenu={(e) => {
         e.preventDefault();
@@ -205,6 +512,8 @@ function NodeRow(p: { id: string }) {
         if (e.target !== row) return;
         if (e.key === "Enter" || e.key === " ") openNode(p.id);
         else if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) menuHere();
+        else if (e.altKey && (e.key === "ArrowDown" || e.key === "ArrowUp") && placeable(n())) stepRow(p.id, e.key === "ArrowDown" ? 1 : -1);
+        else if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && hasKids() && !!folds()[p.id] === (e.key === "ArrowRight")) toggleFold(p.id);
         else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
           const rows = [...document.querySelectorAll<HTMLElement>("#tree .node")];
           rows[rows.indexOf(row) + (e.key === "ArrowDown" ? 1 : -1)]?.focus();
@@ -212,6 +521,11 @@ function NodeRow(p: { id: string }) {
         e.preventDefault();
       }}
     >
+      <span class={"chev" + (folds()[p.id] ? "" : " open")} data-act={hasKids() ? "fold" : undefined} aria-hidden="true">
+        <Show when={hasKids()}>
+          <Icon name="chevron" />
+        </Show>
+      </span>
       <AgentAvatar avatar={avatarOf(n())} />
       <span class="title">{n().title}</span>
       <Show when={n().routine}>
@@ -219,15 +533,28 @@ function NodeRow(p: { id: string }) {
           <Icon name="repeat" />
         </span>
       </Show>
-      <Show when={n().main}>
-        <span class="main-mark" title="Main bot">
-          <Icon name="star" />
+      <Show when={!n().archived && ownRoutines().length}>
+        <span
+          class={"owns-routines" + (ownRoutines().some((r) => r.waiting) ? " needs-you" : "")}
+          title={ownRoutines().map((r) => (r.waiting ? `${r.name}: needs you since ${r.waiting.since_text} (${r.waiting.what})` : `${r.name}: ${nextLine(r)}`)).join("\n")}
+        >
+          <Icon name="repeat" />
+          {ownRoutines().some((r) => r.waiting) ? "needs you" : ownRoutines().length > 1 ? `${ownRoutines().length} routines` : "routine"}
         </span>
       </Show>
-      <span class="badge">{n().readonly ? "sub" : n().effort}</span>
-      <span class={"dot " + n().status} title={n().status} />
+      <Show when={n().readonly}>
+        <span class="sub-mark" title="Subagent (read-only)">
+          <Icon name="eye" />
+        </span>
+      </Show>
+      <span class={"dot " + dotClass(n())} title={unread[p.id] ? "new output" : n().status} />
       <span class="actions">
-        <Show when={!n().readonly}>
+        <Show when={n().archived}>
+          <button class="ghost-btn restore" data-act="restore" tabindex={-1} title="Restore" aria-label={`Restore ${n().title}`}>
+            Restore
+          </button>
+        </Show>
+        <Show when={!n().readonly && !n().archived}>
           <button class="icon-btn" data-act="child" tabindex={-1} title="New child agent" aria-label="New child agent">
             <Icon name="plus" />
           </button>
@@ -240,29 +567,129 @@ function NodeRow(p: { id: string }) {
   );
 }
 
-/** Children of `parent`. At the root only non-archived agents; below a node, all of them. */
-function Branch(p: { parent: string | null }) {
+/** Children of `parent`: all but the archived ones, which are listed once, in Archived
+ * (finished routine runs among them); under an archived parent its whole subtree shows there. */
+function Branch(p: { parent: string; depth: number }) {
   const kids = () => {
     const list = byParent().get(p.parent) || [];
-    // a finished routine run is tucked away (its report card and the routine's history open it)
-    if (p.parent !== null) return list.filter((id) => !(tree.nodes[id]?.routine && tree.nodes[id]?.archived));
-    // the main bot is listed first
-    const live = list.filter((id) => !tree.nodes[id]?.archived);
-    return [...live.filter((id) => tree.nodes[id]?.main), ...live.filter((id) => !tree.nodes[id]?.main)];
+    return tree.nodes[p.parent]?.archived ? list : list.filter((id) => !tree.nodes[id]?.archived);
   };
-  return <For each={kids()}>{(id) => <Subtree id={id} />}</For>;
+  return <For each={kids()}>{(id) => <Subtree id={id} depth={p.depth} />}</For>;
 }
 
-function Subtree(p: { id: string }) {
+function Subtree(p: { id: string; depth: number }) {
   return (
     <>
-      <NodeRow id={p.id} />
-      <Show when={byParent().get(p.id)?.length}>
+      <NodeRow id={p.id} depth={p.depth} />
+      <Show when={byParent().get(p.id)?.length && !folds()[p.id]}>
         <div class="children">
-          <Branch parent={p.id} />
+          <Branch parent={p.id} depth={p.depth + 1} />
         </div>
       </Show>
     </>
+  );
+}
+
+/** A top-level agent that can be dragged: its row and its children move as one block.
+ * `zone`: the section it is shown in, or "none" (Projects / Threads). */
+function TopLevel(p: { id: string; zone: string }) {
+  return (
+    <div class={"tl" + (dragging()?.id === p.id ? " dragging" : "")} data-tl={p.id} data-zone={p.zone}>
+      <Subtree id={p.id} depth={0} />
+    </div>
+  );
+}
+
+const monthOf = (ms: number) => new Date(ms).toLocaleDateString([], { month: "long", year: "numeric" });
+
+/** A user's section: a quiet header (chevron, name, count; + and ⋯ on hover) and its agents. */
+function SectionBlock(p: { s: Section }) {
+  const ids = () => view().sections.get(p.s.id) ?? [];
+  const open = () => !p.s.collapsed;
+  let head!: HTMLDivElement;
+  const toggle = () => toggleSection(p.s);
+  const menuAt = (x: number, y: number) => openMenu(p.s.id, x, y, head, "section");
+  return (
+    <div
+      class={"section" + (p.s.collapsed ? " collapsed" : "") + (dragging()?.id === p.s.id ? " dragging" : "") + (hoverSection() === p.s.id ? " drop-into" : "")}
+      data-sec={p.s.id} data-project={p.s.folders?.[0] ?? p.s.id}
+    >
+      <div
+        ref={head}
+        class={"sec-head" + (renaming() === p.s.id ? " editing" : "")}
+        role="button"
+        tabindex={0}
+        aria-expanded={open()}
+        title={p.s.folders?.join("\n") || projectLabel(p.s)}
+        onPointerDown={(e) => beginDrag(e, "section", p.s.id)}
+        onClick={(e) => {
+          const act = (e.target as HTMLElement).closest<HTMLElement>("[data-act]")?.dataset.act;
+          if (act === "new") return newAgentIn(p.s);
+          if (act === "menu") {
+            const b = (e.target as HTMLElement).closest("button")!.getBoundingClientRect();
+            return menuAt(b.left, b.bottom + 4);
+          }
+          if (renaming() !== p.s.id) toggle();
+        }}
+        onDblClick={(e) => (e.target as HTMLElement).closest(".sec-name") && startRenameSection(p.s.id)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          menuAt(e.clientX, e.clientY);
+        }}
+        onKeyDown={(e) => {
+          if (e.target !== head) return;
+          if (e.key === "Enter" || e.key === " ") toggle();
+          else if (e.key === "F2") startRenameSection(p.s.id);
+          else if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+            const r = head.getBoundingClientRect();
+            menuAt(r.left + 24, r.bottom - 2);
+          } else if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) moveSection(p.s.id, e.key === "ArrowDown" ? 1 : -1);
+          else if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+            if (p.s.collapsed === (e.key === "ArrowRight")) toggle();
+          } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            const rows = [...document.querySelectorAll<HTMLElement>("#tree .node, #tree .sec-head")];
+            rows[rows.indexOf(head) + (e.key === "ArrowDown" ? 1 : -1)]?.focus();
+          } else return;
+          e.preventDefault();
+        }}
+      >
+        <span class={"chev" + (open() ? " open" : "")} aria-hidden="true">
+          <Icon name="chevron" />
+        </span>
+        <Show
+          when={renaming() === p.s.id}
+          fallback={<span class="sec-name">{projectLabel(p.s)}</span>}
+        >
+          <NameField
+            value={p.s.name}
+            label="Project name"
+            done={(name) => {
+              setRenaming(null);
+              if (name && name !== p.s.name) send({ op: "section_rename", id: p.s.id, name });
+              focusSection(p.s.id);
+            }}
+          />
+        </Show>
+        <span class="sec-count" aria-label={`${ids().length} agents`}>
+          {ids().length || ""}
+        </span>
+        <span class="actions">
+          <button class="icon-btn" data-act="new" tabindex={-1} title={`New agent in ${p.s.name}`} aria-label={`New agent in ${p.s.name}`}>
+            <Icon name="plus" />
+          </button>
+          <button class="icon-btn" data-act="menu" tabindex={-1} title="Project actions" aria-label={`Actions for project ${p.s.name}`}>
+            <Icon name="more" />
+          </button>
+        </span>
+      </div>
+      <Show when={open()}>
+        <div class="sec-body">
+          <For each={ids()} fallback={<div class="sec-empty">Drop agents here</div>}>
+            {(id) => <TopLevel id={id} zone={p.s.id} />}
+          </For>
+        </div>
+      </Show>
+    </div>
   );
 }
 
@@ -272,53 +699,155 @@ export function Sidebar() {
       const n = tree.nodes[id];
       return n?.archived && (!n.parent || !tree.nodes[n.parent]?.archived);
     });
-  const liveRoots = () => (byParent().get(null) || []).filter((id) => !tree.nodes[id]?.archived);
+  const anyLive = () => !!(byParent().get(null) || []).some((id) => !tree.nodes[id]?.archived);
+  // Archived: newest first, by month
+  const archivedMonths = () => {
+    const at = (id: string) => tree.nodes[id]?.updated ?? tree.nodes[id]?.created ?? 0;
+    const m = new Map<string, string[]>();
+    for (const id of [...archivedRoots()].sort((a, b) => at(b) - at(a))) {
+      const k = monthOf(at(id));
+      const list = m.get(k);
+      if (list) list.push(id);
+      else m.set(k, [id]);
+    }
+    return [...m.entries()];
+  };
+  const toggleArchived = () => setArchivedOpen((v) => !v);
+  // while an agent is dragged, Projects stays a drop target even when it has no agents
+  const draggingAgent = () => dragging()?.kind === "agent";
+  // a row moved with Alt+Arrow or "Move up / down" gets its focus back after the redraw
+  createEffect(
+    on(view, () => {
+      const sel = refocus;
+      if (!sel) return;
+      refocus = null;
+      requestAnimationFrame(() => document.querySelector<HTMLElement>(sel)?.focus());
+    }),
+  );
   return (
-    <aside id="sidebar" hidden={!sideOpen()}>
-      <div class="side-head">
-        <span class="brand">
-          <span class="brand-mark" aria-hidden="true" />
-          Agent Console
-        </span>
-        <button id="btn-new" class="btn small" title="New agent (Ctrl+N)" onClick={() => openNewDialog(null)}>
-          + New
-        </button>
+    <ResizablePane id="sidebar" label="Agent list" hidden={!sideOpen()}>
+      <div class="side-head bar">
         <button id="btn-side-close" class="icon-btn" title="Hide the agent list" aria-label="Hide the agent list" onClick={() => setSideOpen(false)}>
           <Icon name="sidebar" />
         </button>
-      </div>
-      <nav id="tree" aria-label="Agents">
-        <Show when={!liveRoots().length && !archivedRoots().length}>
-          <div class="tree-empty">
-            No agents yet.
-            <br />
-            Use <b>+ New</b> or press <kbd>Ctrl</kbd>+<kbd>N</kbd> to start one.
-          </div>
-        </Show>
-        <Branch parent={null} />
-        <Show when={archivedRoots().length}>
-          <div class={"tree-group-title" + (archivedOpen() ? " open" : "")} onClick={() => setArchivedOpen((v) => !v)}>
-            <Icon name="chevron" />
-            {`Archived (${archivedRoots().length})`}
-          </div>
-          <Show when={archivedOpen()}>
-            <For each={archivedRoots()}>{(id) => <Subtree id={id} />}</For>
-          </Show>
-        </Show>
-      </nav>
-      <ContextMenu />
-      <div class="side-foot">
-        <button id="btn-end-idle" class="icon-btn" title="End all idle agents now" onClick={() => send({ op: "end_idle" })}>
-          <Icon name="broom" />
+        <button id="btn-palette" class="icon-btn" title="Search agents and commands (Ctrl+K)" aria-label="Search agents and commands" onClick={() => openPalette()}>
+          <Icon name="search" />
         </button>
         <span class="grow" />
-        <span id="conn" class={"conn" + (connected() ? " on" : "")} title={connected() ? "connected" : "disconnected"}>
-          ●
+        <button id="btn-new" class="icon-btn" title="New agent (Ctrl+N)" aria-label="New agent" onClick={() => openNewDialog(null)}>
+          <Icon name="plus" />
+        </button>
+      </div>
+      <div class="side-org">
+        <select id="workspace" aria-label="Workspace" title="Switch workspace"
+          value={workspace()} onChange={e => {
+            setCreating(null);
+            setRenaming(null);
+            switchWorkspace(e.currentTarget.value as Workspace);
+          }}>
+          <option value="development">Development</option>
+          <option value="life_admin">Life Admin</option>
+        </select>
+        <button type="button" class="icon-btn" id="workspace-default"
+          title={workspace() === defaultWorkspace() ? "Default workspace on this device" : "Make this the default on this device"}
+          aria-label={"Use " + workspaceNames[workspace()] + " by default on this device"}
+          aria-pressed={workspace() === defaultWorkspace()} onClick={rememberWorkspace}>
+          <Icon name="star" />
+        </button>
+        <span class="grow" />
+        <button id="btn-new-section" class="icon-btn" title="New project" aria-label="New project" onClick={() => startNewSection()}>
+          <Icon name="folder-plus" />
+        </button>
+        <button id="btn-cleanup" class="icon-btn" title="Clean up finished: archive children whose job is done" aria-label="Clean up finished" onClick={openCleanup}>
+          <Icon name="sweep" />
+        </button>
+      </div>
+      <nav id="tree" aria-label="Agents">
+        <Show when={!anyLive() && !archivedRoots().length && !layout.sections.length && !creating()}>
+          <div class="tree-empty">
+            No agents yet. Press <kbd>Ctrl</kbd>+<kbd>N</kbd> to start one.
+          </div>
+        </Show>
+        <Show when={visibleProjects().length || creating()}>
+          <div class="tree-group" id="tree-sections">
+            <For each={visibleProjects()}>{(s) => <SectionBlock s={s} />}</For>
+            <Show when={creating()}>
+              {(c) => (
+                <div class="section new-section">
+                  <div class="sec-head editing">
+                    <span class="chev open" aria-hidden="true">
+                      <Icon name="chevron" />
+                    </span>
+                    <NameField
+                      value=""
+                      label="New project name"
+                      done={(name) => {
+                        const node = c().node;
+                        setCreating(null);
+                        if (name) send({ op: "section_create", name, ...(node ? { node } : {}) });
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+            </Show>
+          </div>
+        </Show>
+        <Show when={view().loose.length || draggingAgent()}>
+          <div class="tree-group" id="tree-threads">
+            <div class="group-label">No project</div>
+            <Show when={!view().loose.length}><div class="sec-empty">Drop here to remove from project</div></Show>
+            <For each={view().loose}>{(id) => <TopLevel id={id} zone="none" />}</For>
+          </div>
+        </Show>
+        <Show when={archivedRoots().length}>
+          <div class="tree-group">
+            <div
+              class={"tree-group-title group-label" + (archivedOpen() ? " open" : "")}
+              role="button"
+              tabindex={0}
+              aria-expanded={archivedOpen()}
+              onClick={toggleArchived}
+              onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), toggleArchived())}
+            >
+              {`Archived (${archivedRoots().length})`}
+              <Icon name="chevron" />
+            </div>
+            <Show when={archivedOpen()}>
+              <div class="archived-list" id="archived-list">
+                <For each={archivedMonths()}>
+                  {([month, ids]) => (
+                    <>
+                      <div class="month-label">{month}</div>
+                      <For each={ids}>{(id) => <Subtree id={id} depth={0} />}</For>
+                    </>
+                  )}
+                </For>
+              </div>
+            </Show>
+          </div>
+        </Show>
+        <Show when={line()}>{(l) => <div class="drop-line" style={{ top: l().top + "px", left: l().left + "px", width: l().width + "px" }} />}</Show>
+      </nav>
+      <ContextMenu />
+      <CleanupDialog />
+      <div class="side-foot bar">
+        <UserAvatar />
+        <span class="user-name" title="Your name: Settings > General">
+          {userName()}
         </span>
-        <button id="btn-settings" class="icon-btn" title="Settings" onClick={openSettings}>
+        <span class="grow" />
+        <span id="conn" class={"conn" + (connected() ? " on" : "")} title={connected() ? "connected" : "disconnected"} role="status" aria-label={connected() ? "connected" : "disconnected"} />
+        <button type="button" id="btn-upgrade" class="ghost-btn" title="Check for updates and restart Agent Console" onClick={openUpgrade}>
+          <Icon name="restart" /> Restart
+        </button>
+        <button id="btn-end-idle" class="icon-btn" title="End idle agents in this workspace" aria-label="End idle agents in this workspace" onClick={() => send({ op: "end_idle" })}>
+          <Icon name="broom" />
+        </button>
+        <button id="btn-settings" class="icon-btn" title="Settings" aria-label="Settings" onClick={openSettings}>
           <Icon name="gear" />
         </button>
       </div>
-    </aside>
+    </ResizablePane>
   );
 }

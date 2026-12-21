@@ -147,13 +147,18 @@ async fn main_flow_and_restart() {
     assert_eq!(card["event"]["status"], "pending");
     assert_eq!(card["event"]["toolKind"], "execute");
     assert!(card["event"]["reason"].is_null());
+    // the announced Bash call is hidden behind the card while it is open (shown once)
+    let hidden = c.wait("tool behind card", |m| is(m, "update") && m["node"] == "a1" && m["event"]["name"] == "Bash" && m["event"]["card"] == true).await;
+    assert_eq!(hidden["event"]["status"], "running");
+    let bash_seq = hidden["event"]["seq"].as_u64().unwrap();
     c.wait("waiting", |m| is(m, "node") && m["node"]["id"] == "a1" && m["node"]["status"] == "waiting").await;
     let card_seq = card["event"]["seq"].as_u64().unwrap();
     c.send(json!({"op": "approve", "node": "a1", "id": card["event"]["id"], "decision": "always"})).await;
     let decided = c.wait("decided", |m| is(m, "update") && m["node"] == "a1" && m["event"]["seq"] == card_seq).await;
     assert_eq!(decided["event"]["status"], "allowed");
     assert_eq!(decided["event"]["by"], "always");
-    c.wait("bash tool", |m| ev(m, "a1", "tool_call") && m["event"]["name"] == "Bash").await;
+    c.wait("tool shown again", |m| is(m, "update") && m["event"]["seq"] == bash_seq && m["event"]["card"] == false).await;
+    c.wait("bash tool", |m| is(m, "update") && m["event"]["seq"] == bash_seq && m["event"]["status"] == "done").await;
 
     // subagent: read-only child with its own transcript
     let sub_tree = c.wait("subagent tree", |m| is(m, "tree") && m["tree"].as_array().unwrap().iter().any(|n| n["readonly"] == true)).await;
@@ -191,12 +196,19 @@ async fn main_flow_and_restart() {
     c.send(json!({"op": "spawn", "engine": "mock", "title": "T2", "mode": "auto", "prompt": "danger"})).await;
     let danger = c.wait("danger card", |m| is(m, "event") && m["event"]["kind"] == "approval" && m["node"] != "a1").await;
     assert_eq!(danger["event"]["reason"], "recursive delete");
+    // never "don't ask again": that would allow every execute tool as a side effect
+    c.send(json!({"op": "approve", "node": danger["node"], "id": danger["event"]["id"], "decision": "always"})).await;
+    let t = c.wait("always refused", |m| is(m, "toast") && m["level"] == "error").await;
+    assert!(t["text"].as_str().unwrap().contains("always asks"), "{t}");
     c.send(json!({"op": "approve", "node": danger["node"], "id": danger["event"]["id"], "decision": "deny"})).await;
     let node2 = danger["node"].as_str().unwrap().to_string();
+    // the agent is told the user said no (not "Agent Console")
+    let res = c.wait("denied result", |m| is(m, "update") && m["node"] == node2.as_str() && m["event"]["kind"] == "tool_call" && m["event"]["status"] == "failed").await;
+    assert!(res["event"]["output"].as_str().unwrap().starts_with("The user denied this Bash request"), "{res}");
     c.wait("denied text", |m| ev(m, &node2, "text") && m["event"]["text"].as_str().unwrap().contains("will not run")).await;
     c.wait("t2 stop", |m| ev(m, &node2, "stop")).await;
 
-    // restart: tree and transcripts come back, agents ended, allow_always kept
+    // restart: tree and transcripts come back, idle agents idle, allow_always kept
     drop(c);
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let base = server.base.clone();
@@ -214,12 +226,12 @@ async fn main_flow_and_restart() {
     let mut c = Client::connect(&server2.base).await;
     let hello = c.wait("hello 2", |m| is(m, "hello")).await;
     let a1 = hello["tree"].as_array().unwrap().iter().find(|n| n["id"] == "a1").unwrap().clone();
-    assert_eq!(a1["status"], "ended");
+    assert_eq!(a1["status"], "idle", "an idle agent stays idle across a restart (B28)");
     assert_eq!(a1["allow_always"], json!(["execute"]));
     c.send(json!({"op": "open", "node": "a1"})).await;
     let hist = c.wait("history 2", |m| is(m, "history") && m["node"] == "a1").await;
     assert!(hist["events"].as_array().unwrap().len() > 5);
-    // sending to an ended agent resumes it with the saved session id
+    // sending to it resumes the saved session id
     c.send(json!({"op": "send", "node": "a1", "text": "after restart"})).await;
     c.wait("resumed stop", |m| ev(m, "a1", "stop") && m["event"]["reason"] == "end_turn").await;
     let n = c.wait("idle 2", |m| is(m, "node") && m["node"]["id"] == "a1" && m["node"]["status"] == "idle").await;
@@ -241,7 +253,8 @@ async fn new_agent_defaults_setting() {
     assert_eq!(hello["theme"]["theme"], "nord");
     assert_eq!(hello["theme"]["stripe"], false);
     assert_eq!(hello["theme"]["default_engine"], "claude");
-    assert_eq!(hello["theme"]["default_model"], "opus");
+    assert_eq!(hello["theme"]["default_model"], "sonnet");
+    assert_eq!(hello["theme"]["fixed_default"], false);
     assert_eq!(hello["theme"]["default_effort"], "high");
 
     // another engine than the default: that engine's own default model, the default effort
@@ -280,6 +293,15 @@ async fn new_agent_defaults_setting() {
     let hello = c.wait("hello 2", |m| is(m, "hello")).await;
     assert_eq!(hello["theme"]["default_engine"], "mock");
     assert_eq!(hello["theme"]["default_model"], "mock-fast");
+    assert_eq!(hello["theme"]["fixed_default"], true);
+    assert_eq!(hello["theme"]["last_agent"]["model"], "mock-1");
+    c.send(json!({"op": "theme", "settings": {"fixed_default": false}})).await;
+    c.wait("automatic", |m| is(m, "hello") && m["theme"]["fixed_default"] == false).await;
+    c.send(json!({"op":"spawn", "engine":"mock", "model":"mock-fast", "cwd":dir.path().join("missing")})).await;
+    c.wait("bad folder", |m| is(m, "toast") && m["level"] == "error").await;
+    c.send(json!({"op": "spawn", "title": "Automatic"})).await;
+    let t = c.wait("automatic spawn", |m| is(m, "tree") && m["tree"].as_array().unwrap().iter().any(|n| n["title"] == "Automatic")).await;
+    assert_eq!(t["last_agent"], json!({"engine":"mock","model":"mock-1"}));
     assert_eq!(hello["theme"]["default_effort"], "low");
     assert_eq!(hello["theme"]["theme"], "nord");
     let _ = reqwest_like_post(&format!("{}/admin/shutdown", server2.base)).await;
@@ -408,6 +430,10 @@ async fn agents_from_before_worktrees_keep_working() {
     let shared = dir.path().join("shared");
     std::fs::create_dir_all(&shared).unwrap();
     std::fs::write(shared.join("notes.md"), "old work").unwrap();
+    // a git project (a plain folder is simply shared, B31)
+    for args in [&["init", "-q", "-b", "main"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "init"]] {
+        assert!(std::process::Command::new("git").args(args).current_dir(&shared).status().unwrap().success());
+    }
     let node = |id: &str, title: &str| {
         json!({"id": id, "parent": null, "title": title, "engine": "mock", "model": "mock-1", "effort": "low",
                "perm_mode": "auto", "status": "ended", "cwd": shared.to_string_lossy(), "created": 1, "updated": 1})
@@ -434,10 +460,10 @@ async fn agents_from_before_worktrees_keep_working() {
         c2.wait("hello 2", |m| is(m, "hello")).await
     };
     let a2 = hello2["tree"].as_array().unwrap().iter().find(|n| n["id"] == "a2").unwrap().clone();
-    assert!(same_path(&a2["cwd"], &dir.path().join("shared-worktrees/a2-legacy-two")), "{}", a2["cwd"]);
+    assert!(same_path(&a2["cwd"], &dir.path().join("projects/shared-worktrees/a2-legacy-two")), "{}", a2["cwd"]);
     assert_eq!(a2["branch"], "agent/a2-legacy-two");
     assert_eq!(a2["own_folder"], true);
-    assert!(dir.path().join("shared-worktrees/a2-legacy-two/notes.md").exists(), "the worktree has the project's files");
+    assert!(dir.path().join("projects/shared-worktrees/a2-legacy-two/notes.md").exists(), "the worktree has the project's files");
     let a1 = hello2["tree"].as_array().unwrap().iter().find(|n| n["id"] == "a1").unwrap().clone();
     assert!(same_path(&a1["cwd"], &shared));
 
@@ -485,7 +511,7 @@ async fn question_cards() {
     c.send(json!({"op": "interrupt", "node": node})).await;
     let up = c.wait("cancelled", |m| is(m, "update") && m["event"]["seq"] == seq2).await;
     assert_eq!(up["event"]["status"], "cancelled");
-    c.wait("interrupted", |m| ev(m, &node, "stop") && m["event"]["reason"] == "interrupted").await;
+    c.wait("interrupted", |m| ev(m, &node, "stop") && m["event"]["reason"] == "stopped").await;
 
     let _ = reqwest_like_post(&format!("{}/admin/shutdown", server.base)).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -716,6 +742,16 @@ async fn history_compaction_and_search() {
     let echo = c.wait("echo resumed", |m| echo_text(m) && m["event"]["text"].as_str().unwrap().contains("resumed")).await;
     assert_eq!(echo["event"]["text"], "ECHO<<fast echo resumed>>");
     c.wait("resumed stop", |m| ev(m, &id, "stop")).await;
+    // the cost is the agent's running total: a new engine session (after the compactions and
+    // this resume) counts from zero, and that adds to what was spent before
+    c.send(json!({"op": "send", "node": id, "text": "fast echo cost"})).await;
+    let cost_of = |m: &Value| match m["type"].as_str() {
+        Some("node") if m["node"]["id"] == id.as_str() => m["node"]["usage"]["cost"].as_f64(),
+        Some("tree") => node_titled(m, "Keeper").and_then(|n| n["usage"]["cost"].as_f64()),
+        _ => None,
+    };
+    c.wait("running total", |m| cost_of(m).is_some_and(|x| x > 0.004)).await;
+    c.wait("cost stop", |m| ev(m, &id, "stop")).await;
 
     // full-text search, and a page that reaches back to the hit
     c.send(json!({"op": "history_search", "node": id, "query": "quokkas"})).await;
@@ -736,6 +772,14 @@ async fn history_compaction_and_search() {
     let t = c.wait("summaryfail", |m| node_titled(m, "Summaryfail keeper").is_some()).await;
     let sf = node_titled(&t, "Summaryfail keeper").unwrap()["id"].as_str().unwrap().to_string();
     c.wait("summaryfail turn", |m| ev(m, &sf, "stop")).await;
+    // one turn, still in the verbatim tail: nothing to summarize, and no model is asked
+    c.send(json!({"op": "compact", "node": sf})).await;
+    let t = c.wait("nothing yet", |m| is(m, "toast") && m["level"] == "error").await;
+    assert!(t["text"].as_str().unwrap().starts_with("nothing to compact yet"), "{t}");
+    for i in 0..16 {
+        c.send(json!({"op": "send", "node": sf, "text": format!("fast turn {i}")})).await;
+        c.wait("more turns", |m| ev(m, &sf, "stop")).await;
+    }
     c.send(json!({"op": "compact", "node": sf})).await;
     let from = c.pos;
     let comp = c.wait("mechanical compaction", |m| ev(m, &sf, "compaction")).await;
@@ -806,4 +850,45 @@ async fn history_compaction_and_search() {
     let _ = reqwest_like_post(&format!("{}/admin/shutdown", server2.base)).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     drop(server2);
+}
+
+#[tokio::test]
+async fn scripted_ops_reply_with_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_server(dir.path()).await;
+    let mut c = Client::connect(&server.base).await;
+    c.wait("hello", |m| is(m, "hello")).await;
+
+    // spawn answers with the new agent's id, echoing the script's request id
+    c.send(json!({"op": "spawn", "engine": "mock", "title": "Scripted", "request_id": "s1"})).await;
+    let made = c.wait("created agent", |m| is(m, "created") && m["request_id"] == "s1").await;
+    assert_eq!(made["kind"], "agent");
+    let id = made["id"].as_str().unwrap().to_string();
+    let t = c.wait("tree", |m| node_titled(m, "Scripted").is_some()).await;
+    assert_eq!(node_titled(&t, "Scripted").unwrap()["id"], id.as_str());
+
+    // routine_save: created with the new id, then saved on an update; numbers work as ids too
+    c.send(json!({"op": "routine_save", "request_id": 7, "routine": {"owner": id, "name": "Nightly", "schedule": "0 3 * * *", "prompt": "x"}})).await;
+    let r = c.wait("created routine", |m| is(m, "created") && m["request_id"] == 7).await;
+    assert_eq!(r["kind"], "routine");
+    let rid = r["id"].as_str().unwrap().to_string();
+    c.send(json!({"op": "routine_save", "id": rid, "request_id": "u", "routine": {"prompt": "y"}})).await;
+    let s = c.wait("saved routine", |m| is(m, "saved") && m["request_id"] == "u").await;
+    assert_eq!(s["id"], rid.as_str());
+
+    // other ops are acknowledged, and failures name the request
+    c.send(json!({"op": "rename", "node": id, "title": "Renamed", "request_id": "r1"})).await;
+    c.wait("ok", |m| is(m, "ok") && m["request_id"] == "r1").await;
+    c.send(json!({"op": "rename", "node": "nope", "title": "x", "request_id": "r2"})).await;
+    let e = c.wait("error", |m| is(m, "error") && m["request_id"] == "r2").await;
+    assert!(e["text"].as_str().is_some_and(|t| !t.is_empty()), "{e}");
+    c.send(json!({"op": "no_such_op", "request_id": "r3"})).await;
+    c.wait("bad op", |m| is(m, "error") && m["request_id"] == "r3").await;
+    c.send(json!({"op": "spawn", "engine": "nope", "request_id": "r4"})).await;
+    c.wait("bad spawn", |m| is(m, "error") && m["request_id"] == "r4").await;
+
+    // stop the web server and its engine host, like the other tests, so nothing outlives the test
+    let _ = reqwest_like_post(&format!("{}/admin/shutdown", server.base)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(server);
 }

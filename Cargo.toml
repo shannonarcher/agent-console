@@ -1,10 +1,14 @@
 [package]
 name = "agent-console"
-version = "0.1.0"
+version = "0.1.20"
 edition = "2024"
+rust-version = "1.95"
 
 [dependencies]
+base64 = "0.22"
 bytes = "1"
+tempfile = "3.27.0"
+percent-encoding = "2.3"
 anyhow = "1.0.105"
 axum = { version = "0.8.9", features = ["ws"] }
 futures-util = "0.3.34"
@@ -19,6 +23,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 hmac = "0.12"
 sha2 = "0.10"
+subtle = "2.6"
 getrandom = "0.2"
 rusqlite = { version = "0.37", features = ["bundled"] }
 chrono-tz = "0.10"
@@ -31,8 +36,13 @@ path = "src/main.rs"
 name = "agent-console-host"
 path = "src/bin/host.rs"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
+
 [dev-dependencies]
-tempfile = "3.27.0"
 tokio-tungstenite = "0.30.0"
 
 [profile.release]

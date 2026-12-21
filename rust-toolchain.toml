@@ -1,0 +1,8 @@
+# Pins the toolchain to the crate's minimum supported Rust version (rust-version in
+# Cargo.toml). rustup installs it on first build, so an older default stable toolchain
+# builds cleanly instead of failing on a dependency. Use `cargo +stable build` to build
+# with your own toolchain instead (it must be 1.95 or newer).
+[toolchain]
+channel = "1.95"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

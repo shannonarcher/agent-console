@@ -1,5 +1,6 @@
-//! Every agent has a profile (persona, instructions, rules, avatar) and a notes file
-//! (`state/agents/<id>/memory.md`). Routines that send work to agents are in runs.rs.
+//! Every agent has a profile (persona, instructions, rules, avatar), a notes file
+//! (`state/agents/<id>/memory.md`) and a notes folder its routine runs share
+//! (`state/agents/<id>/shared`). Routines that send work to agents are in runs.rs.
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
@@ -46,7 +47,18 @@ impl Manager {
                 ));
             }
         }
-        let h = s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+        let facts = self.context_blocks(n);
+        if !facts.is_empty() {
+            s.push_str("\n\n");
+            s.push_str(&facts);
+        }
+        // the knowledge of the project this agent works in, and its libraries (cached: no disk)
+        let learned = self.knowledge_block(n);
+        if !learned.is_empty() {
+            s.push_str("\n\n");
+            s.push_str(&learned);
+        }
+        let h = text_hash(&s);
         (s, h)
     }
 
@@ -81,19 +93,48 @@ impl Manager {
     }
 
     /// A file edit aimed at exactly this agent's own memory.md (auto-approved).
-    pub(super) fn is_own_memory_write(&self, id: &str, kind: &str, input: &Value) -> bool {
-        if kind != "edit" {
-            return false;
-        }
-        let Some(p) = ["file_path", "path", "notebook_path"].iter().find_map(|k| input.get(*k).and_then(|v| v.as_str())) else {
-            return false;
-        };
-        crate::workdir::key(p) == crate::workdir::key(&self.memory_path(id).to_string_lossy())
+    /// The notes folder shared by an agent and every run of its routines.
+    pub(super) fn shared_dir(&self, owner: &str) -> PathBuf {
+        self.state_dir.join("agents").join(owner).join("shared")
     }
 
-    /// Who the agent is (Claude: --append-system-prompt; other engines: the working context).
+    /// Whose shared folder an agent works with: a routine run's owner's, else its own.
+    pub(super) fn shared_owner(&self, id: &str) -> String {
+        self.store
+            .get(id)
+            .and_then(|n| n.routine.as_deref())
+            .and_then(|run| self.routines.get(run.split('#').next().unwrap_or("")))
+            .map(|r| r.owner.clone())
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    /// A file write the console answers without a card: the agent's own notes file
+    /// ("memory"), or files in the shared notes folder of its routines ("shared"; the
+    /// hard-deny rules still apply there).
+    pub(super) fn free_write(&self, id: &str, kind: &str, input: &Value) -> Option<&'static str> {
+        if kind != "edit" {
+            return None;
+        }
+        let Some(p) = ["file_path", "path", "notebook_path"].iter().find_map(|k| input.get(*k).and_then(|v| v.as_str())) else {
+            return None;
+        };
+        if crate::workdir::key(p) == crate::workdir::key(&self.memory_path(id).to_string_lossy()) {
+            return Some("memory");
+        }
+        let shared = self.shared_dir(&self.shared_owner(id));
+        let paths = crate::approvals::request_text(input).paths;
+        let req = crate::approvals::ToolRequest { name: "", kind, input };
+        (!paths.is_empty() && paths.iter().all(|p| crate::workdir::inside(&shared, p)) && crate::approvals::hard_deny_reason(&req).is_none()).then_some("shared")
+    }
+
+    /// Include the current role in both session instructions and live profile replacements.
     pub(super) fn profile_prompt(&self, n: &TreeNode) -> String {
         let mut s = format!("You are \"{}\", an agent in Agent Console.", n.title);
+        if let Some(role) = super::delegate::coordinator(n) {
+            s = format!("{}\n\n{s}", role.prompt());
+        } else if n.parent.is_none() {
+            s.push_str(" Your current role is a regular agent. Any earlier coordinator delegation defaults no longer apply.");
+        }
         if let Some(b) = &n.profile {
             if !b.persona.trim().is_empty() {
                 s.push_str(&format!("\nPersona: {}", b.persona.trim()));
@@ -149,7 +190,7 @@ impl Manager {
                     m.profile = Some(p);
                     m.ensure_profile();
                 }
-                self.record(&node, json!({"kind": "status", "text": "profile saved; applies when the agent next starts"}));
+                self.record(&node, json!({"kind": "status", "text": "profile saved; the agent gets it with its next message"}));
                 self.touch(&node);
             }
             ClientOp::MemoryGet { node } => {
@@ -167,6 +208,11 @@ impl Manager {
         }
         Ok(())
     }
+}
+
+/// FNV-1a: tells whether a session has seen this memory or profile text.
+pub fn text_hash(s: &str) -> u64 {
+    s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
 }
 
 /// The sections a new memory file starts with.

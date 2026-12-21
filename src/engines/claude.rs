@@ -100,6 +100,8 @@ pub fn start(override_bin: Option<&str>, em: Emitter, opts: StartOpts) -> Handle
     }
     // Do not let a console that itself runs inside Claude Code confuse the child.
     cmd.env_remove("CLAUDECODE").env_remove("CLAUDE_CODE_ENTRYPOINT");
+    // Its own login, not provider keys from the shell that started the console.
+    super::scrub_env(&mut cmd, "claude");
     cmd.current_dir(&opts.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]
     {
@@ -149,7 +151,11 @@ pub fn start(override_bin: Option<&str>, em: Emitter, opts: StartOpts) -> Handle
             let mut req = 0u64;
             while let Some(cmd) = rx.recv().await {
                 let line = match cmd {
-                    Cmd::Send(text) => json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}).to_string(),
+                    Cmd::Send(text, images) => {
+                        let mut content = vec![json!({"type":"text","text":text})];
+                        content.extend(images.iter().filter_map(|i| i.block("claude")));
+                        json!({"type":"user","message":{"role":"user","content":content}}).to_string()
+                    }
                     Cmd::Interrupt => {
                         req += 1;
                         json!({"type": "control_request", "request_id": format!("int-{req}"), "request": {"subtype": "interrupt"}}).to_string()
@@ -159,7 +165,7 @@ pub fn start(override_bin: Option<&str>, em: Emitter, opts: StartOpts) -> Handle
                         let response = if allow {
                             json!({"behavior": "allow", "updatedInput": input})
                         } else {
-                            json!({"behavior": "deny", "message": message.unwrap_or_else(|| "Denied in Agent Console".into())})
+                            json!({"behavior": "deny", "message": message.unwrap_or_else(|| "The user denied this request.".into())})
                         };
                         json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": response}}).to_string()
                     }

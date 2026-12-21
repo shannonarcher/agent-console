@@ -24,7 +24,7 @@ async function mcp(caller: string, tool: string, args: Record<string, unknown>) 
 async function openMain(page: Page): Promise<string> {
   await page.goto("/");
   if (!(await page.locator(".main-chip").isVisible().catch(() => false))) {
-    await page.getByRole("button", { name: "+ New", exact: true }).click();
+    await page.locator("#btn-new").click();
     const dlg = page.locator("#dlg-new");
     await dlg.locator('[name="title"]').fill("Main bot");
     await dlg.locator('[name="engine"]').selectOption("mock");
@@ -32,7 +32,7 @@ async function openMain(page: Page): Promise<string> {
     await dlg.getByRole("button", { name: "Start" }).click();
   }
   await expect(page.locator(".main-chip")).toBeVisible();
-  await page.evaluate(() => document.documentElement.setAttribute("data-theme", "console-dark"));
+  await page.evaluate(() => document.documentElement.setAttribute("data-theme", "delta-dark"));
   return new URL(page.url()).searchParams.get("chat")!;
 }
 
@@ -42,6 +42,8 @@ test("routines: the Routines view and a routine report in Main", async ({ page }
   await mcp(mainId, "routine_create", { name: "Git status watch", prompt: "fast silent check git status in pin-drop", schedule: "*/10 * * * *", quiet: true, flexible_minutes: 2 });
   await mcp(mainId, "routine_create", { name: "Deploy hook", prompt: "fast a deploy finished: summarize it", webhook: true });
   const once = await mcp(mainId, "routine_create", { name: "Branch summary", prompt: "fast summarize the pin-drop agent branches", in_minutes: 0.05 });
+  // an agent that owns enabled routines says so in the sidebar, so it never looks dead
+  await expect(page.locator(`#tree .node[data-id="${mainId}"] .owns-routines`)).toContainText("routines");
 
   // the one-off fires by itself: its report lands in Main
   const card = page.locator(`.routine-card[data-routine="${once.routine.id}"]`);
@@ -80,6 +82,42 @@ test("routines: the Routines view and a routine report in Main", async ({ page }
   await item("Git status watch").getByRole("switch").check();
   await expect(item("Git status watch").locator(".rt-next")).toContainText("Next ");
   for (const name of ["pin-drop CI check", "Git status watch", "Deploy hook", "Branch summary"]) {
+    await item(name).getByRole("button", { name: `Delete ${name}` }).click();
+    await page.locator("#confirm-ok").click();
+    await expect(item(name)).toHaveCount(0);
+  }
+  await page.locator("#btn-rail").click();
+});
+
+test("routines: a command watch and a message routine from the New routine form", async ({ page }) => {
+  await openMain(page);
+  if (!(await page.locator("#rail").isVisible())) await page.locator("#btn-rail").click();
+  await page.locator("#rail-tab-routines").click();
+  const view = page.locator("#routines-view");
+  const item = (name: string) => view.locator(".routine").filter({ has: page.locator(".rt-name", { hasText: new RegExp(`^${name}$`) }) });
+
+  await page.locator("#btn-new-routine").click();
+  const form = page.locator("#routine-form");
+  await form.locator('[name="name"]').fill("Main moved");
+  await form.locator('[name="prompt"]').fill("fast echo main moved");
+  await form.getByRole("radio", { name: "Watch" }).click();
+  await form.locator('[name="command"]').fill("echo 42");
+  await form.locator('[name="every"]').fill("1");
+  await page.screenshot({ path: `${SHOT}/36-routine-watch-form.png`, animations: "disabled" });
+  await form.getByRole("button", { name: "Create routine" }).click();
+  await expect(item("Main moved").locator(".rt-when")).toHaveText("every 1 min, when `echo 42` changes");
+  // the first watch records the baseline and fires nothing
+  await expect(item("Main moved").locator(".rt-next")).toHaveText("Last value: 42", { timeout: 15_000 });
+
+  await page.locator("#btn-new-routine").click();
+  await form.locator('[name="name"]').fill("Deploy talk");
+  await form.locator('[name="prompt"]').fill("fast echo someone said deploy");
+  await form.getByRole("radio", { name: "Message" }).click();
+  await form.locator('[name="pattern"]').fill("deploy|release");
+  await form.getByRole("button", { name: "Create routine" }).click();
+  await expect(item("Deploy talk").locator(".rt-when")).toHaveText("on a message from the user matching /deploy|release/i");
+
+  for (const name of ["Main moved", "Deploy talk"]) {
     await item(name).getByRole("button", { name: `Delete ${name}` }).click();
     await page.locator("#confirm-ok").click();
     await expect(item(name)).toHaveCount(0);

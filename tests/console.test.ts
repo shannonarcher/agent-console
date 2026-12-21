@@ -9,6 +9,7 @@ const ROOT = join(import.meta.dir, "..");
 let stateDir: string;
 let proc: ReturnType<typeof Bun.spawn> | null = null;
 let base = "";
+let referenceServer = false;
 
 async function startServer(): Promise<void> {
   // The suite runs against the Rust release binary when it has been built, else the
@@ -19,6 +20,7 @@ async function startServer(): Promise<void> {
     : existsSync(exe)
       ? [exe]
       : ["bun", "run", join(ROOT, "server", "index.ts")];
+  referenceServer = cmd.some((part) => /server[\\/]index\.ts$/.test(part));
   console.log("server under test:", cmd.join(" "));
   proc = Bun.spawn(cmd, {
     windowsHide: true,
@@ -168,9 +170,9 @@ describe("console over websocket", () => {
     expect(decided.event.status).toBe("allowed");
     expect(decided.event.by).toBe("always");
 
-    // the allowed Bash tool runs
-    const bash = await c.wait((m) => m.type === "event" && m.node === "a1" && m.event.kind === "tool_call" && m.event.name === "Bash");
-    await c.wait((m) => m.type === "update" && m.node === "a1" && m.event.seq === bash.event.seq && m.event.status === "done");
+    // the allowed Bash tool runs (the Rust console announces the call before its card, so
+    // only its finishing update is sure to come after the decision)
+    await c.wait((m) => m.type === "update" && m.node === "a1" && m.event.kind === "tool_call" && m.event.name === "Bash" && m.event.status === "done");
 
     // subagent: a read-only child node with its own events
     const subTree = await c.wait((m) => m.type === "tree" && m.tree.some((n: any) => n.readonly));
@@ -216,7 +218,7 @@ describe("console over websocket", () => {
     c.close();
   });
 
-  test("messages sent during a turn queue and go out together afterwards", async () => {
+  test("queued messages stay ordered and are delivered once across interrupts", async () => {
     const c = new Client();
     await c.open();
     c.send({ op: "spawn", engine: "mock", title: "T3", prompt: "slow start" });
@@ -229,10 +231,38 @@ describe("console over websocket", () => {
     expect(queued.node.queue).toEqual(["second", "third"]);
     c.send({ op: "interrupt", node: id });
     const stop = await c.wait((m) => m.type === "event" && m.node === id && m.event.kind === "stop");
-    expect(stop.event.reason).toBe("interrupted");
-    const user2 = await c.wait((m) => m.type === "event" && m.node === id && m.event.kind === "user" && m.event.text === "second\n\nthird");
-    expect(user2).toBeTruthy();
-    await c.wait((m) => m.type === "event" && m.node === id && m.event.kind === "stop" && m.event.seq > stop.event.seq);
+    expect(stop.event.reason).toBe("stopped");
+    // The Bun reference drains on Stop. Rust holds the queue until fresh instructions.
+    const users = referenceServer
+      ? ["slow start", "second\n\nthird"]
+      : ["slow start", "second\n\nthird\n\nslow continue", "fourth\n\nfifth"];
+    if (!referenceServer) {
+      const idle = await c.wait((m) => m.type === "node" && m.node.id === id && m.node.status === "idle");
+      expect(idle.node.queue).toEqual(["second", "third"]);
+      c.send({ op: "open", node: id });
+      const held = await c.wait((m) => m.type === "history" && m.node === id);
+      expect(held.events.at(-1).seq).toBe(stop.event.seq);
+
+      c.send({ op: "send", node: id, text: "slow continue" });
+      await c.wait((m) => m.type === "turn" && m.node === id && m.state === "start");
+      c.send({ op: "send", node: id, text: "fourth" });
+      c.send({ op: "send", node: id, text: "fifth" });
+      const next = await c.wait((m) => m.type === "node" && m.node.id === id && m.node.queue.length === 2);
+      expect(next.node.queue).toEqual(["fourth", "fifth"]);
+      c.send({ op: "queue_action", node: id, revision: next.node.queue_revision, index: 0, action: "start_queue" });
+      const interrupted = await c.wait((m) => m.type === "event" && m.node === id && m.event.kind === "stop");
+      expect(interrupted.event.reason).toBe("stopped");
+    }
+    const batch = await c.wait((m) => m.type === "event" && m.node === id && m.event.kind === "user");
+    expect(batch.event.text).toBe(users.at(-1));
+    const done = await c.wait((m) => m.type === "event" && m.node === id && m.event.kind === "stop");
+    expect(done.event.seq).toBeGreaterThan(stop.event.seq);
+    expect(done.event.reason).toBe("end_turn");
+    const idle = await c.wait((m) => m.type === "node" && m.node.id === id && m.node.status === "idle");
+    expect(idle.node.queue).toEqual([]);
+    c.send({ op: "open", node: id });
+    const history = await c.wait((m) => m.type === "history" && m.node === id);
+    expect(history.events.filter((e: any) => e.kind === "user").map((e: any) => e.text)).toEqual(users);
     c.close();
   });
 
@@ -265,7 +295,8 @@ describe("console over websocket", () => {
     const hello = await c.open();
     const a1 = hello.tree.find((n: any) => n.id === "a1");
     expect(a1).toBeTruthy();
-    expect(a1.status).toBe("ended");
+    // Rust restores idle chats and re-arms their idle timers. The Bun reference ends every chat.
+    expect(a1.status).toBe(referenceServer ? "ended" : "idle");
     expect(a1.allow_always).toEqual(["execute"]);
     expect(a1.session_id).toMatch(/^mock-/);
     c.send({ op: "open", node: "a1" });

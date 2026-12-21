@@ -1,0 +1,5 @@
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "@'
+pub struct Example {
+ pub kill:bool,
+}
+'@ | Set-Content -Encoding utf8 src/example.rs"

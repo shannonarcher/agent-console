@@ -1,7 +1,7 @@
 // The task panel's grouping (web/src/tasks.ts): which tasks belong to the open chat's tree,
 // open ones with needs-you first, recently closed ones newest first, and the status line.
 import { describe, expect, test } from "bun:test";
-import { rootOf, since, statusLine, tasksOf } from "../web/src/tasks";
+import { dueLabel, rootOf, since, statusLine, tasksOf, userTasks } from "../web/src/tasks";
 import type { Task, TreeNode } from "../web/src/types";
 
 const node = (id: string, parent: string | null = null) => ({ id, parent, title: id }) as TreeNode;
@@ -48,6 +48,14 @@ describe("task panel", () => {
     expect(tasksOf(all, nodes, null, NOW).open).toEqual([]);
   });
 
+  test("queued project work stays visible in its tree and out of Mine", () => {
+    const item = task("t1", "a2", "queued", { auto: false, title: "Demo offline mode" });
+    const later = NOW + 30 * 24 * 3600 * 1000;
+    expect(tasksOf([item], nodes, "a1", later).open).toEqual([item]);
+    expect(tasksOf([item], nodes, "a9", later).open).toEqual([]);
+    expect(userTasks([item], later).open).toEqual([]);
+  });
+
   test("status line", () => {
     expect(statusLine([])).toBe("");
     expect(statusLine([task("t1", "a2", "working")])).toBe("1 open");
@@ -60,5 +68,24 @@ describe("task panel", () => {
     expect(since(NOW - 125_000, NOW)).toBe("2m");
     expect(since(NOW - 3 * 3600_000, NOW)).toBe("3h");
     expect(since(NOW - 50 * 3600_000, NOW)).toBe("2d");
+  });
+});
+
+describe("the user's own list (Mine)", () => {
+  const user = (id: string, status: string, due?: string) => task(id, null, status, { scope: "user", auto: false, due: due ?? null });
+  test("user tasks stay out of the tree view and sort by due date", () => {
+    const all = [user("t1", "queued"), user("t2", "queued", "2026-12-20"), user("t3", "working", "2026-12-16"), user("t4", "done"), task("t5", "a2", "working")];
+    const tree = tasksOf(all, nodes, "a1", NOW);
+    expect(tree.open.map((t) => t.id)).toEqual(["t5"]);
+    const mine = userTasks(all, NOW);
+    expect(mine.open.map((t) => t.id)).toEqual(["t3", "t2", "t1"]);
+    expect(mine.closed.map((t) => t.id)).toEqual(["t4"]);
+  });
+  test("due labels", () => {
+    const now = new Date(2026, 11, 14, 9, 30).getTime();
+    expect(dueLabel("2026-12-14", now)).toEqual({ text: "due today", overdue: false });
+    expect(dueLabel("2026-12-15", now)).toEqual({ text: "due tomorrow", overdue: false });
+    expect(dueLabel("2026-12-12", now)).toEqual({ text: "2d overdue", overdue: true });
+    expect(dueLabel("2026-12-18", now).text).toBe("due Dec 18");
   });
 });

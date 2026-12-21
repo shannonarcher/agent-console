@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{read_lines, spawn_stderr, spawn_waiter, spawn_writer, Block, Cmd, Emitter, EngineEvent, Handle, PermOption, StartOpts, ToolStatus};
+use super::{read_lines, spawn_stderr, spawn_waiter, spawn_writer, acp::{Stream, acp_mcp_server, mcp_servers}, Cmd, Emitter, EngineEvent, Handle, StartOpts};
 
 pub fn find_grok(override_bin: Option<&str>) -> Option<String> {
     if let Some(b) = override_bin {
@@ -53,10 +53,13 @@ struct Driver {
     model: String,
     loading: bool,
     in_turn: bool,
-    queued: Vec<String>,
-    text_buf: String,
-    think_buf: String,
-    perms: HashMap<String, (Value, Vec<PermOption>)>,
+    queued: Vec<(String, Vec<crate::server::uploads::Image>)>,
+    stream: Stream,
+    /// The console's MCP server as an ACP McpServer (http), given to every session/new, load and
+    /// resume once initialize says the agent takes HTTP MCP servers.
+    console_mcp: Option<Value>,
+    mcp_http: bool,
+    image_input: bool,
     /// Open `_x.ai/ask_user_question` requests: console id -> JSON-RPC id.
     asks: HashMap<String, Value>,
 }
@@ -78,7 +81,7 @@ impl Driver {
     }
 
     fn base(&self) -> Value {
-        json!({ "cwd": self.cwd, "mcpServers": [] })
+        json!({ "cwd": self.cwd, "mcpServers": mcp_servers(self.mcp_http, self.console_mcp.as_ref()) })
     }
 
     fn handshake(&mut self) {
@@ -93,30 +96,19 @@ impl Driver {
         );
     }
 
-    fn flush_text(&mut self) {
-        if !self.think_buf.is_empty() {
-            let t = std::mem::take(&mut self.think_buf);
-            self.em.emit(EngineEvent::Thinking { text: t, parent: None });
-        }
-        if !self.text_buf.is_empty() {
-            let t = std::mem::take(&mut self.text_buf);
-            self.em.emit(EngineEvent::Text { text: t, parent: None });
-        }
-    }
-
     fn ready(&mut self) {
         if let Some(sid) = &self.session_id {
             self.em.emit(EngineEvent::Init { session_id: sid.clone(), model: Some(self.model.clone()) });
         }
         let queued = std::mem::take(&mut self.queued);
-        for text in queued {
-            self.prompt(text);
+        for (text, images) in queued {
+            self.prompt(text, images);
         }
     }
 
-    fn prompt(&mut self, text: String) {
+    fn prompt(&mut self, text: String, images: Vec<crate::server::uploads::Image>) {
         let Some(sid) = self.session_id.clone() else {
-            self.queued.push(text);
+            self.queued.push((text, images));
             return;
         };
         self.in_turn = true;
@@ -124,6 +116,9 @@ impl Driver {
         let mut base = self.base();
         base["sessionId"] = json!(sid);
         base["prompt"] = json!([{ "type": "text", "text": text }]);
+        if self.image_input {
+            base["prompt"].as_array_mut().unwrap().extend(images.iter().filter_map(|i| i.block("grok")));
+        }
         base.as_object_mut().map(|o| o.remove("cwd"));
         base.as_object_mut().map(|o| o.remove("mcpServers"));
         self.request("session/prompt", base, Pending::Prompt { started });
@@ -136,6 +131,11 @@ impl Driver {
                 if let Some(e) = error {
                     self.em.emit(EngineEvent::Error { message: format!("grok initialize failed: {e}") });
                     return;
+                }
+                self.image_input = result.as_ref().and_then(|r| r.pointer("/agentCapabilities/promptCapabilities/image")).and_then(Value::as_bool).unwrap_or(false);
+                self.mcp_http = result.as_ref().and_then(|r| r.pointer("/agentCapabilities/mcpCapabilities/http")).and_then(|v| v.as_bool()).unwrap_or(false);
+                if self.console_mcp.is_some() && !self.mcp_http {
+                    self.em.emit(EngineEvent::Status { text: "this grok version does not take HTTP MCP servers: console tools are off for this session".into() });
                 }
                 if let Some(sid) = self.resume_id.clone() {
                     let mut p = self.base();
@@ -179,7 +179,7 @@ impl Driver {
             }
             Pending::Prompt { started } => {
                 self.in_turn = false;
-                self.flush_text();
+                self.stream.flush_text(&self.em);
                 let duration_ms = Some(started.elapsed().as_millis() as u64);
                 if let Some(e) = error {
                     self.em.emit(EngineEvent::Error { message: e.get("message").and_then(|m| m.as_str()).unwrap_or(&e.to_string()).to_string() });
@@ -190,117 +190,6 @@ impl Driver {
                 }
             }
         }
-    }
-
-    fn on_update(&mut self, u: &Value) {
-        if self.loading {
-            return;
-        }
-        let kind = u.get("sessionUpdate").and_then(|k| k.as_str()).unwrap_or("");
-        let text = u
-            .get("content")
-            .filter(|c| c.get("type").and_then(|t| t.as_str()) == Some("text"))
-            .and_then(|c| c.get("text"))
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .to_string();
-        match kind {
-            "agent_message_chunk" => {
-                if !self.think_buf.is_empty() {
-                    self.flush_text();
-                }
-                self.text_buf.push_str(&text);
-                if !text.is_empty() {
-                    self.em.emit(EngineEvent::Delta { block: Block::Text, text, parent: None });
-                }
-            }
-            "agent_thought_chunk" => {
-                if !self.text_buf.is_empty() {
-                    self.flush_text();
-                }
-                self.think_buf.push_str(&text);
-                if !text.is_empty() {
-                    self.em.emit(EngineEvent::Delta { block: Block::Thinking, text, parent: None });
-                }
-            }
-            "tool_call" => {
-                self.flush_text();
-                let id = u.get("toolCallId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let title = u.get("title").and_then(|v| v.as_str()).map(String::from);
-                let tk = u.get("kind").and_then(|v| v.as_str()).map(String::from);
-                self.em.emit(EngineEvent::ToolCall {
-                    id: id.clone(),
-                    name: title.clone().or_else(|| tk.clone()).unwrap_or_else(|| "tool".into()),
-                    input: u.get("rawInput").cloned().unwrap_or(json!({})),
-                    title,
-                    tool_kind: tk,
-                    parent: None,
-                });
-                match u.get("status").and_then(|s| s.as_str()) {
-                    Some("completed") => self.em.emit(EngineEvent::ToolUpdate { id, status: Some(ToolStatus::Done), output: Some(acp_content(u)), title: None }),
-                    Some("failed") => self.em.emit(EngineEvent::ToolUpdate { id, status: Some(ToolStatus::Failed), output: Some(acp_content(u)), title: None }),
-                    _ => {}
-                }
-            }
-            "tool_call_update" => {
-                let id = u.get("toolCallId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let status = match u.get("status").and_then(|s| s.as_str()) {
-                    Some("completed") => Some(ToolStatus::Done),
-                    Some("failed") => Some(ToolStatus::Failed),
-                    Some(_) => Some(ToolStatus::Running),
-                    None => None,
-                };
-                let out = acp_content(u);
-                if status.is_some() || !out.is_empty() {
-                    self.em.emit(EngineEvent::ToolUpdate {
-                        id,
-                        status,
-                        output: if out.is_empty() { None } else { Some(out) },
-                        title: u.get("title").and_then(|v| v.as_str()).map(String::from),
-                    });
-                }
-            }
-            "usage_update" | "response_completed" => {
-                let usage = u.get("usage").unwrap_or(u);
-                let ctx = ["contextTokens", "context_tokens", "totalTokens", "total_tokens"].iter().find_map(|k| usage.get(k).and_then(|v| v.as_u64()));
-                let win = ["contextWindow", "context_window"].iter().find_map(|k| usage.get(k).and_then(|v| v.as_u64())).unwrap_or(256_000);
-                if let Some(c) = ctx {
-                    self.em.emit(EngineEvent::Usage { context: Some(c), window: Some(win), input: None, output: None, cost: None });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn on_permission(&mut self, msg: &Value) {
-        let p = msg.get("params").cloned().unwrap_or(Value::Null);
-        let tc = p.get("toolCall").cloned().unwrap_or(Value::Null);
-        let rpc_id = msg.get("id").cloned().unwrap_or(Value::Null);
-        let id = rpc_id.to_string();
-        let options: Vec<PermOption> = p
-            .get("options")
-            .and_then(|o| o.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .map(|o| PermOption {
-                        option_id: o.get("optionId").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        kind: o.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        self.perms.insert(id.clone(), (rpc_id, options.clone()));
-        let title = tc.get("title").and_then(|v| v.as_str()).map(String::from);
-        let tk = tc.get("kind").and_then(|v| v.as_str()).map(String::from);
-        self.em.emit(EngineEvent::Permission {
-            id,
-            name: title.clone().or_else(|| tk.clone()).unwrap_or_else(|| "tool".into()),
-            input: tc.get("rawInput").cloned().unwrap_or(json!({})),
-            title,
-            tool_kind: tk,
-            options,
-            parent: None,
-        });
     }
 
     /// Grok's ask_user_question (verified live with grok 1.0.96): a request with
@@ -332,7 +221,7 @@ impl Driver {
     }
 
     fn answer_permission(&mut self, id: &str, allow: bool, always: bool) {
-        let Some((rpc_id, options)) = self.perms.remove(id) else { return };
+        let Some((rpc_id, options)) = self.stream.perms.remove(id) else { return };
         let pick = |kinds: &[&str]| options.iter().find(|o| kinds.contains(&o.kind.as_str())).map(|o| o.option_id.clone());
         let opt = if allow {
             if always { pick(&["allow_always", "allow_once"]) } else { pick(&["allow_once", "allow_always"]) }
@@ -358,9 +247,9 @@ impl Driver {
         match method {
             Some("session/update") => {
                 let u = msg.get("params").and_then(|p| p.get("update")).cloned().unwrap_or(Value::Null);
-                self.on_update(&u);
+                if !self.loading { self.stream.on_update(&self.em, &u); }
             }
-            Some("session/request_permission") => self.on_permission(&msg),
+            Some("session/request_permission") => self.stream.on_permission(&self.em, &msg),
             Some("_x.ai/ask_user_question") if msg.get("id").is_some() => self.on_question(&msg),
             Some(m) if msg.get("id").is_some() => {
                 // A request we do not support (fs/terminal); we declared no such capabilities.
@@ -377,9 +266,9 @@ impl Driver {
         for id in self.asks.keys().cloned().collect::<Vec<_>>() {
             self.answer_question(&id, None);
         }
-        let ids: Vec<String> = self.perms.keys().cloned().collect();
+        let ids: Vec<String> = self.stream.perms.keys().cloned().collect();
         for id in ids {
-            if let Some((rpc_id, _)) = self.perms.remove(&id) {
+            if let Some((rpc_id, _)) = self.stream.perms.remove(&id) {
                 self.write(json!({"jsonrpc": "2.0", "id": rpc_id, "result": { "outcome": { "outcome": "cancelled" } }}));
             }
             self.em.emit(EngineEvent::PermissionCancel { id });
@@ -387,35 +276,9 @@ impl Driver {
     }
 }
 
-fn acp_content(u: &Value) -> String {
-    let mut parts: Vec<String> = vec![];
-    if let Some(arr) = u.get("content").and_then(|c| c.as_array()) {
-        for c in arr {
-            match c.get("type").and_then(|t| t.as_str()) {
-                Some("content") => {
-                    if let Some(t) = c.get("content").filter(|cc| cc.get("type").and_then(|t| t.as_str()) == Some("text")).and_then(|cc| cc.get("text")).and_then(|t| t.as_str()) {
-                        parts.push(t.to_string());
-                    }
-                }
-                Some("diff") => parts.push(format!("diff {}", c.get("path").and_then(|p| p.as_str()).unwrap_or(""))),
-                Some("terminal") => parts.push("[terminal]".into()),
-                _ => {}
-            }
-        }
-    }
-    if parts.is_empty() {
-        if let Some(r) = u.get("rawOutput") {
-            parts.push(match r {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            });
-        }
-    }
-    parts.join("\n")
-}
-
 pub fn start(override_bin: Option<&str>, em: Emitter, opts: StartOpts) -> Handle {
     let (tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
+    let console_mcp = opts.console_mcp.as_ref().map(|(u, t)| acp_mcp_server(u, t, &em.node));
     let alive = Arc::new(AtomicBool::new(false));
     let Some(bin) = find_grok(override_bin) else {
         em.emit(EngineEvent::Error { message: "grok CLI not found (set GROK_BIN)".into() });
@@ -428,6 +291,8 @@ pub fn start(override_bin: Option<&str>, em: Emitter, opts: StartOpts) -> Handle
         cmd.args(["--effort", &opts.effort]);
     }
     cmd.arg("stdio");
+    // Its own login, not provider keys from the shell that started the console.
+    super::scrub_env(&mut cmd, "grok");
     cmd.current_dir(&opts.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]
     {
@@ -476,10 +341,11 @@ pub fn start(override_bin: Option<&str>, em: Emitter, opts: StartOpts) -> Handle
             loading: false,
             in_turn: false,
             queued: vec![],
-            text_buf: String::new(),
-            think_buf: String::new(),
-            perms: HashMap::new(),
+            stream: Stream::default(),
             asks: HashMap::new(),
+            console_mcp,
+            mcp_http: false,
+            image_input: false,
         };
         d.handshake();
         loop {
@@ -490,7 +356,7 @@ pub fn start(override_bin: Option<&str>, em: Emitter, opts: StartOpts) -> Handle
                     None => break,
                 },
                 cmd = rx.recv() => match cmd {
-                    Some(Cmd::Send(text)) => d.prompt(text),
+                    Some(Cmd::Send(text, images)) => d.prompt(text, images),
                     Some(Cmd::Interrupt) => d.interrupt(),
                     Some(Cmd::Permission { id, .. }) if id.starts_with("ask-") => d.answer_question(&id, None),
                     Some(Cmd::Permission { id, allow, always, .. }) => d.answer_permission(&id, allow, always),
