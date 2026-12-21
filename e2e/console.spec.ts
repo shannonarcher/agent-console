@@ -121,9 +121,25 @@ test("composer: slash menu, queue chips, interrupt", async ({ page }) => {
   await page.screenshot({ path: `${SHOT}/07-queue.png`, animations: "disabled" });
   await page.locator("#btn-interrupt").click();
   await expect(page.locator(".row.stop", { hasText: "stopped" })).toBeVisible();
-  // the queued message went out as its own turn
-  await expect(page.locator(".row.user", { hasText: "second message" })).toBeVisible();
+  await expect(page.locator("#btn-interrupt")).toBeHidden();
+  await expect(page.locator("#queue .queue-edit")).toHaveText(["second message"]);
+  const users = page.locator(".row.user");
+  await expect(users).toHaveText(["slow long answer please"]);
+
+  // Fresh instructions release the held message. Only an active turn offers Start queue.
+  await input.fill("slow long continuation");
+  await input.press("Enter");
+  await expect(users).toHaveText(["slow long answer please", "second message\n\nslow long continuation"]);
+  for (const text of ["fast fourth", "fifth"]) {
+    await input.fill(text);
+    await input.press("Enter");
+  }
+  await expect(page.locator("#queue .queue-edit")).toHaveText(["fast fourth", "fifth"]);
+  await page.getByRole("button", { name: "Interrupt & start queue" }).click();
+  await expect(page.locator(".row.stop", { hasText: "stopped" })).toHaveCount(2);
+  await expect(page.locator(".row.stop").last()).toContainText("turn ended");
   await expect(page.locator("#queue")).toBeHidden();
+  await expect(users).toHaveText(["slow long answer please", "second message\n\nslow long continuation", "fast fourth\n\nfifth"]);
 });
 
 test("settings: theme switch persists across reload", async ({ page }) => {

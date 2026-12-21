@@ -218,7 +218,7 @@ describe("console over websocket", () => {
     c.close();
   });
 
-  test("messages sent during a turn queue and go out together afterwards", async () => {
+  test("queued messages stay ordered and are delivered once across interrupts", async () => {
     const c = new Client();
     await c.open();
     c.send({ op: "spawn", engine: "mock", title: "T3", prompt: "slow start" });
@@ -232,9 +232,37 @@ describe("console over websocket", () => {
     c.send({ op: "interrupt", node: id });
     const stop = await c.wait((m) => m.type === "event" && m.node === id && m.event.kind === "stop");
     expect(stop.event.reason).toBe("stopped");
-    const user2 = await c.wait((m) => m.type === "event" && m.node === id && m.event.kind === "user" && m.event.text === "second\n\nthird");
-    expect(user2).toBeTruthy();
-    await c.wait((m) => m.type === "event" && m.node === id && m.event.kind === "stop" && m.event.seq > stop.event.seq);
+    // The Bun reference drains on Stop. Rust holds the queue until fresh instructions.
+    const users = referenceServer
+      ? ["slow start", "second\n\nthird"]
+      : ["slow start", "second\n\nthird\n\nslow continue", "fourth\n\nfifth"];
+    if (!referenceServer) {
+      const idle = await c.wait((m) => m.type === "node" && m.node.id === id && m.node.status === "idle");
+      expect(idle.node.queue).toEqual(["second", "third"]);
+      c.send({ op: "open", node: id });
+      const held = await c.wait((m) => m.type === "history" && m.node === id);
+      expect(held.events.at(-1).seq).toBe(stop.event.seq);
+
+      c.send({ op: "send", node: id, text: "slow continue" });
+      await c.wait((m) => m.type === "turn" && m.node === id && m.state === "start");
+      c.send({ op: "send", node: id, text: "fourth" });
+      c.send({ op: "send", node: id, text: "fifth" });
+      const next = await c.wait((m) => m.type === "node" && m.node.id === id && m.node.queue.length === 2);
+      expect(next.node.queue).toEqual(["fourth", "fifth"]);
+      c.send({ op: "queue_action", node: id, revision: next.node.queue_revision, index: 0, action: "start_queue" });
+      const interrupted = await c.wait((m) => m.type === "event" && m.node === id && m.event.kind === "stop");
+      expect(interrupted.event.reason).toBe("stopped");
+    }
+    const batch = await c.wait((m) => m.type === "event" && m.node === id && m.event.kind === "user");
+    expect(batch.event.text).toBe(users.at(-1));
+    const done = await c.wait((m) => m.type === "event" && m.node === id && m.event.kind === "stop");
+    expect(done.event.seq).toBeGreaterThan(stop.event.seq);
+    expect(done.event.reason).toBe("end_turn");
+    const idle = await c.wait((m) => m.type === "node" && m.node.id === id && m.node.status === "idle");
+    expect(idle.node.queue).toEqual([]);
+    c.send({ op: "open", node: id });
+    const history = await c.wait((m) => m.type === "history" && m.node === id);
+    expect(history.events.filter((e: any) => e.kind === "user").map((e: any) => e.text)).toEqual(users);
     c.close();
   });
 
